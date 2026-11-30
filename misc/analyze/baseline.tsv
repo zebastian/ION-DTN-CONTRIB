@@ -1,0 +1,114 @@
+# Findings of misc/analyze/analyze that are known and accepted, as
+# count, tool, check, file, function, message.  Written by
+# "analyze --update-baseline"; see README.md.
+1	clang-tidy	bugprone-branch-clone	CLA/tcpv4/src/tcpv4negotiate.c		repeated branch body in conditional chain
+1	clang-tidy	bugprone-branch-clone	CLA/tcpv4/src/tcpv4nodeid.c		switch has N consecutive identical branches
+1	clang-tidy	bugprone-misplaced-widening-cast	APP/bptraceroute/src/bptr_path.c		either cast from 'int' to 'size_t' (aka 'unsigned long') is ineffective, or there is loss of precision before the conversion
+1	clang-tidy	bugprone-misplaced-widening-cast	APP/bptraceroute/src/bptr_report.c		either cast from 'int' to 'size_t' (aka 'unsigned long') is ineffective, or there is loss of precision before the conversion
+1	clang-tidy	bugprone-not-null-terminated-result	APP/bpdemux/src/bpdemuxadmin.c		the result from calling 'memcpy' is not null-terminated
+1	clang-tidy	bugprone-not-null-terminated-result	APP/bpsh/src/bpsh.c		the result from calling 'memcpy' is not null-terminated
+1	clang-tidy	bugprone-not-null-terminated-result	CLA/quota/src/quotaadmin.c		the result from calling 'memcpy' is not null-terminated
+1	clang-tidy	bugprone-posix-return	APP/bpsh/src/bpsh.c		the comparison always evaluates to false because  always returns non-negative values
+1	clang-tidy	bugprone-posix-return	APP/bptraceroute/src/bptraceroute.c		the comparison always evaluates to false because  always returns non-negative values
+1	clang-tidy	bugprone-posix-return	APP/bptun/src/bptun.c		the comparison always evaluates to false because  always returns non-negative values
+1	clang-tidy	bugprone-signal-handler,cert-msc54-cpp,cert-sig30-c	APP/bpsh/src/bpshd.c		standard function 'bp_interrupt' may not be asynchronous-safe; calling it from a signal handler may be dangerous
+1	clang-tidy	bugprone-signal-handler,cert-msc54-cpp,cert-sig30-c	APP/bpsh/src/bpshd.c		standard function 'ionPauseAttendant' may not be asynchronous-safe; calling it from a signal handler may be dangerous
+1	clang-tidy	bugprone-switch-missing-default-case	APP/bptraceroute/src/bptraceroute.c		switching on non-enum value without default case may not cover all cases
+1	clang-tidy	cert-err34-c	APP/bpcmd/src/bpcmdd.c		'atoi' used to convert a string to an integer value, but function will not report conversion errors; consider using 'strtol' instead
+2	clang-tidy	cert-err34-c	APP/bpsh/src/bpshd_session.c		'atol' used to convert a string to an integer value, but function will not report conversion errors; consider using 'strtol' instead
+1	clang-tidy	cert-err34-c	APP/bptraceroute/src/bptraceroute.c		'sscanf' used to convert a string to an integer value, but function will not report conversion errors; consider using 'strtol' instead
+2	clang-tidy	cert-err34-c	APP/bptun/src/bptun.c		'atoi' used to convert a string to an integer value, but function will not report conversion errors; consider using 'strtol' instead
+1	clang-tidy	cert-err34-c	CLA/mail/src/mailcli.c		'atoi' used to convert a string to an integer value, but function will not report conversion errors; consider using 'strtol' instead
+2	clang-tidy	cert-err34-c	CLA/mail/src/mailclo.c		'atoi' used to convert a string to an integer value, but function will not report conversion errors; consider using 'strtol' instead
+1	clang-tidy	cert-err34-c	CLA/mail/src/mailclo.c		'atol' used to convert a string to an integer value, but function will not report conversion errors; consider using 'strtol' instead
+2	clang-tidy	cert-err34-c	CLA/mail/src/mailcurl.c		'atoi' used to convert a string to an integer value, but function will not report conversion errors; consider using 'strtol' instead
+1	clang-tidy	cert-err34-c	CLA/quic/src/quiccla.c		'sscanf' used to convert a string to an unsigned integer value, but function will not report conversion errors; consider using 'strtoul' instead
+1	clang-tidy	cert-err34-c	CLA/quic/src/quicsession.c		'sscanf' used to convert a string to an unsigned integer value, but function will not report conversion errors; consider using 'strtoul' instead
+7	clang-tidy	cert-err34-c	CLA/tcpv4/src/tcpv4cfg.c		'atoi' used to convert a string to an integer value, but function will not report conversion errors; consider using 'strtol' instead
+1	clang-tidy	cert-err34-c	CLA/tcpv4/src/tcpv4cfg.c		'sscanf' used to convert a string to an integer value, but function will not report conversion errors; consider using 'strtol' instead
+1	clang-tidy	cert-err34-c	CLA/zcl/src/zclo.c		'atoi' used to convert a string to an integer value, but function will not report conversion errors; consider using 'strtol' instead
+1	clang-tidy	cert-msc30-c,cert-msc50-cpp	APP/bpsh/src/bpsh.c		rand() has limited randomness
+1	clang-tidy	cert-msc32-c,cert-msc51-cpp	APP/bpsh/src/bpsh.c		random number generator seeded with a disallowed source of seed value will generate a predictable sequence of values
+1	clang-tidy	clang-analyzer-core.NonNullParamChecker	CLA/quic/src/quicsession.c		Null pointer passed to Nst parameter expecting 'nonnull'
+1	clang-tidy	clang-analyzer-core.NullDereference	APP/bpdemux/src/bpdemuxd.c		Access to field 'vpoint' results in a dereference of a null pointer (loaded from variable 'sap')
+1	clang-tidy	clang-analyzer-core.NullDereference	CLA/tcpv4/src/tcpv4msg.c		Array access (via field 'buf') results in a null pointer dereference
+1	clang-tidy	clang-analyzer-core.NullDereference	CLA/zcl/src/zclcodec.c		Access to field 'used' results in a dereference of a null pointer (loaded from variable 'victim')
+1	clang-tidy	clang-analyzer-unix.Malloc	APP/bpsh/src/bpshd.c		Potential leak of memory pointed to by 'copy'
+1	clang-tidy	clang-analyzer-unix.Malloc	APP/bptraceroute/src/bptraceroute.c		Potential leak of memory pointed to by 'text'
+1	clang-tidy	clang-analyzer-unix.Malloc	CLA/mail/src/mailclo.c		Potential leak of memory pointed to by 'buf'
+1	clang-tidy	clang-analyzer-unix.Malloc	CLA/zcl/src/zclo.c		Potential leak of memory pointed to by 'buf'
+10	clang-tidy	concurrency-mt-unsafe	APP/bpcmd/src/bpcmdd.c		function is not thread safe
+5	clang-tidy	concurrency-mt-unsafe	APP/bpsh/src/bpsh.c		function is not thread safe
+5	clang-tidy	concurrency-mt-unsafe	APP/bpsh/src/bpshd.c		function is not thread safe
+5	clang-tidy	concurrency-mt-unsafe	APP/bpsh/src/bpshd_session.c		function is not thread safe
+1	clang-tidy	concurrency-mt-unsafe	APP/bptraceroute/src/bptraceroute.c		function is not thread safe
+2	clang-tidy	concurrency-mt-unsafe	APP/bptun/src/bptun.c		function is not thread safe
+1	clang-tidy	concurrency-mt-unsafe	CLA/quota/src/quotaadmin.c		function is not thread safe
+1	fanalyzer	-Wanalyzer-fd-leak	APP/bpsh/src/bpshd_session.c		leak of file descriptor ‘dataPipe[N]’ [CWE-N]
+1	fanalyzer	-Wanalyzer-fd-leak	APP/bpsh/src/bpshd_session.c		leak of file descriptor ‘inPipe[N]’ [CWE-N]
+1	fanalyzer	-Wanalyzer-fd-leak	APP/bpsh/src/bpshd_session.c		leak of file descriptor ‘outPipe[N]’ [CWE-N]
+1	fanalyzer	-Wanalyzer-fd-leak	CLA/tcpv4/src/tcpv4sessint.h		leak of file descriptor ‘*(void *)parm.listenSock’ [CWE-N]
+1	fanalyzer	-Wanalyzer-fd-leak	CLA/tcpv4/src/tcpv4sessint.h		leak of file descriptor ‘*e.listenSock’ [CWE-N]
+3	fanalyzer	-Wanalyzer-fd-leak	CLA/tcpv4/src/tcpv4session.c		leak of file descriptor ‘*e.listenSock’ [CWE-N]
+1	fanalyzer	-Wanalyzer-malloc-leak	APP/bpcmd/src/bpcmdd.c		leak of ‘<unknown>’ [CWE-N]
+1	fanalyzer	-Wanalyzer-malloc-leak	APP/bpsh/src/bpshd.c		leak of ‘copy’ [CWE-N]
+1	fanalyzer	-Wanalyzer-null-dereference	CLA/zcl/src/zclcodec.c		dereference of NULL ‘victim’ [CWE-N]
+1	fanalyzer	-Wanalyzer-out-of-bounds	APP/bptraceroute/src/bptraceroute.c		stack-based buffer underwrite [CWE-N]
+1	ionflags	-Wcast-qual	APP/bpsh/src/bpshd.c		cast discards ‘const’ qualifier from pointer target type
+1	ionflags	-Wcast-qual	APP/bptraceroute/src/bptraceroute.c		cast discards ‘const’ qualifier from pointer target type
+2	ionflags	-Wcast-qual	APP/bptun/src/bptun.c		cast discards ‘const’ qualifier from pointer target type
+1	ionflags	-Wcast-qual	CLA/mail/src/mailcli.c		cast discards ‘const’ qualifier from pointer target type
+1	ionflags	-Wcast-qual	CLA/quic/src/quiccla.c		cast discards ‘const’ qualifier from pointer target type
+3	ionflags	-Wcast-qual	CLA/quic/src/quicsession.c		cast discards ‘const’ qualifier from pointer target type
+1	ionflags	-Wcast-qual	CLA/quic/src/quictls_gnutls.c		cast discards ‘const’ qualifier from pointer target type
+2	ionflags	-Wcast-qual	CLA/quic/src/quicudp.c		cast discards ‘const’ qualifier from pointer target type
+1	ionflags	-Wcast-qual	CLA/quota/src/quotaclo.c		cast discards ‘const’ qualifier from pointer target type
+1	ionflags	-Wcast-qual	CLA/tcpv4/src/tcpv4cla.c		cast discards ‘const’ qualifier from pointer target type
+1	ionflags	-Wcast-qual	CLA/tcpv4/src/tcpv4io.c		cast discards ‘const’ qualifier from pointer target type
+4	ionflags	-Wcast-qual	CLA/tcpv4/src/tcpv4session.c		cast discards ‘const’ qualifier from pointer target type
+8	ionflags	-Wcast-qual	CLA/tcpv4/src/tcpv4tls_gnutls.c		cast discards ‘const’ qualifier from pointer target type
+2	ionflags	-Wcast-qual	CLA/tcpv4/src/tcpv4tx.c		cast discards ‘const’ qualifier from pointer target type
+1	ionflags	-Wcast-qual	CLA/zcl/src/zcli.c		cast discards ‘const’ qualifier from pointer target type
+2	ionflags	-Wcast-qual	CLA/zcl/src/zclo.c		cast discards ‘const’ qualifier from pointer target type
+1	ionflags	-Wimplicit-function-declaration	APP/bpdemux/tests/fuzz/fuzz_rules.c		implicit declaration of function ‘strtok_r’; did you mean ‘strtok’?
+1	ionflags	-Wimplicit-function-declaration	APP/bptun/tests/fuzz/fuzz_route.c		implicit declaration of function ‘strndup’; did you mean ‘strncmp’?
+1	ionflags	-Wimplicit-function-declaration	CLA/mysql/src/mysqlclo.c		implicit declaration of function ‘clock_gettime’
+1	ionflags	-Wimplicit-function-declaration	CLA/quic/src/quicsession.c		implicit declaration of function ‘clock_gettime’
+1	ionflags	-Wimplicit-function-declaration	CLA/quic/src/quicsession.c		implicit declaration of function ‘freeaddrinfo’
+1	ionflags	-Wimplicit-function-declaration	CLA/quic/src/quicsession.c		implicit declaration of function ‘getaddrinfo’
+1	ionflags	-Wimplicit-function-declaration	CLA/quota/src/quotarules.c		implicit declaration of function ‘strtok_r’; did you mean ‘strtok’?
+1	ionflags	-Wimplicit-function-declaration	CLA/quota/tests/fuzz/fuzz_rules.c		implicit declaration of function ‘strtok_r’; did you mean ‘strtok’?
+1	ionflags	-Wimplicit-function-declaration	CLA/quota/tests/quotarules_test.c		implicit declaration of function ‘strtok_r’; did you mean ‘strtok’?
+1	ionflags	-Wimplicit-function-declaration	CLA/tcpv4/src/tcpv4session.c		implicit declaration of function ‘getnameinfo’
+1	ionflags	-Wimplicit-function-declaration	CLA/tcpv4/src/tcpv4session.c		implicit declaration of function ‘rand_r’; did you mean ‘rand’?
+1	ionflags	-Wimplicit-function-declaration	CLA/tcpv4/src/tcpv4tx.c		implicit declaration of function ‘clock_gettime’
+1	ionflags	-Wimplicit-function-declaration	CLA/tcpv4/tests/fuzz/fuzz_nodeid.c		implicit declaration of function ‘strdup’; did you mean ‘strcmp’?
+1	ionflags	-Wimplicit-function-declaration	CLA/tcpv4/tests/fuzz/fuzz_nodeid.c		implicit declaration of function ‘strndup’; did you mean ‘strncmp’?
+1	ionflags	-Wimplicit-function-declaration	CLA/tcpv4/tests/fuzz/fuzz_x509.c		implicit declaration of function ‘strndup’; did you mean ‘strncmp’?
+4	ionflags	-Wint-conversion	APP/bpdemux/tests/fuzz/fuzz_rules.c		assignment to ‘char *’ from ‘int’ makes pointer from integer without a cast
+1	ionflags	-Wint-conversion	APP/bptun/tests/fuzz/fuzz_route.c		assignment to ‘char *’ from ‘int’ makes pointer from integer without a cast
+2	ionflags	-Wint-conversion	CLA/quota/src/quotarules.c		assignment to ‘char *’ from ‘int’ makes pointer from integer without a cast
+2	ionflags	-Wint-conversion	CLA/quota/tests/fuzz/fuzz_rules.c		assignment to ‘char *’ from ‘int’ makes pointer from integer without a cast
+2	ionflags	-Wint-conversion	CLA/quota/tests/quotarules_test.c		assignment to ‘char *’ from ‘int’ makes pointer from integer without a cast
+2	ionflags	-Wint-conversion	CLA/tcpv4/tests/fuzz/fuzz_nodeid.c		assignment to ‘char *’ from ‘int’ makes pointer from integer without a cast
+1	ionflags	-Wint-conversion	CLA/tcpv4/tests/fuzz/fuzz_x509.c		assignment to ‘char *’ from ‘int’ makes pointer from integer without a cast
+1	ionflags	-Wshadow	CLA/tcpv4/tests/tcpv4msg_test.c		declaration of ‘buf’ shadows a global declaration
+1	ionflags	-Wunused-function	CLA/mysql/src/mysqlcla.h		‘mysqlExtractEids’ defined but not used
+1	ionflags	-Wunused-function	CLA/mysql/src/mysqlcla.h		‘mysqlOwnEidPattern’ defined but not used
+1	ionflags	-Wunused-function	CLA/quic/src/quiccla.h		‘parseQuicArgs’ defined but not used
+1	ionflags	-Wunused-function	CLA/quic/src/quiccla.h		‘parseQuicDuctName’ defined but not used
+1	ionflags	-Wunused-function	CLA/quic/src/quicsession.c		‘makePath’ defined but not used
+2	ionflags	-Wunused-variable	CLA/quic/src/quicsession.c		unused variable ‘hints’
+1	ionflags	-Wunused-variable	CLA/tcpv4/src/tcpv4session.c		unused variable ‘host’
+1	ionflags	-Wunused-variable	CLA/tcpv4/src/tcpv4session.c		unused variable ‘serv’
+1	ionflags	error	CLA/mysql/src/mysqlclo.c		‘CLOCK_REALTIME’ undeclared (first use in this function)
+4	ionflags	error	CLA/quic/src/quicsession.c		invalid use of undefined type ‘struct addrinfo’
+2	ionflags	error	CLA/quic/src/quicsession.c		storage size of ‘hints’ isn’t known
+1	ionflags	error	CLA/quic/src/quicsession.c		‘AI_PASSIVE’ undeclared (first use in this function)
+1	ionflags	error	CLA/quic/src/quicsession.c		‘CLOCK_MONOTONIC’ undeclared (first use in this function)
+2	ionflags	error	CLA/quic/src/quicsession.c		‘CLOCK_REALTIME’ undeclared (first use in this function)
+1	ionflags	error	CLA/tcpv4/src/tcpv4session.c		‘NI_MAXHOST’ undeclared (first use in this function)
+1	ionflags	error	CLA/tcpv4/src/tcpv4session.c		‘NI_MAXSERV’ undeclared (first use in this function)
+1	ionflags	error	CLA/tcpv4/src/tcpv4session.c		‘NI_NUMERICHOST’ undeclared (first use in this function)
+1	ionflags	error	CLA/tcpv4/src/tcpv4session.c		‘NI_NUMERICSERV’ undeclared (first use in this function)
+2	ionflags	error	CLA/tcpv4/src/tcpv4tx.c		‘CLOCK_REALTIME’ undeclared (first use in this function)

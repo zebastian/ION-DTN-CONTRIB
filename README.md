@@ -111,3 +111,50 @@ Each test directory's `dotest` is run (exit 0 = pass) followed by its
 `cleanup`. Tests marked `.optional` (e.g. ones needing an external broker) are
 reported but never fail the run; any other failure makes `test.sh` exit
 non-zero.
+### Valgrind, sanitizers and ION's allocation trace
+
+`make valgrind` builds every enabled contribution and runs its unit tests and
+`tests/` folders under valgrind (memcheck, helgrind, drd) and, with
+`VALGRIND_TOOLS`, under ThreadSanitizer and AddressSanitizer/UBSan builds,
+with ION's own allocation trace (leaks of ION working memory and SDR space,
+which no other tool sees), or with coverage measurement.
+Each program a contribution builds runs under the tool however a test starts
+it, including CLA daemons that ION spawns itself. The run fails if valgrind finds anything in the contributions'
+own code; findings inside ION or other libraries are listed separately.
+Where the kernel allows unprivileged user namespaces, each test runs in
+namespaces of its own (network, IPC, `/tmp`, processes), several at once, and
+without touching an ION node running on the host. See
+`misc/valgrind/README.md`.
+
+```bash
+make valgrind                              # memcheck, every enabled contribution
+make valgrind VALGRIND_TOOLS=all           # all of them
+misc/valgrind/vgcheck -t all CLA_TCPV4     # one contribution, all of them
+```
+
+### Static checks
+
+`make analyze` runs gcc's `-fanalyzer` and clang-tidy over every enabled
+contribution and builds it with ION's own compiler flags, as a contribution
+moved into ION would be built. It fails on findings not yet in
+`misc/analyze/baseline.tsv`; see `misc/analyze/README.md`.
+
+### On every change
+
+Before a change to a contribution is committed, check that:
+
+1. it builds without warnings (`CFLAGS='-g -O2 -Wall -Wextra'`);
+2. `misc/analyze/analyze <KIND>_<NAME>` reports no new findings;
+3. `make check` passes (unit tests and fuzz-corpus replays);
+4. `./test.sh <KIND>_<NAME>` passes;
+5. `make fuzz` in the contribution's directory runs clean, where it has that
+   target (libFuzzer with AddressSanitizer and UBSan; needs clang);
+6. `misc/valgrind/vgcheck -t all <KIND>_<NAME>` passes (memcheck, helgrind,
+   drd, ThreadSanitizer, AddressSanitizer with UBSan, ION's allocation
+   trace), and its coverage figures show the new code is tested.
+
+A new contribution is covered by all of these when it follows the existing
+ones. Its unit tests and corpus replays go in `check_PROGRAMS`. The codecs
+get a `fuzz` target. Its `tests/*/dotest` find the contribution's programs on
+`PATH`, or through a `$<PROGRAM>` variable (`BPTUN=${BPTUN:-bptun}`) when a
+test needs a particular binary.

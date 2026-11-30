@@ -1,0 +1,25 @@
+# clang-tidy settings for misc/analyze/analyze: clang's static analyzer and
+# the bug-prone-pattern and CERT checks, without those that only quarrel
+# with ION's API or with C idioms the contributions use on purpose
+# (memcpy/strcpy as such, unchecked printf, swappable parameters, ...).
+Checks: >
+  -*,
+  clang-analyzer-*,
+  -clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling,
+  -clang-analyzer-security.insecureAPI.strcpy,
+  -clang-analyzer-optin.performance.Padding,
+  bugprone-*,
+  -bugprone-easily-swappable-parameters,
+  -bugprone-reserved-identifier,
+  -bugprone-narrowing-conversions,
+  -bugprone-assignment-in-if-condition,
+  -bugprone-implicit-widening-of-multiplication-result,
+  -bugprone-multi-level-implicit-pointer-conversion,
+  cert-*,
+  -cert-err33-c,
+  -cert-dcl37-c,
+  -cert-dcl51-cpp,
+  concurrency-mt-unsafe,
+  misc-redundant-expression
+WarningsAsErrors: ''
+HeaderFilterRegex: ''

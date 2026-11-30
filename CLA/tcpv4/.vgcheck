@@ -1,0 +1,8 @@
+# misc/valgrind/vgcheck settings for tcpv4.
+#
+# Races in tcpv4cla are checked with ThreadSanitizer only.  A session's
+# second counters and activity flags, and the engine's running flag, are
+# relaxed atomics (see src/tcpv4sessint.h).  Helgrind and DRD cannot tell an
+# atomic access from a plain one and would report every one of them as a
+# race; TSan, which is built into the code, can.
+skip helgrind drd

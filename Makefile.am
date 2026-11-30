@@ -43,3 +43,34 @@ EXTRA_DIST = README.md include/README include/bpP.h include/bpP-4.0.1.h \
 	include/bpP-4.0.2.h include/bpP-4.1.3s.h include/bpP-4.1.4.h \
 	include/bpP-4.2.0.h include/ioncompat.h include/compat/cbor.h \
 	include/compat/crc.h
+
+# `make valgrind` builds the enabled contributions and runs their unit tests
+# and tests/ folders under valgrind and the sanitizers; it fails on anything
+# found in the contributions' own code (see misc/valgrind/README.md).
+# VALGRIND_TOOLS is a comma-separated choice of memcheck, helgrind, drd, tsan,
+# asan, ionmem and coverage, or "all";
+# VGCHECK_FLAGS passes further vgcheck options, e.g. "-k loopback".
+VALGRIND_TOOLS = memcheck
+VGCHECK_FLAGS =
+valgrind:
+	$(top_srcdir)/misc/valgrind/vgcheck -B $(abs_top_builddir) \
+		-t $(VALGRIND_TOOLS) $(VGCHECK_FLAGS) $(SUBDIRS)
+.PHONY: valgrind
+
+EXTRA_DIST += misc/valgrind/README.md misc/valgrind/vgcheck \
+	misc/valgrind/vgreport.py misc/valgrind/contrib.supp \
+	misc/valgrind/tsan.supp misc/valgrind/ionmemtrace.c misc/valgrind/ionmemexit.c misc/valgrind/covexit.c \
+	CLA/tcpv4/.vgcheck
+
+# `make analyze` runs the static checks on the enabled contributions: gcc's
+# -fanalyzer, clang-tidy and a build with ION's own compiler flags; it fails
+# on findings not in misc/analyze/baseline.tsv (see misc/analyze/README.md).
+ANALYZE_FLAGS =
+analyze:
+	$(top_srcdir)/misc/analyze/analyze -B $(abs_top_builddir) \
+		$(ANALYZE_FLAGS) $(SUBDIRS)
+.PHONY: analyze
+
+EXTRA_DIST += misc/analyze/README.md misc/analyze/analyze \
+	misc/analyze/summarize.py misc/analyze/clang-tidy.yaml \
+	misc/analyze/baseline.tsv

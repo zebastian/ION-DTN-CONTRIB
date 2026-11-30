@@ -1,0 +1,818 @@
+#!/usr/bin/env bash
+# vgcheck - run the contributions' unit tests and tests/ folders under
+# valgrind (memcheck, helgrind, drd), the compiler's sanitizers (tsan:
+# ThreadSanitizer; asan: AddressSanitizer with UBSan and LeakSanitizer) and
+# ION's own allocation trace (ionmem), and fail if anything is found in the
+# contributions' own code.  "coverage" measures which lines the tests run.
+#
+# Every program a contribution builds (its bin_PROGRAMS) is replaced, for the
+# duration of a test, by a wrapper that runs it under the chosen valgrind
+# tool, however the test starts it: from PATH (which is also how ION's
+# pseudoshell spawns a CLA daemon), or through the $<PROGRAM> variable some
+# tests read (e.g. $BPTUN, $BPCMDD, $BPTRACEROUTE).  The unit tests and corpus
+# replays (check_PROGRAMS) run under the tool directly.  vgreport.py then sorts
+# every finding by whose code it lies in: only findings in the contributions'
+# own code fail the run, since ION's shared-memory allocator makes valgrind
+# report a lot in ION itself (see README.md).
+#
+# For the sanitizers, the components are built again (-fsanitize=thread, or
+# -fsanitize=address,undefined) in a copy of their build directories under
+# the log directory; the build tree itself is left alone.  Unlike helgrind
+# and drd, TSan sees atomic operations for what they are; ASan sees overruns
+# of stack and global buffers, which memcheck does not.  A component whose
+# .vgcheck file says "skip helgrind drd" (or any other tools) is not run
+# under those tools.
+#
+# Where the kernel allows unprivileged user namespaces, every test runs in
+# namespaces of its own: its own loopback network, System V and POSIX IPC,
+# /tmp, process table and copy of its test directory.  Tests then cannot
+# disturb one another, or an ION node running on the host, and several run
+# at once.  Without namespaces they run one at a time, as test.sh runs them,
+# and each is followed by killm.
+#
+# Usage: misc/valgrind/vgcheck [options] [ALL | CLA_<NAME> | APP_<NAME> | DIR]...
+#
+#   -t, --tools LIST     comma-separated memcheck, helgrind, drd, tsan, asan,
+#                        ionmem, coverage, or "all" (default: memcheck)
+#   -j, --jobs N         run up to N tests at once (default: half the CPUs,
+#                        at most 8; 1 without namespaces)
+#       --host           run the tests in the host's namespaces, one at a
+#                        time (for tests that need a service on the host)
+#   -B, --builddir DIR   the configured build tree (default: the source tree)
+#   -o, --logdir DIR     where the logs and report.txt go (default: a new
+#                        directory under ${TMPDIR:-/tmp})
+#       --unit           run only the unit tests (check_PROGRAMS)
+#       --integ          run only the tests/ folders
+#   -k, --filter RE      run only the tests/ folders whose name matches RE
+#       --scale N        a test may take N times its .DURATION (default 8 for
+#                        memcheck, 20 for helgrind and drd; 300 s to 3600 s)
+#       --no-build       do not run make first
+#
+# Contributions are named as for test.sh (CLA_TCPV4 -> CLA/tcpv4) or as
+# directories; the default, ALL, is every contribution the build tree has
+# configured.  The tests/ folders run from the source tree, so the build tree
+# may be elsewhere (a VPATH build, or a copy).
+#
+# Exit status: 0 nothing found in the contributions' code, 1 findings,
+# 2 usage or setup error.
+
+set -u
+
+HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+SRC=$(CDPATH= cd -- "$HERE/../.." && pwd)
+
+NS=(unshare --user --map-current-user --keep-caps --pid --fork --mount-proc
+	--net --ipc --mount --propagation private)
+
+COMMON=(--num-callers=40 --fullpath-after= --child-silent-after-fork=yes
+	--gen-suppressions=all --suppressions="$HERE/contrib.supp")
+
+# The sanitizers write a log per process.  ThreadSanitizer, UBSan and
+# LeakSanitizer never change an exit status; an AddressSanitizer error ends
+# the process, as it would have corrupted memory.  The sanitizers cannot
+# cope with the address-space randomisation of current kernels, so they run
+# with that turned off (setarch -R).
+declare -A SAN_FLAGS=([tsan]="-fsanitize=thread"
+	[asan]="-fsanitize=address,undefined" [coverage]="--coverage")
+declare -A SAN_CFLAGS=([tsan]="-g -O1 -fno-omit-frame-pointer"
+	[asan]="-g -O1 -fno-omit-frame-pointer" [coverage]="-g -O0")
+# A symbol every instrumented program of the tool refers to.
+declare -A SAN_MARK=([tsan]=__tsan_init [asan]=__asan_init
+	[coverage]=__gcov_)
+TSAN_BASE="exitcode=0 halt_on_error=0 second_deadlock_stack=1 history_size=4"
+TSAN_BASE+=" suppressions=$HERE/tsan.supp"
+ASAN_BASE="detect_leaks=1 abort_on_error=0"
+UBSAN_BASE="print_stacktrace=1 halt_on_error=0"
+ARCH=$(uname -m)
+
+# Tools that run a build of their own (made by build_san).
+is_san()
+{
+	[ "$1" = tsan ] || [ "$1" = asan ] || [ "$1" = coverage ]
+}
+
+# san_env <tool> <log prefix>: the environment a sanitizer build runs with,
+# as shell assignments.
+san_env()
+{
+	if [ "$1" = coverage ]; then
+		return
+	elif [ "$1" = tsan ]; then
+		printf 'TSAN_OPTIONS=%q\n' "log_path=$2 $TSAN_BASE"
+	else
+		printf 'ASAN_OPTIONS=%q\n' "log_path=$2 $ASAN_BASE"
+		printf 'UBSAN_OPTIONS=%q\n' "log_path=$2.ubsan $UBSAN_BASE"
+		printf 'LSAN_OPTIONS=%q\n' "exitcode=0"
+	fi
+}
+
+#	*	*	Helpers, also used inside a test's namespaces	*
+
+toolflags()
+{
+	case $1 in
+	memcheck)
+		echo --leak-check=full --show-leak-kinds=definite,indirect \
+			--errors-for-leak-kinds=definite,indirect \
+			--track-origins=yes --track-fds=yes
+		;;
+	helgrind | drd)
+		;;
+	esac
+}
+
+# Every process running under one of our valgrind wrappers writes its XML
+# into the log directory; a sanitizer build runs from it.
+set_ours()
+{
+	local esc
+	esc=$(printf '%s' "$L" | sed 's/[][\.*^$+?(){}|]/\\&/g')
+	OURS="[v]algrind.* --xml-file=$esc/|^$esc/(tsan|asan|coverage)-build/"
+	OURS+="|^$esc/ionmem/run/"
+}
+
+# Stop whatever a test left running under valgrind: SIGTERM first, so that
+# valgrind still writes its leak and descriptor report, SIGKILL if need be.
+reap()
+{
+	"$PGREP" -f "$OURS" >/dev/null || return 0
+	"$PKILL" -TERM -f "$OURS"
+	for _ in $(seq 1 30); do
+		"$PGREP" -f "$OURS" >/dev/null || return 0
+		sleep 1
+	done
+	"$PKILL" -KILL -f "$OURS"
+	echo "$1" >> "$L/$2/killed.txt"
+}
+
+# isolate <test dir> <wrapper dir>: inside fresh namespaces (see NS), give
+# this test a private /dev/shm, /tmp and loopback interface, and, if a test
+# directory is named, a private copy of it in its place.  The source, build
+# and log trees stay visible, but with a wrapper directory, each program
+# built there is replaced by its wrapper, so that a test that starts it by
+# path (../../prog, or with the build directory first on PATH) runs it
+# under the tool too; the wrapper then runs the real program from
+# $VGCHECK_REALDIR.
+isolate()
+{
+	local t=$1 wrap=$2 R=/dev/shm/.vgcheck P rel bound= p path
+	mount -t tmpfs -o mode=1777 vgcheck /dev/shm || return 1
+	mkdir -p "$R/tmp" "$R/work" && chmod 1777 "$R/tmp" || return 1
+	if [ -n "$t" ]; then
+		cp -a "$t" "$R/work/test" || return 1
+	fi
+	for P in $(printf '%s\n' "$SRC" "$B" "$L" | sort -u); do
+		case $P in
+		/tmp/*) ;;
+		*) continue ;;
+		esac
+		case $P/ in
+		"$bound"/*) [ -n "$bound" ] && continue ;;
+		esac
+		rel=${P#/tmp/}
+		mkdir -p "$R/tmp/$rel" && mount --bind "$P" "$R/tmp/$rel" \
+			|| return 1
+		bound=$P
+	done
+	mount --rbind "$R/tmp" /tmp || return 1
+	if [ -n "$t" ]; then
+		mount --bind "$R/work/test" "$t" || return 1
+	fi
+	if [ -n "$wrap" ]; then
+		mkdir -p "$R/real"
+		while read -r p path; do
+			[ -n "$p" ] && [ -f "$path" ] || continue
+			: > "$R/real/$p" && mount --bind "$path" "$R/real/$p" \
+				&& mount --bind "$wrap/$p" "$path" || return 1
+			P=$SRC/${path#"$B"/}
+			if [ "$P" != "$path" ] && [ -f "$P" ]; then
+				mount --bind "$wrap/$p" "$P" || return 1
+			fi
+		done <<< "$VGC_PROGPATHS"
+		export VGCHECK_REALDIR=$R/real
+	fi
+	ip link set lo up || return 1
+	export TMPDIR=/tmp
+}
+
+status()
+{
+	printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$@" >> "$L/status.tsv"
+}
+
+result()
+{
+	case $1 in
+	0) echo pass ;;
+	2) echo skip ;;
+	124 | 137) echo TIMEOUT ;;
+	*) echo "fail($1)" ;;
+	esac
+}
+
+# run_unit <tool> <component> <program> <isolated>
+run_unit()
+{
+	local tool=$1 c=$2 p=$3 iso=$4 name start rc
+	name="${c//\//_}__$p"
+	if [ "$iso" = 1 ] && ! isolate "" ""; then
+		echo "vgcheck: cannot set up namespaces for $name" >&2
+		status "$tool" unit "$name" 97 0 "$c"
+		return
+	fi
+	start=$(date +%s)
+	if is_san "$tool"; then
+		(
+			cd "$B/$c" || exit 99
+			envs=$(san_env "$tool" "$L/$tool/unit/$name" | tr '\n' ' ')
+			[ -n "$envs" ] && eval "export $envs"
+			exec timeout -k 10 3600 setarch "$ARCH" -R \
+				"$L/$tool-build/$c/$p"
+		) > "$L/$tool/unit/$name.out" 2>&1
+	else
+		# shellcheck disable=SC2046
+		(cd "$B/$c" && timeout -k 10 3600 valgrind --tool="$tool" \
+			$(toolflags "$tool") "${COMMON[@]}" \
+			--xml=yes --xml-file="$L/$tool/unit/$name.%p.xml" \
+			--log-file="$L/$tool/unit/$name.%p.log" "./$p") \
+			> "$L/$tool/unit/$name.out" 2>&1
+	fi
+	rc=$?
+	status "$tool" unit "$name" "$rc" $(($(date +%s) - start)) "$c"
+	echo "== $tool $c/$p: $(result "$rc")"
+}
+
+# run_integ <tool> <component> <test dir> <name> <timeout> <its programs>
+#           <isolated>
+run_integ()
+{
+	local tool=$1 c=$2 t=$3 name=$4 to=$5 progs=$6 iso=$7
+	local start rc p var drop=()
+	if [ "$iso" = 1 ]; then
+		if ! isolate "$t" "$L/$tool/bin"; then
+			echo "vgcheck: cannot set up namespaces for $name" >&2
+			status "$tool" integ "$name" 97 0 "$c"
+			return
+		fi
+		# The test itself runs without the namespace setup's
+		# capabilities, like any process of the user's.
+		drop=(setpriv --inh-caps=-all --ambient-caps=-all)
+	fi
+	for p in $ALLPROGS; do
+		var=$(printf '%s' "$p" | tr 'a-z' 'A-Z' | tr -c 'A-Z0-9\n' '_')
+		export "$var=$L/$tool/bin/$p"
+	done
+	export VGCHECK_LOGDIR=$L/$tool/$name
+	mkdir -p "$VGCHECK_LOGDIR"
+	start=$(date +%s)
+	(
+		cd "$t" || exit 99
+		PATH=$L/$tool/bin:$PATH
+		if [ -x ./dotest ]; then
+			exec "${drop[@]}" timeout -k 10 "$to" ./dotest
+		fi
+		exec "${drop[@]}" timeout -k 10 "$to" sh ./dotest
+	) > "$L/$tool/$name.out" 2>&1
+	rc=$?
+	# If the test left its node running, stop it gently now (and, for
+	# ionmem, save the trace), before reap.
+	(cd "$t" && PATH=$L/$tool/bin:$PATH VGCHECK_IONMEM_ONLY=1 \
+		"$L/$tool/bin/killm") > /dev/null 2>&1
+	reap "$name" "$tool"
+	if [ "$iso" = 1 ]; then
+		# Keep the private test directory (ion.log and the like)
+		# of a test that failed, before its cleanup empties it.
+		case $rc in
+		0 | 2) ;;
+		*) cp -a "$t" "$L/$tool/$name.testdir" 2>/dev/null ;;
+		esac
+	fi
+	if [ -f "$t/cleanup" ]; then
+		(
+			cd "$t" || exit 99
+			PATH=$L/$tool/bin:$PATH
+			if [ -x ./cleanup ]; then
+				exec "${drop[@]}" timeout 120 ./cleanup
+			fi
+			exec "${drop[@]}" timeout 120 sh ./cleanup
+		) > /dev/null 2>&1
+	fi
+	reap "$name" "$tool"
+	if [ "$iso" != 1 ] && command -v killm > /dev/null; then
+		killm > /dev/null 2>&1
+	fi
+	status "$tool" integ "$name" "$rc" $(($(date +%s) - start)) "$c"
+	echo "== $tool $c/tests/${t##*/}: $(result "$rc") ($(($(date +%s) - start))s)"
+	# A program the test names that left no trace ran without the tool
+	# (or not at all).
+	for p in $progs; do
+		grep -q -w -- "$p" "$t/dotest" || continue
+		compgen -G "$VGCHECK_LOGDIR/$p.*.xml" > /dev/null && continue
+		compgen -G "$VGCHECK_LOGDIR/$p.*.ran" > /dev/null && continue
+		printf '%s\t%s\t%s\n' "$tool" "$name" "$p" \
+			>> "$L/uninstrumented.tsv"
+	done
+}
+
+#	*	*	A test, re-entering vgcheck in its namespaces	*
+
+if [ "${1:-}" = --job ]; then
+	SRC=$VGC_SRC
+	B=$VGC_B
+	L=$VGC_L
+	PGREP=$VGC_PGREP
+	PKILL=$VGC_PKILL
+	ALLPROGS=$VGC_ALLPROGS
+	set_ours
+	kind=$2
+	shift 2
+	"run_$kind" "$@"
+	exit 0
+fi
+
+#	*	*	Options		*	*	*	*	*	*
+
+B=$SRC
+L=
+TOOLS=memcheck
+DO_UNIT=1
+DO_INTEG=1
+FILTER=.
+SCALE=
+BUILD=1
+JOBS=
+HOST=0
+
+usage()
+{
+	sed -n '/^# Usage:/,/^# Exit status/p' "$0" | sed 's/^# \{0,1\}//' >&2
+	exit 2
+}
+
+while [ $# -gt 0 ]; do
+	case $1 in
+	-t | --tools)    TOOLS=$2; shift 2 ;;
+	-j | --jobs)     JOBS=$2; shift 2 ;;
+	--host)          HOST=1; shift ;;
+	-B | --builddir) B=$2; shift 2 ;;
+	-o | --logdir)   L=$2; shift 2 ;;
+	--unit)          DO_INTEG=0; shift ;;
+	--integ)         DO_UNIT=0; shift ;;
+	-k | --filter)   FILTER=$2; shift 2 ;;
+	--scale)         SCALE=$2; shift 2 ;;
+	--no-build)      BUILD=0; shift ;;
+	-h | --help)     usage ;;
+	--)              shift; break ;;
+	-*)              echo "vgcheck: unknown option $1" >&2; usage ;;
+	*)               break ;;
+	esac
+done
+
+[ "$TOOLS" = all ] && TOOLS=memcheck,helgrind,drd,tsan,asan,ionmem,coverage
+for tool in ${TOOLS//,/ }; do
+	case $tool in
+	memcheck | helgrind | drd | tsan | asan | ionmem | coverage) ;;
+	*) echo "vgcheck: unsupported tool '$tool'" >&2; exit 2 ;;
+	esac
+done
+
+needs="python3 timeout pgrep pkill"
+printf '%s' "$TOOLS" | tr ',' '\n' | grep -q -x -E 'tsan|asan' \
+	&& needs+=" setarch"
+printf '%s' "$TOOLS" | tr ',' '\n' | grep -q -x -E 'memcheck|helgrind|drd' \
+	&& needs+=" valgrind"
+for t in $needs; do
+	command -v "$t" >/dev/null 2>&1 \
+		|| { echo "vgcheck: '$t' not found" >&2; exit 2; }
+done
+
+B=$(CDPATH= cd -- "$B" 2>/dev/null && pwd -P) \
+	|| { echo "vgcheck: no build tree '$B'" >&2; exit 2; }
+[ -f "$B/Makefile" ] \
+	|| { echo "vgcheck: $B is not configured (no Makefile)" >&2; exit 2; }
+SRC=$(CDPATH= cd -- "$SRC" && pwd -P)
+if [ -z "$L" ]; then
+	L=$(mktemp -d "${TMPDIR:-/tmp}/vgcheck.XXXXXX") || exit 2
+fi
+mkdir -p "$L" && L=$(CDPATH= cd -- "$L" && pwd -P) || exit 2
+set_ours
+
+# The real pgrep/pkill, found before the wrappers go first on PATH.
+PGREP=$(command -v pgrep)
+PKILL=$(command -v pkill)
+
+# Namespaces, if this kernel lets an ordinary user have them.
+ISO=0
+if [ "$HOST" -eq 0 ] && command -v unshare > /dev/null \
+		&& command -v setpriv > /dev/null && command -v ip > /dev/null \
+		&& "${NS[@]}" -- sh -c 'mount -t tmpfs t /dev/shm &&
+			ip link set lo up' > /dev/null 2>&1; then
+	ISO=1
+fi
+if [ "$ISO" -eq 0 ]; then
+	[ -n "$JOBS" ] && [ "$JOBS" != 1 ] && echo "vgcheck: no namespaces" \
+		"(or --host): running one test at a time" >&2
+	JOBS=1
+elif [ -z "$JOBS" ]; then
+	JOBS=$(( $(nproc) / 2 ))
+	[ "$JOBS" -gt 8 ] && JOBS=8
+	[ "$JOBS" -lt 1 ] && JOBS=1
+fi
+
+#	*	*	Contributions and their programs	*	*
+
+comps=()
+
+add_comp()
+{
+	if [ ! -f "$B/$1/Makefile" ]; then
+		echo "vgcheck: $1 is not configured in $B; skipped" >&2
+		return
+	fi
+	comps+=("$1")
+}
+
+[ $# -eq 0 ] && set -- ALL
+for arg in "$@"; do
+	case $arg in
+	ALL)
+		for d in "$B"/CLA/*/ "$B"/APP/*/; do
+			[ -f "$d/Makefile" ] && comps+=("${d#"$B"/}")
+		done
+		;;
+	CLA_* | APP_*)
+		add_comp "${arg%%_*}/$(printf '%s' "${arg#*_}" | tr 'A-Z' 'a-z')"
+		;;
+	*)
+		add_comp "${arg%/}"
+		;;
+	esac
+done
+comps=("${comps[@]%/}")
+[ ${#comps[@]} -gt 0 ] || { echo "vgcheck: nothing to check" >&2; exit 2; }
+
+printf 'vgcheck-print:\n\t@echo $($(VGCHECK_VAR))\n' > "$L/.print.mk"
+
+# makevar <component> <variable>: the variable's value in its Makefile.
+makevar()
+{
+	make -s --no-print-directory -C "$B/$1" -f Makefile -f "$L/.print.mk" \
+		vgcheck-print VGCHECK_VAR="$2" 2>/dev/null
+}
+
+is_elf()
+{
+	[ -f "$1" ] && [ "$(head -c4 "$1" | tail -c3)" = ELF ]
+}
+
+declare -A PROGPATH	# program name -> absolute path in the build tree
+declare -A COMPPROGS	# component -> its program names
+declare -A CHECKPROGS	# component -> its check program names
+
+for c in "${comps[@]}"; do
+	progs="$(makevar "$c" bin_PROGRAMS) $(makevar "$c" sbin_PROGRAMS)"
+	checks=$(makevar "$c" check_PROGRAMS)
+	if [ "$BUILD" -eq 1 ]; then
+		echo "== building $c"
+		# shellcheck disable=SC2086
+		make -s --no-print-directory -C "$B/$c" all $checks \
+				> "$L/build.log" 2>&1 \
+			|| { cat "$L/build.log" >&2;
+			     echo "vgcheck: building $c failed" >&2; exit 2; }
+	fi
+	COMPPROGS[$c]=
+	for p in $progs; do
+		if ! is_elf "$B/$c/$p"; then
+			echo "vgcheck: $c/$p is not an ELF executable; skipped" >&2
+			continue
+		fi
+		PROGPATH[$p]=$B/$c/$p
+		COMPPROGS[$c]+=" $p"
+	done
+	CHECKPROGS[$c]=$checks
+done
+ALLPROGS="${!PROGPATH[*]}"
+
+# Wrappers for one tool: one per program, plus, for the valgrind tools,
+# pgrep/pkill shims that turn "-x <program>" into a match on the valgrind
+# command line (under valgrind the process is called e.g. "memcheck-amd64-",
+# so -x finds nothing).  A sanitizer build keeps its name.  Its wrapper
+# leaves a <program>.<pid>.ran marker, as a sanitizer writes a log only when
+# it has something to report.
+make_wrappers()
+{
+	local tool=$1 dir=$L/$1/bin p names=
+	mkdir -p "$dir" "$L/$tool/other" "$L/$tool/unit"
+	for p in "${!PROGPATH[@]}"; do
+		names+="|$p"
+		if is_san "$tool"; then
+			{
+				echo '#!/bin/bash'
+				printf 'd=${VGCHECK_LOGDIR:-%q}\n' "$L/$tool/other"
+				printf 'echo > "$d/%s.$$.ran"\n' "$p"
+				san_env "$tool" "@D@/$p" | sed 's/^/export /; s#@D@#$d#'
+				[ "$tool" = coverage ] && printf \
+					'export LD_PRELOAD=%q${LD_PRELOAD:+:$LD_PRELOAD}\n' \
+					"$L/covexit.so"
+				printf 'exec setarch %q -R %q "$@"\n' "$ARCH" \
+					"$L/$tool-build/${PROGPATH[$p]#"$B"/}"
+			} > "$dir/$p"
+			chmod +x "$dir/$p"
+			continue
+		fi
+		if [ "$tool" = ionmem ]; then
+			# The normal build, with ION's trace switched on
+			# first; argv[0] marks the process as ours.
+			{
+				echo '#!/bin/bash'
+				printf 'real=%q\n' "${PROGPATH[$p]}"
+				printf '[ -n "${VGCHECK_REALDIR:-}" ] && real=$VGCHECK_REALDIR/%s\n' \
+					"$p"
+				printf 'd=${VGCHECK_LOGDIR:-%q}\n' "$L/$tool/other"
+				printf 'echo > "$d/%s.$$.ran"\n' "$p"
+				printf '%q start > /dev/null 2>&1\n' "$L/ionmemtrace"
+				printf 'export VGCHECK_EXITDIR=$d\n'
+				printf 'export LD_PRELOAD=%q${LD_PRELOAD:+:$LD_PRELOAD}\n' \
+					"$L/ionmemexit.so"
+				printf 'exec -a %q "$real" "$@"\n' "$L/ionmem/run/$p"
+			} > "$dir/$p"
+			chmod +x "$dir/$p"
+			continue
+		fi
+		{
+			echo '#!/bin/bash'
+			printf 'real=%q\n' "${PROGPATH[$p]}"
+			printf '[ -n "${VGCHECK_REALDIR:-}" ] && real=$VGCHECK_REALDIR/%s\n' \
+				"$p"
+			printf 'exec valgrind --tool=%s' "$tool"
+			# shellcheck disable=SC2046
+			printf ' %q' $(toolflags "$tool") "${COMMON[@]}"
+			printf ' --xml=yes --xml-file="${VGCHECK_LOGDIR:-%s}/%s.%%p.xml"' \
+				"$L/$tool/other" "$p"
+			printf ' --log-file="${VGCHECK_LOGDIR:-%s}/%s.%%p.log"' \
+				"$L/$tool/other" "$p"
+			printf ' "$real" "$@"\n'
+		} > "$dir/$p"
+		chmod +x "$dir/$p"
+	done
+	names+="|"
+	make_killm_shim "$tool" "$dir"
+	is_san "$tool" && return
+	[ "$tool" = ionmem ] && return
+	for shim in pgrep pkill; do
+		real=$PGREP
+		[ $shim = pkill ] && real=$PKILL
+		cat > "$dir/$shim" <<EOF
+#!/usr/bin/env bash
+# vgcheck shim: "-x <wrapped program>" matches its valgrind command line.
+args=("\$@")
+n=\${#args[@]}
+if [ "\$n" -gt 0 ] && [[ "$names" == *"|\${args[n-1]}|"* ]]; then
+	out=()
+	exact=0
+	for ((i = 0; i < n - 1; i++)); do
+		if [ "\${args[i]}" = -x ]; then exact=1; else out+=("\${args[i]}"); fi
+	done
+	if [ "\$exact" -eq 1 ]; then
+		exec $real "\${out[@]}" -f "[v]algrind.*/\${args[n-1]}( |\\\$)"
+	fi
+fi
+exec $real "\$@"
+EOF
+		chmod +x "$dir/$shim"
+	done
+}
+
+#	*	*	Sanitizer builds	*	*	*	*	*
+
+# skipped <tool> <component>: whether the component's .vgcheck file
+# excludes the tool ("skip helgrind drd", with the reason in comments).
+skipped()
+{
+	[ -f "$SRC/$2/.vgcheck" ] || return 1
+	sed -n 's/^skip[[:space:]]//p' "$SRC/$2/.vgcheck" \
+		| tr -s ' \t' '\n\n' | grep -q -x -- "$1"
+}
+
+# build_san <tool>: build the components again with the tool's sanitizer,
+# each in a copy of its build directory under the log directory.  For an
+# in-tree build the copy is the whole component directory, cleaned; for a
+# separate build tree it is the Makefile and dependency files, with the
+# sources taken from the source tree.  (An in-tree source directory cannot
+# serve as VPATH: make would find the normal build's programs there and
+# take them for up to date.)
+build_san()
+{
+	local tool=$1 TB=$L/$1-build c cc d flags=${SAN_FLAGS[$1]} dirs
+	# AddressSanitizer is built with clang where there is one: gcc puts
+	# UBSan in a library of its own, which then writes its findings to
+	# stderr instead of the log.
+	cc=$(makevar "${comps[0]}" CC)
+	[ "$tool" = asan ] && command -v clang > /dev/null && cc=clang
+	echo 'int main(void) { return 0; }' > "$L/.san-probe.c"
+	# shellcheck disable=SC2086
+	if ! ${cc:-cc} $flags "$L/.san-probe.c" -o "$L/.san-probe" \
+			> /dev/null 2>&1; then
+		echo "vgcheck: ${cc:-cc} cannot build with $flags;" \
+			"$tool skipped" >&2
+		return 1
+	fi
+	[ "$tool" = asan ] && [ "$cc" != clang ] && echo "vgcheck: no clang;" \
+		"UBSan's findings go to stderr only, not into the report" >&2
+	if [ "$tool" = coverage ] && ! ${cc:-cc} -shared -fPIC -O1 \
+			"$HERE/covexit.c" -o "$L/covexit.so" > /dev/null 2>&1; then
+		echo "vgcheck: cannot build covexit.so; coverage skipped" >&2
+		return 1
+	fi
+	mkdir -p "$TB"
+	find "$B" -maxdepth 1 -type f -exec cp -p {} "$TB/" \;
+	for c in "${comps[@]}"; do
+		skipped "$tool" "$c" && continue
+		rm -rf "${TB:?}/$c"
+		mkdir -p "$TB/$c"
+		if [ "$(makevar "$c" srcdir)" = . ]; then
+			cp -a "$B/$c/." "$TB/$c/" || return 1
+			# Not "make clean": in the copy, that would try to
+			# regenerate the build system first.
+			find "$TB/$c" -name '*.o' -delete
+			for d in ${COMPPROGS[$c]} ${CHECKPROGS[$c]}; do
+				rm -f "${TB:?}/$c/$d"
+			done
+			dirs=(top_srcdir="$B")
+		else
+			cp -p "$B/$c/Makefile" "$TB/$c/"
+			(cd "$B/$c" && find . -type d -name .deps) \
+				| while read -r d; do
+				mkdir -p "$TB/$c/$d"
+				cp -p "$B/$c/$d"/* "$TB/$c/$d/" 2>/dev/null
+			done
+			dirs=(top_srcdir="$SRC" srcdir="$SRC/$c" VPATH="$SRC/$c")
+		fi
+		echo "== building $c with ${cc:-cc} $flags"
+		# shellcheck disable=SC2086
+		make -s --no-print-directory -C "$TB/$c" "${dirs[@]}" CC="${cc:-cc}" \
+			CFLAGS="${SAN_CFLAGS[$tool]} $flags" LDFLAGS="$flags" \
+			all ${CHECKPROGS[$c]} > "$L/$tool-build.log" 2>&1 \
+			|| { cat "$L/$tool-build.log" >&2;
+			     echo "vgcheck: $tool build of $c failed" >&2;
+			     return 1; }
+		for d in ${COMPPROGS[$c]} ${CHECKPROGS[$c]}; do
+			[ -x "$TB/$c/$d" ] && grep -q -a "${SAN_MARK[$tool]}" \
+				"$TB/$c/$d" && continue
+			echo "vgcheck: $tool build of $c made no instrumented $d" >&2
+			return 1
+		done
+	done
+}
+
+# killm (also run by ionstop) kills the node's processes with SIGKILL.  A
+# program killed that way writes no leak report, no coverage data, and
+# releases none of ION's memory.  The shim stops the node gently first: it
+# stops BP, so the CLAs shut down, then sends the contributions' other
+# programs SIGTERM; for ionmem it then saves ION's allocation trace, which
+# killm would destroy; only then does it run the real killm.
+make_killm_shim()
+{
+	local tool=$1 real save=
+	real=$(command -v killm) || real=killm
+	[ "$tool" = ionmem ] && save="{
+		echo \"== running: \$($PGREP -f \"\$ours\" | tr '\\n' ' ')\"
+		$L/ionmemtrace report
+	} > \"\$d/ionmem.\$(date +%s%N).trace\" 2>&1"
+	cat > "$2/killm" <<EOF
+#!/usr/bin/env bash
+# vgcheck shim: stop the node gently before killm.
+d=\${VGCHECK_LOGDIR:-$L/$tool/other}
+ours=$(printf '%q' "$OURS")
+if pgrep -x rfxclock > /dev/null 2>&1; then
+	timeout 60 bpadmin . > /dev/null 2>&1
+	$PKILL -TERM -f "\$ours"
+	for _ in \$(seq 1 30); do
+		$PGREP -f "\$ours" > /dev/null || break
+		sleep 1
+	done
+	$save
+fi
+[ -n "\${VGCHECK_IONMEM_ONLY:-}" ] && exit 0
+exec $real "\$@"
+EOF
+	chmod +x "$2/killm"
+}
+
+# ionmem: the helper that switches ION's trace on and reads it out, and the
+# library that notes which processes exited normally.
+build_ionmemtrace()
+{
+	local c=${comps[0]} cc
+	cc=$(makevar "$c" CC)
+	# shellcheck disable=SC2046
+	{ ${cc:-cc} -g -O1 $(makevar "$c" ION_CFLAGS) "$HERE/ionmemtrace.c" \
+		-o "$L/ionmemtrace" $(makevar "$c" ION_LIBS) -lpthread &&
+	  ${cc:-cc} -shared -fPIC -O1 "$HERE/ionmemexit.c" \
+		-o "$L/ionmemexit.so"; } > "$L/ionmem-build.log" 2>&1 \
+		|| { cat "$L/ionmem-build.log" >&2;
+		     echo "vgcheck: cannot build ionmemtrace; ionmem skipped" >&2;
+		     return 1; }
+}
+
+#	*	*	The job list, longest first	*	*	*
+
+: > "$L/status.tsv"
+IFS=, read -r -a tools <<< "$TOOLS"
+for tool in tsan asan coverage ionmem; do
+	printf '%s\n' "${tools[@]}" | grep -q -x "$tool" || continue
+	if [ "$tool" = ionmem ]; then
+		build_ionmemtrace && continue
+	else
+		build_san "$tool" && continue
+	fi
+	mapfile -t tools < <(printf '%s\n' "${tools[@]}" | grep -v -x "$tool")
+done
+[ ${#tools[@]} -gt 0 ] || exit 2
+for tool in "${tools[@]}"; do
+	make_wrappers "$tool"
+	for c in "${comps[@]}"; do
+		skipped "$tool" "$c" \
+			&& printf '%s\t%s\n' "$tool" "$c" >> "$L/skipped.tsv"
+	done
+done
+
+jobs_list=()
+if [ "$DO_INTEG" -eq 1 ]; then
+	for tool in "${tools[@]}"; do
+		scale=${SCALE:-8}
+		case $tool in helgrind | drd) [ -z "$SCALE" ] && scale=20 ;; esac
+		for c in "${comps[@]}"; do
+			skipped "$tool" "$c" && continue
+			for t in "$SRC/$c"/tests/*/; do
+				t=${t%/}
+				[ -f "$t/dotest" ] || continue
+				name="${c//\//_}__${t##*/}"
+				printf '%s\n' "$name" | grep -q -E -- "$FILTER" \
+					|| continue
+				dur=$(head -1 "$t/.DURATION" 2>/dev/null \
+					| tr -dc '0-9')
+				to=$(( ${dur:-60} * scale ))
+				[ "$to" -lt 300 ] && to=300
+				[ "$to" -gt 3600 ] && to=3600
+				jobs_list+=("${dur:-60} $(printf '%q ' integ \
+					"$tool" "$c" "$t" "$name" "$to" \
+					"${COMPPROGS[$c]}")")
+			done
+		done
+	done
+fi
+if [ ${#jobs_list[@]} -gt 0 ]; then
+	mapfile -t jobs_list < <(printf '%s\n' "${jobs_list[@]}" \
+		| sort -k1,1nr -s | cut -d' ' -f2-)
+fi
+if [ "$DO_UNIT" -eq 1 ]; then
+	for tool in "${tools[@]}"; do
+		[ "$tool" = ionmem ] && continue	# unit tests use no ION
+		for c in "${comps[@]}"; do
+			skipped "$tool" "$c" && continue
+			for p in ${CHECKPROGS[$c]}; do
+				jobs_list+=("$(printf '%q ' unit "$tool" "$c" "$p")")
+			done
+		done
+	done
+fi
+
+#	*	*	Running		*	*	*	*	*	*
+
+export VGC_SRC=$SRC VGC_B=$B VGC_L=$L VGC_PGREP=$PGREP VGC_PKILL=$PKILL
+export VGC_ALLPROGS=$ALLPROGS
+VGC_PROGPATHS=$(for p in "${!PROGPATH[@]}"; do
+	printf '%s %s\n' "$p" "${PROGPATH[$p]}"
+done)
+export VGC_PROGPATHS
+
+if [ "$ISO" -eq 1 ]; then
+	echo "== ${#jobs_list[@]} jobs, up to $JOBS at a time, each in its own" \
+		"namespaces"
+else
+	echo "== ${#jobs_list[@]} jobs, one at a time in the host's namespaces"
+fi
+
+for spec in "${jobs_list[@]}"; do
+	while [ "$(jobs -rp | wc -l)" -ge "$JOBS" ]; do
+		wait -n
+	done
+	eval "set -- $spec"
+	kind=$1
+	shift
+	if [ "$kind" = integ ]; then
+		echo "== $1 $2/tests/${3##*/} (up to ${5}s)"
+	fi
+	if [ "$ISO" -eq 1 ]; then
+		"${NS[@]}" -- "$BASH" "$0" --job "$kind" "$@" 1 &
+	else
+		"run_$kind" "$@" 0 &
+	fi
+done
+wait
+
+roots=(--root "$SRC")
+[ "$B" != "$SRC" ] && roots+=(--root "$B")
+python3 -I "$HERE/vgreport.py" "${roots[@]}" "$L" | tee "$L/report.txt"
+exit "${PIPESTATUS[0]}"

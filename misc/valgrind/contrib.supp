@@ -1,0 +1,20 @@
+# Valgrind suppressions for findings in the contributions' own code that have
+# been checked and found to be false positives.  vgcheck passes this file to
+# every tool; valgrind's default suppressions still apply as well.
+#
+# Add an entry only once the finding is understood, say why it is not a bug,
+# and keep it as narrow as the stack allows: vgreport.py prints a ready-made
+# suppression under each finding.  Findings in ION or other libraries need no
+# entry here; the report already sets them apart.
+
+# bptun configures an IPv6 address with ioctl(SIOCSIFADDR) on an AF_INET6
+# socket, which takes a struct in6_ifreq (24 bytes).  Valgrind checks every
+# SIOCSIFADDR argument as a struct ifreq (40 bytes) and so reports the 16
+# bytes past the end of the in6_ifreq as uninitialised.
+{
+   bptun-ipv6-SIOCSIFADDR-takes-in6_ifreq
+   Memcheck:Param
+   ioctl(SIOCSIF*ADDR)
+   fun:ioctl
+   fun:setIpv6Addr
+}
