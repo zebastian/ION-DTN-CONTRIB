@@ -7,7 +7,9 @@
 			transmitting over the session to that node (reusing an
 			existing session to the node when one exists).
 									*/
+#include "platform.h"		/*	First: ION's feature-test macros.	*/
 #include "quicsession.h"
+#include <errno.h>
 
 /*	Receive-side state: the acquisition work area and attendant into which
  *	every inbound bundle (on any connection) is injected.		*/
@@ -79,10 +81,16 @@ static int acquireBundle(void *user, unsigned char *bundle, int len)
 static uvast nodeNbrFromEid(const char *eid)
 {
 	uvast node = 0;
+	char *end;
 
 	if (eid != NULL && strncmp(eid, "ipn:", 4) == 0)
 	{
-		oK(sscanf(eid + 4, UVAST_FIELDSPEC, &node));
+		errno = 0;
+		node = strtoull(eid + 4, &end, 10);
+		if (errno != 0 || end == eid + 4 || (*end != '.' && *end != '\0'))
+		{
+			node = 0;
+		}
 	}
 
 	return node;
@@ -246,7 +254,7 @@ static int ensureNeighbor(uvast nodeNbr, const char *outductName, VOutduct *vduc
 	if (parseQuicDuctName(outductName, host, &port) < 0)
 	{
 		writeMemoNote("[?] quiccla: bad quic outduct name",
-				(char *) outductName);
+				(char *) (uintptr_t) outductName);
 		return 0;
 	}
 

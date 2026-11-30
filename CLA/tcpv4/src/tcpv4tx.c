@@ -25,6 +25,7 @@
 			bundle it was carrying rather than losing it.
 								*/
 
+#include "platform.h"		/*	First: ION's feature-test macros.	*/
 #include "tcpv4sessint.h"
 #include <errno.h>
 #include <string.h>
@@ -231,7 +232,7 @@ static int sendSegments(Tcpv4Conn *conn, Tcpv4Xfer *x, const char *data,
 		iov[used].iov_base = hdrs[segs];
 		iov[used].iov_len = hdrLen;
 		used++;
-		iov[used].iov_base = (void *) (data + consumed);
+		iov[used].iov_base = (void *) (uintptr_t) (data + consumed);
 		iov[used].iov_len = chunk;
 		used++;
 		segs++;
@@ -625,7 +626,7 @@ int tcpv4EngineSendTo(Tcpv4Engine *e, const char *nodeId,
 				pthread_mutex_unlock(&e->mutex);
 				writeMemoNote("[?] tcpv4cla timed out waiting"
 					      " for a session to",
-						(char *) ductName);
+						(char *) (uintptr_t) ductName);
 				return -1;
 			}
 

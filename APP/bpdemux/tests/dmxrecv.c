@@ -6,6 +6,7 @@
 			until <count> bundles have come or <seconds> pass
 			without one.  Exit 0 if all came, 1 if not.	*/
 
+#include "platform.h"		/*	First: ION's feature-test macros.	*/
 #include "bp.h"
 
 #include <stdio.h>

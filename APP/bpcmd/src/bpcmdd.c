@@ -29,6 +29,7 @@
 	Author: Sebastian Jennen
 									*/
 
+#include "platform.h"		/*	First: ION's feature-test macros.	*/
 #include <bp.h>
 #include <ctype.h>
 #include <errno.h>
@@ -45,6 +46,7 @@
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include "contribnum.h"
 
 #ifndef PATH_MAX
 #define PATH_MAX 4096
@@ -789,8 +791,7 @@ int main(int argc, char **argv)
 			break;
 
 		case 't':
-			replyTtl = atoi(optarg);
-			if (replyTtl <= 0)
+			if (contribParseInt(optarg, 1, INT_MAX, &replyTtl) < 0)
 			{
 				PUTS("bpcmdd: ttl must be a positive integer.");
 				return 1;

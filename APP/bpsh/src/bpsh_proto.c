@@ -3,6 +3,7 @@
  * shared frame send/receive helpers used by bpsh and bpshd.
  */
 
+#include "platform.h"		/*	First: ION's feature-test macros.	*/
 #include "bpsh_proto.h"
 #include "ioncompat.h"
 

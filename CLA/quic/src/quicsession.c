@@ -6,6 +6,7 @@
 			XFER_SEGMENT messages on separate data streams.
 								*/
 
+#include "platform.h"		/*	First: ION's feature-test macros.	*/
 #include "quicsession.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -372,6 +373,7 @@ static void sessNegotiate(QuicConn *qc, const QuicSessInit *peer)
 static void notePeerNode(QuicConn *qc, const QuicSessInit *peer)
 {
 	char  idbuf[64];
+	char *end;
 	int   len;
 	uvast node = 0;
 
@@ -384,10 +386,15 @@ static void notePeerNode(QuicConn *qc, const QuicSessInit *peer)
 			(int) sizeof(idbuf) - 1;
 	memcpy(idbuf, peer->nodeId, len);
 	idbuf[len] = '\0';
-	if (strncmp(idbuf, "ipn:", 4) == 0
-			&& sscanf(idbuf + 4, UVAST_FIELDSPEC, &node) == 1)
+	if (strncmp(idbuf, "ipn:", 4) == 0)
 	{
-		qc->peerNode = node;
+		errno = 0;
+		node = strtoull(idbuf + 4, &end, 10);
+		if (errno == 0 && end != idbuf + 4
+				&& (*end == '.' || *end == '\0'))
+		{
+			qc->peerNode = node;
+		}
 	}
 }
 
@@ -1121,13 +1128,6 @@ static int setupTls(QuicSession *s, QuicConn *qc, int isServer)
 
 /*	*	*	UDP / packet I/O	*	*	*	*/
 
-static void makePath(ngtcp2_path *path, ngtcp2_path_storage *ps, QuicConn *qc)
-{
-	ngtcp2_path_storage_init(ps, (struct sockaddr *) &qc->local, qc->localLen,
-			(struct sockaddr *) &qc->remote, qc->remoteLen, NULL);
-	*path = ps->path;
-}
-
 /*	If an XFER_ACK is pending and the single ACK buffer is free, encode
  *	the latest cumulative acknowledgement into it.  Called by the I/O
  *	thread only, so the ACK fields need no lock.			*/
@@ -1234,7 +1234,7 @@ static int writeConn(QuicConn *qc)
 
 		if (chan != 0)
 		{
-			datav.base = (uint8_t *) curData + curOff;
+			datav.base = (uint8_t *) (uintptr_t) curData + curOff;
 			datav.len = curLen - curOff;
 			pv = &datav;
 			pvcnt = 1;
@@ -1261,7 +1261,7 @@ static int writeConn(QuicConn *qc)
 		if (nwrite < 0)
 		{
 			writeMemoNote("[?] quic: writev_stream failed",
-					(char *) ngtcp2_strerror((int) nwrite));
+					(char *) (uintptr_t) ngtcp2_strerror((int) nwrite));
 			qc->failed = 1;
 			return -1;
 		}
@@ -1440,7 +1440,7 @@ static int feedConn(QuicConn *qc, const uint8_t *pkt, size_t pktlen)
 #endif
 		isprintf(note, sizeof note,
 				"%s (peer close type %d, code %llu)",
-				(char *) ngtcp2_strerror(rc), (int) ccerr->type,
+				ngtcp2_strerror(rc), (int) ccerr->type,
 				(unsigned long long) ccerr->error_code);
 		writeMemoNote("[?] quic: read_pkt failed", note);
 		qc->failed = 1;

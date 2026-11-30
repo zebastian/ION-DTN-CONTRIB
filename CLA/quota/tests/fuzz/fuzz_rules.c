@@ -14,6 +14,8 @@
 	and a bucket must stay within its bounds.
 									*/
 
+#define _POSIX_C_SOURCE 200809L	/*	strdup and friends.	*/
+
 #include "quotarules.h"
 
 #include <stdlib.h>

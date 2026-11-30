@@ -9,6 +9,7 @@
         flush thread commits them in one transaction once the batch is
         full or a short flush window elapses.
                                                                 */
+#include "platform.h"		/*	First: ION's feature-test macros.	*/
 #include <errno.h>
 #include <time.h>
 #include "mysqlcla.h"

@@ -10,6 +10,8 @@
 	label must resolve to a rule's service or the default.
 									*/
 
+#define _POSIX_C_SOURCE 200809L	/*	strdup and friends.	*/
+
 #include "dmxrules.h"
 
 #include <stdlib.h>

@@ -11,6 +11,7 @@
 			zclo -T) hands its bundles on to, sending each to the
 			node its plan named.
 									*/
+#include "platform.h"		/*	First: ION's feature-test macros.	*/
 #include "tcpv4session.h"
 #include "tcpv4tls.h"
 
@@ -554,7 +555,7 @@ static int ensureNeighbor(const char *nodeId, const char *outductName,
 	if (parseTcpv4DuctName(outductName, host, &port) < 0)
 	{
 		writeMemoNote("[?] tcpv4cla: bad tcpv4 outduct name",
-				(char *) outductName);
+				(char *) (uintptr_t) outductName);
 		return 0;
 	}
 

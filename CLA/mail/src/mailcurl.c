@@ -1,11 +1,13 @@
 /*	mailcurl.c:	libcurl SMTP/POP3 transport for the mail CLA.	*/
 
+#include "platform.h"		/*	First: ION's feature-test macros.	*/
 #include "mailcurl.h"
 
 #include <string.h>
 #include <stdlib.h>
 #include <stdio.h>
 #include <curl/curl.h>
+#include "contribnum.h"
 
 int	mailCurlGlobalInit(void)
 {
@@ -64,8 +66,7 @@ int	mailParseServerSpec(const char *spec, char *host, int *port,
 
 		memcpy(host, hostpart, hostLen);
 		host[hostLen] = '\0';
-		*port = atoi(colon + 1);
-		if (*port <= 0 || *port > 65535)
+		if (contribParseInt(colon + 1, 1, 65535, port) < 0)
 		{
 			return -1;
 		}
@@ -298,13 +299,19 @@ int	mailPop3Poll(const MailServer *srv, MailMsgCb cb, void *ctx,
 			line != NULL && rc == 0;
 			line = strtok_r(NULL, "\r\n", &saveptr))
 	{
-		int	msgnum = atoi(line);
+		char	*end;
+		long	n = strtol(line, &end, 10);
+		int	msgnum;
 		int	action;
 
-		if (msgnum <= 0)
+		/*	A LIST line is "<number> <size>".		*/
+		if (end == line || (*end != ' ' && *end != '\0') || n <= 0
+				|| n > INT_MAX)
 		{
 			continue;
 		}
+
+		msgnum = (int) n;
 
 		/*	RETR message msgnum.				*/
 

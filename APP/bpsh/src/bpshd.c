@@ -11,6 +11,7 @@
  *
  */
 
+#include "platform.h"		/*	First: ION's feature-test macros.	*/
 #include <bp.h>
 #include <pwd.h>
 #include <fnmatch.h>
@@ -483,7 +484,7 @@ static void pruneIdleSessions(void)
 		if (bpshSessionExpired(sessions[i]))
 		{
 			writeMemoNote("[i] bpshd reaping idle session",
-					(char *) bpshSessionEid(sessions[i]));
+					(char *) (uintptr_t) bpshSessionEid(sessions[i]));
 			/*	removeSession swaps the last entry into slot i,
 			 *	so re-check i rather than advancing.		*/
 			removeSession(sessions[i]);

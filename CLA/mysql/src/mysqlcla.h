@@ -342,7 +342,7 @@ static MYSQL *mysqlClaConnect(const MysqlClaConfig *cfg)
  * text, or empty strings if extraction fails.  Returns 0 on success,
  * -1 if the primary block can't be parsed.
  */
-static int mysqlExtractEids(unsigned char *buf, int len, char *src, int srcLen,
+static inline int mysqlExtractEids(unsigned char *buf, int len, char *src, int srcLen,
 		char *dst, int dstLen)
 {
 	unsigned char *cursor = buf;
@@ -423,7 +423,7 @@ static int mysqlExtractEids(unsigned char *buf, int len, char *src, int srcLen,
  * (ipn:<ownNodeNbr>.*) is derived from ION.  buf must hold the escaped
  * pattern produced by the caller via mysql_real_escape_string.
  */
-static void mysqlOwnEidPattern(const MysqlClaConfig *cfg, char *buf, int bufLen)
+static inline void mysqlOwnEidPattern(const MysqlClaConfig *cfg, char *buf, int bufLen)
 {
 	if (cfg->dstFilter[0] != '\0')
 	{

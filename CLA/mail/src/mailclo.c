@@ -3,8 +3,10 @@
 			optional digest interval batches several bundles
 			into a single message.				*/
 
+#include "platform.h"		/*	First: ION's feature-test macros.	*/
 #include "mailcurl.h"
 #include <time.h>
+#include "contribnum.h"
 
 static sm_SemId		mailcloSemaphore(sm_SemId *semid)
 {
@@ -87,15 +89,30 @@ static int	parseCloArgs(int argc, char *argv[], MailCloConfig *cfg)
 		}
 		else if (strcmp(argv[i], "-d") == 0 && i + 1 < argc)
 		{
-			cfg->digestSecs = atoi(argv[++i]);
+			if (contribParseInt(argv[++i], INT_MIN, INT_MAX,
+					&cfg->digestSecs) < 0)
+			{
+				putErrmsg("mailclo: bad -d interval.", argv[i]);
+				return -1;
+			}
 		}
 		else if (strcmp(argv[i], "-m") == 0 && i + 1 < argc)
 		{
-			cfg->maxBundles = atoi(argv[++i]);
+			if (contribParseInt(argv[++i], INT_MIN, INT_MAX,
+					&cfg->maxBundles) < 0)
+			{
+				putErrmsg("mailclo: bad -m bundle count.", argv[i]);
+				return -1;
+			}
 		}
 		else if (strcmp(argv[i], "-M") == 0 && i + 1 < argc)
 		{
-			cfg->maxBytes = atol(argv[++i]);
+			if (contribParseLong(argv[++i], LONG_MIN, LONG_MAX,
+					&cfg->maxBytes) < 0)
+			{
+				putErrmsg("mailclo: bad -M byte count.", argv[i]);
+				return -1;
+			}
 		}
 		else
 		{

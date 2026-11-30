@@ -12,6 +12,7 @@
 			thread alone; the clock thread only reads rxActive.
 								*/
 
+#include "platform.h"		/*	First: ION's feature-test macros.	*/
 #include "tcpv4sessint.h"
 #include <string.h>
 

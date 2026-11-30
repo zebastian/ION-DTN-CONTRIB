@@ -2,6 +2,8 @@
 			file format of the quota CLA (see quotarules.h).
 			Plain C, no ION.				*/
 
+#define _POSIX_C_SOURCE 200809L	/*	strdup and friends.	*/
+
 #include "quotarules.h"
 
 #include <stdio.h>

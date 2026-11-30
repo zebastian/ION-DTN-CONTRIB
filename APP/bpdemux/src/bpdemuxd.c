@@ -5,6 +5,7 @@
 			status reports are those the sender gave it
 			(see doc/design.md).				*/
 
+#include "platform.h"		/*	First: ION's feature-test macros.	*/
 #include "bpdemux.h"
 
 /*	Exported by libbp (libbpP.c) in 4.1.4 and 4.2.x, but declared

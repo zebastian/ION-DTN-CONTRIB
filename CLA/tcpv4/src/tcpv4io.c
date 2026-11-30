@@ -16,6 +16,7 @@
 			buffer that one stream read fills.
 								*/
 
+#include "platform.h"		/*	First: ION's feature-test macros.	*/
 #include "tcpv4sessint.h"
 #include <errno.h>
 #include <netinet/in.h>
@@ -204,7 +205,7 @@ static int connSendLocked(Tcpv4Conn *conn, const void *data, int len)
 		return tcpv4TlsSend(conn->tls, data, len) == len ? 0 : -1;
 	}
 
-	return itcp_send(&conn->sock, (char *) data, len) == len ? 0 : -1;
+	return itcp_send(&conn->sock, (char *) (uintptr_t) data, len) == len ? 0 : -1;
 }
 
 int tcpv4ConnSend(Tcpv4Conn *conn, const void *data, int len)

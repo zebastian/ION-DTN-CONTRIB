@@ -13,6 +13,7 @@
  * remote shell's working directory in the prompt.
  */
 
+#include "platform.h"		/*	First: ION's feature-test macros.	*/
 #include <bp.h>
 #include <pthread.h>
 #include <unistd.h>

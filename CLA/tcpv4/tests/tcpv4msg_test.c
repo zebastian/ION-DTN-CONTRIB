@@ -235,29 +235,29 @@ static void test_msg_reject(void)
 
 static void test_xfer_length_ext(void)
 {
-	uint8_t	 buf[64];
+	uint8_t	 ext[64];
 	uint8_t	 other[TMSG_EXT_HDR_LEN + 2];
 	uint8_t	 list[128];
 	uint64_t length = 0;
 	int	 n;
 
-	n = tcpv4MsgEncodeXferLengthExt(buf, sizeof(buf), 0x0102030405060708ULL);
+	n = tcpv4MsgEncodeXferLengthExt(ext, sizeof(ext), 0x0102030405060708ULL);
 	assert(n == TMSG_XFEREXT_LENGTH_LEN);
-	assert(buf[0] == 0); /* Not CRITICAL.				*/
-	assert(buf[1] == 0 && buf[2] == TMSG_XFEREXT_LENGTH);
-	assert(buf[3] == 0 && buf[4] == 8);
+	assert(ext[0] == 0); /* Not CRITICAL.				*/
+	assert(ext[1] == 0 && ext[2] == TMSG_XFEREXT_LENGTH);
+	assert(ext[3] == 0 && ext[4] == 8);
 
-	assert(tcpv4MsgFindXferLength(buf, n, &length) == 1);
+	assert(tcpv4MsgFindXferLength(ext, n, &length) == 1);
 	assert(length == 0x0102030405060708ULL);
 
 	/*	An empty list simply has no item.			*/
 
-	assert(tcpv4MsgFindXferLength(buf, 0, &length) == 0);
+	assert(tcpv4MsgFindXferLength(ext, 0, &length) == 0);
 
 	/*	A list whose item runs past its declared length is a
 	 *	reception failure, not an absent item.			*/
 
-	assert(tcpv4MsgFindXferLength(buf, n - 1, &length) == -1);
+	assert(tcpv4MsgFindXferLength(ext, n - 1, &length) == -1);
 
 	/*	The item is found behind an item of another type.	*/
 
@@ -269,7 +269,7 @@ static void test_xfer_length_ext(void)
 	other[5] = 0xAA;
 	other[6] = 0xBB;
 	memcpy(list, other, sizeof(other));
-	memcpy(list + sizeof(other), buf, n);
+	memcpy(list + sizeof(other), ext, n);
 	length = 0;
 	assert(tcpv4MsgFindXferLength(list, sizeof(other) + n, &length) == 1);
 	assert(length == 0x0102030405060708ULL);
@@ -277,10 +277,10 @@ static void test_xfer_length_ext(void)
 	/*	A Transfer Length item of the wrong size is ignored rather
 	 *	than believed.						*/
 
-	buf[4] = 4;
-	assert(tcpv4MsgFindXferLength(buf, n, &length) == -1);
+	ext[4] = 4;
+	assert(tcpv4MsgFindXferLength(ext, n, &length) == -1);
 
-	assert(tcpv4MsgEncodeXferLengthExt(buf, 4, 1) == -1);
+	assert(tcpv4MsgEncodeXferLengthExt(ext, 4, 1) == -1);
 }
 
 static void test_encode_overflow(void)

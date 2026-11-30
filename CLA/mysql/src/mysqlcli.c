@@ -6,6 +6,7 @@
                         nodes may share one table; each picks up only
                         its own rows.
                                                                 */
+#include "platform.h"		/*	First: ION's feature-test macros.	*/
 #include "mysqlcla.h"
 
 typedef struct

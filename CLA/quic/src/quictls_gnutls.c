@@ -3,6 +3,7 @@
 				layer (see quictls.h).
 									*/
 
+#include "platform.h"		/*	First: ION's feature-test macros.	*/
 #include "quictls.h"
 #include <gnutls/crypto.h>
 #include <gnutls/gnutls.h>
@@ -137,7 +138,7 @@ QuicTlsConn *quicTlsConnNew(const QuicClaConfig *cfg, QuicTlsCreds *creds,
 		}
 	}
 
-	alpn.data = (unsigned char *) cfg->alpn;
+	alpn.data = (unsigned char *) (uintptr_t) cfg->alpn;
 	alpn.size = strlen(cfg->alpn);
 	gnutls_alpn_set_protocols(conn->session, &alpn, 1, 0);
 

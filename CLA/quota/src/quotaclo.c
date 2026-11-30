@@ -4,6 +4,7 @@
 			unchanged, onto the target duct named on its
 			command line (see doc/design.md).		*/
 
+#include "platform.h"		/*	First: ION's feature-test macros.	*/
 #include "quotacl.h"
 
 #include <pthread.h>
@@ -948,7 +949,7 @@ static int	findTarget(CloState *st, const char *expr)
 		return -1;
 	}
 
-	findOutduct(protocol, (char *) name, &st->target, &elt);
+	findOutduct(protocol, (char *) (uintptr_t) name, &st->target, &elt);
 	if (elt == 0)
 	{
 		putErrmsg("quotaclo: no such target duct.", expr);

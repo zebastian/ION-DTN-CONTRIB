@@ -3,6 +3,7 @@
 				layer (see tcpv4tls.h).
 									*/
 
+#include "platform.h"		/*	First: ION's feature-test macros.	*/
 #include "tcpv4tls.h"
 #include "tcpv4x509.h"
 #include <errno.h>
@@ -65,8 +66,8 @@ Tcpv4TlsCreds *tcpv4TlsCredsNew(const Tcpv4ClaConfig *cfg, int isServer)
 		if (rc < 1) /* Negative on error, 0 if it held no CA.	*/
 		{
 			putErrmsg("tcpv4cla: can't load CA file.",
-					rc < 0 ? (char *) gnutls_strerror(rc)
-					       : (char *) cfg->caFile);
+					rc < 0 ? gnutls_strerror(rc)
+					       : cfg->caFile);
 			gnutls_certificate_free_credentials(creds->cred);
 			MRELEASE(creds);
 			return NULL;
@@ -106,8 +107,8 @@ Tcpv4TlsCreds *tcpv4TlsCredsNew(const Tcpv4ClaConfig *cfg, int isServer)
 		if (rc < 1)
 		{
 			putErrmsg("tcpv4cla: can't load CRL file.",
-					rc < 0 ? (char *) gnutls_strerror(rc)
-					       : (char *) cfg->crlFile);
+					rc < 0 ? gnutls_strerror(rc)
+					       : cfg->crlFile);
 			gnutls_certificate_free_credentials(creds->cred);
 			MRELEASE(creds);
 			return NULL;
@@ -130,7 +131,7 @@ Tcpv4TlsCreds *tcpv4TlsCredsNew(const Tcpv4ClaConfig *cfg, int isServer)
 				!= 0)
 		{
 			putErrmsg("tcpv4cla: can't load cert/key.",
-					(char *) cfg->certFile);
+					cfg->certFile);
 			gnutls_certificate_free_credentials(creds->cred);
 			MRELEASE(creds);
 			return NULL;
@@ -195,7 +196,7 @@ Tcpv4TlsConn *tcpv4TlsHandshake(const Tcpv4ClaConfig *cfg,
 			!= 0)
 	{
 		putErrmsg("tcpv4cla: bad TLS priority string.",
-				(char *) errPos);
+				errPos);
 		gnutls_deinit(conn->session);
 		MRELEASE(conn);
 		return NULL;
@@ -275,11 +276,11 @@ Tcpv4TlsConn *tcpv4TlsHandshake(const Tcpv4ClaConfig *cfg,
 		{
 			writeMemoNote("[?] tcpv4cla: peer's certificate has"
 				      " been revoked by its issuer;",
-					(char *) hostName);
+					(char *) (uintptr_t) hostName);
 		}
 
 		putErrmsg("tcpv4cla: TLS handshake failed.",
-				(char *) gnutls_strerror(rc));
+				gnutls_strerror(rc));
 		gnutls_deinit(conn->session);
 		MRELEASE(conn);
 		return NULL;

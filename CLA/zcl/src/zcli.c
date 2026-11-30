@@ -3,6 +3,7 @@
 		decompresses them and hands the bundles inside to ION as
 		if received from a neighbor (see doc/design.md).	*/
 
+#include "platform.h"		/*	First: ION's feature-test macros.	*/
 #include "zclcla.h"
 
 static BpSAP	sap = NULL;
@@ -95,7 +96,7 @@ static int	injectBundle(void *ctx, const unsigned char *bundle, size_t len)
 	AcqWorkArea	*work = (AcqWorkArea *) ctx;
 
 	if (bpBeginAcq(work, 0, NULL) < 0
-	|| bpContinueAcq(work, (char *) bundle, len, 0, 0) < 0
+	|| bpContinueAcq(work, (char *) (uintptr_t) bundle, len, 0, 0) < 0
 	|| bpEndAcq(work) < 0)
 	{
 		putErrmsg("zcli can't acquire bundle.", NULL);

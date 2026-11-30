@@ -3,11 +3,13 @@
 		the stream, cut into carrier bundles, to the peer endpoint
 		that names the duct (see doc/design.md).		*/
 
+#include "platform.h"		/*	First: ION's feature-test macros.	*/
 #include "zclcla.h"
 
 #include <fcntl.h>
 #include <unistd.h>
 #include <zstd.h>
+#include "contribnum.h"
 
 typedef struct
 {
@@ -19,7 +21,7 @@ typedef struct
 	int		windowLog;	/*	-W			*/
 	int		lifetime;	/*	-L: the most, and default	*/
 	int		priority;	/*	-p: when a bundle has none	*/
-	char		*target;	/*	-T: carriers go here	*/
+	const char	*target;	/*	-T: carriers go here	*/
 } ZclCloConfig;
 
 typedef struct
@@ -135,9 +137,8 @@ static int	parseCloArgs(int argc, char *argv[], ZclCloConfig *cfg)
 		{
 			/*	zstd levels below 1 are its fast modes.	*/
 
-			cfg->level = atoi(arg);
-			if (cfg->level < ZSTD_minCLevel()
-			|| cfg->level > ZSTD_maxCLevel())
+			if (contribParseInt(arg, ZSTD_minCLevel(),
+					ZSTD_maxCLevel(), &cfg->level) < 0)
 			{
 				putErrmsg("zclo: bad level.", arg);
 				return -1;
@@ -162,7 +163,7 @@ static int	parseCloArgs(int argc, char *argv[], ZclCloConfig *cfg)
 
 		if (strcmp(opt, "-T") == 0 && arg)
 		{
-			cfg->target = (char *) arg;
+			cfg->target = arg;
 			i++;
 			continue;
 		}
@@ -717,7 +718,7 @@ static int	findTarget(CloState *st, char *ductName, const char *expr)
 		return -1;
 	}
 
-	findOutduct(protocol, (char *) slash + 1, &st->target, &elt);
+	findOutduct(protocol, (char *) (uintptr_t) slash + 1, &st->target, &elt);
 	if (elt == 0)
 	{
 		putErrmsg("zclo: no such target duct.", expr);

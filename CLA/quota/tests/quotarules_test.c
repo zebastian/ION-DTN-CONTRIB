@@ -1,5 +1,7 @@
 /*	quotarules_test.c:	unit tests for the quota rules (no ION).	*/
 
+#define _POSIX_C_SOURCE 200809L	/*	strdup and friends.	*/
+
 #include "quotarules.h"
 
 #include <stdio.h>

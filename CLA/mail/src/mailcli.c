@@ -2,7 +2,9 @@
 			Polls a mailbox, extracts bundles from each
 			message and injects them into ION.		*/
 
+#include "platform.h"		/*	First: ION's feature-test macros.	*/
 #include "mailcurl.h"
+#include "contribnum.h"
 
 typedef struct
 {
@@ -92,7 +94,12 @@ static int	parseCliArgs(int argc, char *argv[], MailCliConfig *cfg)
 		}
 		else if (strcmp(argv[i], "-i") == 0 && i + 1 < argc)
 		{
-			cfg->pollSecs = atoi(argv[++i]);
+			if (contribParseInt(argv[++i], INT_MIN, INT_MAX,
+					&cfg->pollSecs) < 0)
+			{
+				putErrmsg("mailcli: bad -i interval.", argv[i]);
+				return -1;
+			}
 		}
 		else
 		{
@@ -130,7 +137,7 @@ static int	injectBundle(void *ctx, const unsigned char *bundle, size_t len)
 	}
 
 	if (bpBeginAcq(ic->work, 0, NULL) < 0
-	|| bpContinueAcq(ic->work, (char *) bundle, len, 0, 0) < 0
+	|| bpContinueAcq(ic->work, (char *) (uintptr_t) bundle, len, 0, 0) < 0
 	|| bpEndAcq(ic->work) < 0)
 	{
 		putErrmsg("mailcli can't acquire bundle from mail.", NULL);

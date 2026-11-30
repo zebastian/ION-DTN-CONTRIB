@@ -3,6 +3,7 @@
 			daemon.  Publishes bundles to an MQTT broker
 			for delivery to remote nodes.
 								*/
+#include "platform.h"		/*	First: ION's feature-test macros.	*/
 #include "mqttcla.h"
 
 static sm_SemId		mqttcloSemaphore(sm_SemId *semid)

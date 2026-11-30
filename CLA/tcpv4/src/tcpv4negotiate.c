@@ -15,6 +15,7 @@
 			applied.
 								*/
 
+#include "platform.h"		/*	First: ION's feature-test macros.	*/
 #include "tcpv4sessint.h"
 #include <string.h>
 

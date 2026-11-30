@@ -9,10 +9,12 @@
 			own translation unit rather than in tcpv4cla.h.
 								*/
 
+#include "platform.h"		/*	First: ION's feature-test macros.	*/
 #include "tcpv4cla.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "contribnum.h"
 
 /*
  * Parse a duct name of the form "host[:port]" into components, where host
@@ -71,8 +73,7 @@ int parseTcpv4DuctName(const char *ductName, char *host, int *port)
 	host[hostLen] = '\0';
 
 	if (colon != NULL
-			&& (sscanf(colon + 1, "%d", port) != 1 || *port <= 0
-					|| *port > 65535))
+			&& contribParseInt(colon + 1, 1, 65535, port) < 0)
 	{
 		return -1;
 	}
@@ -253,9 +254,8 @@ int parseTcpv4Args(int argc, char *argv[], Tcpv4ClaConfig *cfg)
 		}
 		else if (strcmp(argv[i], "-K") == 0 && i + 1 < argc)
 		{
-			cfg->keepalive = atoi(argv[++i]);
-			if (cfg->keepalive < 0
-					|| cfg->keepalive > TCPV4_MAX_KEEPALIVE)
+			if (contribParseInt(argv[++i], 0, TCPV4_MAX_KEEPALIVE,
+					&cfg->keepalive) < 0)
 			{
 				putErrmsg("tcpv4cla: bad -K interval.",
 						argv[i]);
@@ -264,7 +264,13 @@ int parseTcpv4Args(int argc, char *argv[], Tcpv4ClaConfig *cfg)
 		}
 		else if (strcmp(argv[i], "-t") == 0 && i + 1 < argc)
 		{
-			cfg->idleSec = atoi(argv[++i]);
+			if (contribParseInt(argv[++i], INT_MIN, INT_MAX,
+					&cfg->idleSec) < 0)
+			{
+				putErrmsg("tcpv4cla: bad -t idle time.", argv[i]);
+				return -1;
+			}
+
 			if (cfg->idleSec < 0)
 			{
 				cfg->idleSec = 0;
@@ -272,9 +278,8 @@ int parseTcpv4Args(int argc, char *argv[], Tcpv4ClaConfig *cfg)
 		}
 		else if (strcmp(argv[i], "-S") == 0 && i + 1 < argc)
 		{
-			cfg->segmentMru = atoi(argv[++i]);
-			if (cfg->segmentMru < 1
-					|| cfg->segmentMru > TCPV4CLA_BUFSZ)
+			if (contribParseInt(argv[++i], 1, TCPV4CLA_BUFSZ,
+					&cfg->segmentMru) < 0)
 			{
 				putErrmsg("tcpv4cla: bad -S segment MRU.",
 						argv[i]);
@@ -283,9 +288,8 @@ int parseTcpv4Args(int argc, char *argv[], Tcpv4ClaConfig *cfg)
 		}
 		else if (strcmp(argv[i], "-M") == 0 && i + 1 < argc)
 		{
-			cfg->transferMru = atoi(argv[++i]);
-			if (cfg->transferMru < 1
-					|| cfg->transferMru > TCPV4CLA_BUFSZ)
+			if (contribParseInt(argv[++i], 1, TCPV4CLA_BUFSZ,
+					&cfg->transferMru) < 0)
 			{
 				putErrmsg("tcpv4cla: bad -M transfer MRU.",
 						argv[i]);
@@ -294,18 +298,27 @@ int parseTcpv4Args(int argc, char *argv[], Tcpv4ClaConfig *cfg)
 		}
 		else if (strcmp(argv[i], "-r") == 0 && i + 1 < argc)
 		{
-			cfg->rcvBufSize = atoi(argv[++i]);
+			if (contribParseInt(argv[++i], 0, INT_MAX,
+					&cfg->rcvBufSize) < 0)
+			{
+				putErrmsg("tcpv4cla: bad -r buffer size.", argv[i]);
+				return -1;
+			}
 		}
 		else if (strcmp(argv[i], "-w") == 0 && i + 1 < argc)
 		{
-			cfg->sndBufSize = atoi(argv[++i]);
+			if (contribParseInt(argv[++i], 0, INT_MAX,
+					&cfg->sndBufSize) < 0)
+			{
+				putErrmsg("tcpv4cla: bad -w buffer size.", argv[i]);
+				return -1;
+			}
 		}
 		else if (strcmp(argv[i], "-L") == 0 && i + 1 < argc)
 		{
-			cfg->maxSessions = atoi(argv[++i]);
-			if (cfg->maxSessions < 1
-					|| cfg->maxSessions
-							> TCPV4_MAX_SESSIONS_LIMIT)
+			if (contribParseInt(argv[++i], 1,
+					TCPV4_MAX_SESSIONS_LIMIT,
+					&cfg->maxSessions) < 0)
 			{
 				putErrmsg("tcpv4cla: bad -L session limit.",
 						argv[i]);

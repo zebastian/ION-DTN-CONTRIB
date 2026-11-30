@@ -14,6 +14,7 @@
  * command has exited and flushed.)
  */
 
+#include "platform.h"		/*	First: ION's feature-test macros.	*/
 #include <bp.h>
 #include <sys/select.h>
 #include <sys/wait.h>
@@ -23,6 +24,7 @@
 #include <grp.h>
 #include "bpsh_proto.h"
 #include "bpshd_session.h"
+#include "contribnum.h"
 
 #ifndef PATH_MAX
 #define PATH_MAX 4096
@@ -589,7 +591,15 @@ static long cmdTimeoutMs(void)
 
 		if (e != NULL)
 		{
-			ms = atol(e) * 1000;	/* 0 or negative disables	*/
+			long	s;
+
+			/*	0 or negative disables; text that is not a
+			 *	number leaves the default.		*/
+			if (contribParseLong(e, LONG_MIN / 1000, LONG_MAX / 1000,
+					&s) == 0)
+			{
+				ms = s * 1000;
+			}
 		}
 
 		inited = 1;
@@ -611,7 +621,9 @@ static long idleTimeoutSecs(void)
 
 		if (e != NULL)
 		{
-			secs = atol(e);		/* 0 or negative disables	*/
+			/*	0 or negative disables; text that is not a
+			 *	number leaves the default.		*/
+			oK(contribParseLong(e, LONG_MIN, LONG_MAX, &secs));
 		}
 
 		inited = 1;

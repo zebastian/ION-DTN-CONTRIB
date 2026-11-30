@@ -2,6 +2,7 @@
 			manner of ION's other admin programs: commands
 			from a file or typed at the prompt.		*/
 
+#include "platform.h"		/*	First: ION's feature-test macros.	*/
 #include "quotacl.h"
 
 #include <stdio.h>

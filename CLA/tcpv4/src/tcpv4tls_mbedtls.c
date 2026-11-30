@@ -3,6 +3,7 @@
 				layer (see tcpv4tls.h).
 									*/
 
+#include "platform.h"		/*	First: ION's feature-test macros.	*/
 #include "tcpv4tls.h"
 #include "tcpv4x509.h"
 #include <errno.h>

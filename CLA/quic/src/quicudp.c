@@ -3,6 +3,7 @@
 			(see quicudp.h).
 								*/
 
+#include "platform.h"		/*	First: ION's feature-test macros.	*/
 #include "quicudp.h"
 #include "quiccla.h" /* ION platform: putSysErrmsg, itoa.		*/
 #include <errno.h>
@@ -112,13 +113,13 @@ static int sendBatch(int fd, int *useGso, const uint8_t *buf, size_t len,
 		uint16_t	seg = (uint16_t) gso_size;
 
 		memset(&msg, 0, sizeof msg);
-		iov.iov_base = (void *) buf;
+		iov.iov_base = (void *) (uintptr_t) buf;
 		iov.iov_len = len;
 		msg.msg_iov = &iov;
 		msg.msg_iovlen = 1;
 		if (dest)
 		{
-			msg.msg_name = (void *) dest;
+			msg.msg_name = (void *) (uintptr_t) dest;
 			msg.msg_namelen = destLen;
 		}
 

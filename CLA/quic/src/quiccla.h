@@ -60,7 +60,7 @@ typedef struct
  * Returns 0 on success, -1 on error.  Leaves *port at the caller's
  * default when no ":port" is present.
  */
-static int parseQuicDuctName(const char *ductName, char *host, int *port)
+static inline int parseQuicDuctName(const char *ductName, char *host, int *port)
 {
 	const char *colon;
 	int	    hostLen;
@@ -117,7 +117,7 @@ static int parseQuicDuctName(const char *ductName, char *host, int *port)
  * the final argument (the host), which the caller consumes.
  * Returns 0 on success, -1 on error.
  */
-static int parseQuicArgs(int argc, char *argv[], QuicClaConfig *cfg)
+static inline int parseQuicArgs(int argc, char *argv[], QuicClaConfig *cfg)
 {
 	int i;
 

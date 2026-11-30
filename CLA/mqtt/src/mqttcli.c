@@ -4,6 +4,7 @@
 			and receives bundles for delivery to the
 			local node.
 								*/
+#include "platform.h"		/*	First: ION's feature-test macros.	*/
 #include "mqttcla.h"
 
 typedef struct

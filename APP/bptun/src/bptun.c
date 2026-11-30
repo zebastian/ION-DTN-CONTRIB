@@ -29,6 +29,7 @@
 
 	Author: Sebastian Jennen
 									*/
+#include "platform.h"		/*	First: ION's feature-test macros.	*/
 #include <bp.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -47,6 +48,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include "bptun_route.h"
+#include "contribnum.h"
 
 #define	BPTUN_DEFAULT_LIFETIME	(300)
 #define	BPTUN_MAX_PACKET	(65535)
@@ -465,7 +467,7 @@ static int	sendPayload(const unsigned char *payloadBytes, int length,
 	payload = sdr_malloc(sdr, length);
 	if (payload)
 	{
-		sdr_write(sdr, payload, (char *) payloadBytes, length);
+		sdr_write(sdr, payload, (char *) (uintptr_t) payloadBytes, length);
 	}
 
 	if (sdr_end_xn(sdr) < 0 || payload == 0)
@@ -482,7 +484,7 @@ static int	sendPayload(const unsigned char *payloadBytes, int length,
 		return -1;
 	}
 
-	if (bp_send(sap, (char *) destEid, NULL, lifetime, priority, custody,
+	if (bp_send(sap, (char *) (uintptr_t) destEid, NULL, lifetime, priority, custody,
 			0, 0, NULL, zco, &newBundle) <= 0)
 	{
 		putErrmsg("bptun can't send bundle.", destEid);
@@ -774,8 +776,7 @@ int	main(int argc, char **argv)
 		}
 
 		case 'm':
-			mtu = atoi(optarg);
-			if (mtu < 68 || mtu > BPTUN_MAX_PACKET)
+			if (contribParseInt(optarg, 68, BPTUN_MAX_PACKET, &mtu) < 0)
 			{
 				fprintf(stderr, "bptun: -m wants 68..%d\n",
 						BPTUN_MAX_PACKET);
@@ -785,8 +786,7 @@ int	main(int argc, char **argv)
 			break;
 
 		case 'l':
-			lifetime = atoi(optarg);
-			if (lifetime < 1)
+			if (contribParseInt(optarg, 1, INT_MAX, &lifetime) < 0)
 			{
 				fprintf(stderr, "bptun: -l wants seconds > 0\n");
 				return 1;

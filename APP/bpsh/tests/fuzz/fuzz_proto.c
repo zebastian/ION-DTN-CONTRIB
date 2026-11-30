@@ -16,6 +16,7 @@
 	fuzz_replay.c to replay the checked-in corpus under `make check`.
 									*/
 
+#include "platform.h"		/*	First: ION's feature-test macros.	*/
 #include <assert.h>
 #include <stdlib.h>
 #include <string.h>

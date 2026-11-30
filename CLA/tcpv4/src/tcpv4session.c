@@ -14,6 +14,7 @@
 			sender threads.
 								*/
 
+#include "platform.h"		/*	First: ION's feature-test macros.	*/
 #include "tcpv4sessint.h"
 #include <errno.h>
 #include <netdb.h>
@@ -873,7 +874,7 @@ Tcpv4Engine *tcpv4EngineStart(const Tcpv4ClaConfig *cfg,
 
 	e->hasClockThread = 1;
 	writeMemoNote("[i] tcpv4cla listening on",
-			(char *) formatNetworkAddress(&addr, addrStr,
+			(char *) (uintptr_t) formatNetworkAddress(&addr, addrStr,
 					sizeof addrStr));
 	return e;
 }
@@ -1023,7 +1024,7 @@ int tcpv4OpenSession(Tcpv4Engine *e, const char *nodeId, const char *ductName)
 	if (parseTcpv4DuctName(ductName, host, &port) < 0)
 	{
 		writeMemoNote("[?] tcpv4cla: bad tcpv4 outduct name",
-				(char *) ductName);
+				(char *) (uintptr_t) ductName);
 		return -1;
 	}
 
@@ -1053,7 +1054,7 @@ int tcpv4OpenSession(Tcpv4Engine *e, const char *nodeId, const char *ductName)
 		if (result == 0)
 		{
 			writeMemoNote("[i] tcpv4cla can't reach peer",
-					(char *) ductName);
+					(char *) (uintptr_t) ductName);
 		}
 
 		return -1;
@@ -1062,7 +1063,7 @@ int tcpv4OpenSession(Tcpv4Engine *e, const char *nodeId, const char *ductName)
 	if (watchSocket(sock) < 0)
 	{
 		closesocket(sock);
-		putErrmsg("tcpv4cla can't watch socket.", (char *) ductName);
+		putErrmsg("tcpv4cla can't watch socket.", ductName);
 		return -1;
 	}
 
