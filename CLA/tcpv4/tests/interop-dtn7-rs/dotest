@@ -120,10 +120,29 @@ ion_start()
 	return 1
 }
 
+# Stop tcpv4cla and wait for it to exit, rather than kill -9 it while it
+# is still shutting down: under misc/valgrind/vgcheck the exit is when
+# memcheck checks for leaks and the sanitizers report, and is slow.  Only a
+# daemon still there after 30 s is killed.  A second SIGTERM, after the one
+# check_sess_term sends, is harmless: the handler only clears a flag.
+stop_tcpv4cla()
+{
+	local i
+
+	pkill -TERM -x tcpv4cla 2>/dev/null
+	for i in $(seq 1 300); do
+		pgrep -x tcpv4cla >/dev/null || return 0
+		sleep 0.1
+	done
+
+	echo "  WARNING: tcpv4cla did not exit on SIGTERM; killing it."
+	pkill -9 -x tcpv4cla 2>/dev/null
+}
+
 # $1 names the phase; ion.log is kept as ion-<phase>.log.
 ion_stop()
 {
-	pkill -9 -x tcpv4cla 2>/dev/null
+	stop_tcpv4cla
 	ionstop >/dev/null 2>&1
 	sleep 1
 	killm >/dev/null 2>&1
@@ -194,7 +213,7 @@ dtn7_stop()
 kill_everything()
 {
 	dtn7_stop
-	pkill -9 -x tcpv4cla 2>/dev/null
+	stop_tcpv4cla
 	ionstop >/dev/null 2>&1
 	killm >/dev/null 2>&1
 }
