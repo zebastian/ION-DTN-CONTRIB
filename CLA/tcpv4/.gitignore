@@ -20,12 +20,18 @@ tests/*/dtnd-phase*.log
 tests/*/dtn7-run/
 tests/*/payload_*
 tests/*/recv_payload_*
+tests/*/ping.out
+tests/*/driver.out
+tests/*/hostrun
 
 # bench run artifacts
 bench/ion.log
 bench/impair.log
 bench/results.csv
 bench/results-impaired.csv
+bench/results-latency.csv
+bench/ping.out
+bench/driver.out
 bench/server.pem
 bench/server.key
 bench/counter.out

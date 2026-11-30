@@ -1,0 +1,489 @@
+#!/usr/bin/env bash
+#
+# bench-tcpv4-latency — bundle latency of the TCPCLv4 CLA (tcpv4cla).
+#
+# bench-tcpv4 and bench-tcpv4-impaired measure how many bundles a link
+# moves.  This script measures how long one bundle takes.  It pings across
+# the same single-node loopback,
+#
+#	bping -> [CL] -> bpecho -> [CL] -> bping
+#
+# so every sample is a round trip that crosses the convergence layer
+# twice, and it reports min/p50/p90/p99/max of those round trips for each
+# mode and scenario.  The modes are bench-tcpv4's: tls, plaintext (-T none)
+# and tcpv3, ION's stock tcpcli, as the baseline.
+#
+# Scenarios (LAT_SCENARIOS):
+#
+#   idle    nothing else on the link; swept over ping payload sizes.
+#           bpecho answers with at most 1 KiB, so above that only the
+#           outbound leg grows.
+#   cold    no session when the ping is sent: tcpv4cla runs with -t 1,
+#           which ends a session idle for a second, and the pings are
+#           spaced further apart than that, so each outbound leg pays for
+#           TCP, TLS and SESS_INIT.  tcpcli keeps its connection open and
+#           has no idle termination, so tcpv3 sits this one out.
+#   loaded  pings while bpdriver streams LAT_LOAD_SIZE bundles through the
+#           same link at each of LAT_LOAD_RATES (bits/s), the pings at
+#           standard priority and at expedited.  bpecho always answers at
+#           standard priority, so expedited helps the outbound leg only.
+#   delay   netem on the loopback delays every packet by each of
+#           LAT_DELAYS (ms, one way; "25:1" adds 1% loss); each leg
+#           crosses the link once, so the ideal RTT is twice the delay.
+#
+# The script runs itself in private user, PID, network, IPC and mount
+# namespaces when the kernel lets an ordinary user have them.  Its node
+# then cannot meet another ION node on the host - ionstop and killm reach
+# every node in an IPC namespace - and netem needs no privilege there.
+# Without them it runs on the host, refuses to start while another ION
+# node is up, and needs "sudo -n tc" for the delay scenario.
+#
+# Tunables (env overridable):
+#   LAT_MODES        modes to sweep           (default "tls plaintext tcpv3")
+#   LAT_SCENARIOS    scenarios to run         (default "idle cold loaded delay")
+#   LAT_COUNT        pings per row            (default 100)
+#   LAT_INTERVAL     seconds between pings    (default 0.1)
+#   LAT_SIZES        idle payload sizes, bytes, at most 10000
+#                                             (default "64 1024 8192")
+#   LAT_COLD_COUNT   pings in the cold row    (default 20)
+#   LAT_LOAD_SIZE    bulk bundle size, bytes  (default 65536)
+#   LAT_LOAD_RATES   bulk rates, bits/s       (default "100000000 400000000")
+#   LAT_DELAYS       one-way delays, ms[:loss%] (default "5 25 100 25:1")
+#   TCPV4_PORT       TCP port for tcpv4       (default 4856)
+#   TCPV3_PORT       TCP port for tcpcli      (default 4857)
+#
+# The ping size in the loaded and delay scenarios is the first of
+# LAT_SIZES.  Pings that never came back are counted, not averaged in: on
+# a reliable CL "lost" means slower than the wait bping was given.
+#
+# Output: a table on stdout and results-latency.csv
+# (scenario,mode,size_bytes,priority,load_bps,delay_ms,loss_pct,sent,
+#  received,min_ms,p50_ms,p90_ms,p99_ms,max_ms).
+#
+# Requires tcpv4cla (build with --enable-cla-tcpv4), ION's tcpcli for the
+# tcpv3 baseline, bping, bpecho, bpdriver, bpcounter, openssl, and tc for
+# the delay scenario.
+
+set -u
+
+HERE=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+
+# Into private namespaces first, unless this already is the inner run.
+if [ -z "${LAT_INNER:-}" ] && command -v unshare >/dev/null 2>&1 \
+		&& unshare --user --map-current-user --net --ipc true \
+			>/dev/null 2>&1; then
+	export LAT_INNER=ns
+	exec unshare --user --map-current-user --keep-caps --pid --fork \
+		--mount-proc --net --ipc --mount --propagation private -- \
+		bash -c 'mount -t tmpfs tmpfs /dev/shm && ip link set lo up &&
+			exec "$0" "$@"' "$HERE/$(basename -- "$0")" "$@"
+fi
+
+cd "$HERE" || exit 1
+
+# A tcpv4cla built in this tree comes first, else an installed one.
+[ -x "$HERE/../tcpv4cla" ] && PATH="$HERE/..:$PATH"
+
+LAT_MODES="${LAT_MODES:-tls plaintext tcpv3}"
+LAT_SCENARIOS="${LAT_SCENARIOS:-idle cold loaded delay}"
+LAT_COUNT="${LAT_COUNT:-100}"
+LAT_INTERVAL="${LAT_INTERVAL:-0.1}"
+LAT_SIZES="${LAT_SIZES:-64 1024 8192}"
+LAT_COLD_COUNT="${LAT_COLD_COUNT:-20}"
+LAT_LOAD_SIZE="${LAT_LOAD_SIZE:-65536}"
+LAT_LOAD_RATES="${LAT_LOAD_RATES:-100000000 400000000}"
+LAT_DELAYS="${LAT_DELAYS:-5 25 100 25:1}"
+TCPV4_PORT="${TCPV4_PORT:-4856}"
+TCPV3_PORT="${TCPV3_PORT:-4857}"
+
+CONFIGDIR="./config"
+RESULTS="$HERE/results-latency.csv"
+PINGSIZE="${LAT_SIZES%% *}"
+
+# The induct's command is an SDR string of at most 255 characters, and a
+# deep checkout's absolute paths overrun it with two of them; the CLA
+# runs in this directory, so the plain names are enough.
+CERT="server.pem"
+KEY="server.key"
+
+# Ping and echo endpoints; the bulk load runs from ipn:1.1 to ipn:1.2.
+PINGEID="ipn:1.3"
+ECHOEID="ipn:1.4"
+
+# bping keeps its payload in a 10000-byte buffer and writes past it for
+# anything larger.
+for s in $LAT_SIZES; do
+	if [ "$s" -gt 10000 ] || [ "$s" -lt 32 ]; then
+		echo "ERROR: ping size $s is outside 32..10000 (bping)." >&2
+		exit 1
+	fi
+done
+
+tools="tcpv4cla bping bpecho openssl ionadmin bpadmin timeout"
+case " $LAT_MODES " in *" tcpv3 "*) tools="$tools tcpcli" ;; esac
+case " $LAT_SCENARIOS " in
+*" loaded "*) tools="$tools bpdriver bpcounter" ;;
+esac
+case " $LAT_SCENARIOS " in *" delay "*) tools="$tools tc" ;; esac
+for tool in $tools; do
+	if ! command -v "$tool" >/dev/null 2>&1; then
+		echo "ERROR: '$tool' not found in PATH." >&2
+		exit 1
+	fi
+done
+
+if [ -z "${LAT_INNER:-}" ]; then
+	if pgrep -x rfxclock >/dev/null 2>&1; then
+		echo "ERROR: another ION node is running on this host, and" \
+			"without namespaces this script's cleanup would stop" \
+			"it." >&2
+		exit 1
+	fi
+
+	TC="sudo -n tc"
+else
+	TC="tc"
+fi
+
+mode_proto()
+{
+	case "$1" in
+	tcpv3) echo "tcp" ;;
+	*) echo "tcpv4" ;;
+	esac
+}
+
+mode_port()
+{
+	case "$1" in
+	tcpv3) echo "$TCPV3_PORT" ;;
+	*) echo "$TCPV4_PORT" ;;
+	esac
+}
+
+mode_daemon()
+{
+	case "$1" in
+	tcpv3) echo "tcpcli" ;;
+	*) echo "tcpv4cla" ;;
+	esac
+}
+
+# $2 is extra tcpv4cla options, e.g. -t for the cold scenario.
+mode_clicmd()
+{
+	case "$1" in
+	tls) echo "tcpv4cla$2 -c ${CERT} -k ${KEY} -n" ;;
+	plaintext) echo "tcpv4cla$2 -T none" ;;
+	tcpv3) echo "tcpcli" ;;
+	*)
+		echo "ERROR: unknown mode '$1'." >&2
+		exit 1
+		;;
+	esac
+}
+
+cleanup_ion()
+{
+	# Ask the CLA to stop before insisting: SIGKILL on a daemon that is in
+	# the middle of a transfer can leave it holding the SDR.
+	pkill -TERM -x bpecho 2>/dev/null
+	pkill -TERM -x bping 2>/dev/null
+	pkill -INT -x bpdriver 2>/dev/null
+	pkill -INT -x bpcounter 2>/dev/null
+	pkill -TERM -x tcpv4cla 2>/dev/null
+	pkill -TERM -x tcpcli 2>/dev/null
+	for _ in 1 2 3 4 5 6 7 8 9 10; do
+		{ pgrep -x tcpv4cla || pgrep -x tcpcli; } >/dev/null 2>&1 \
+				|| break
+		sleep 1
+	done
+
+	pkill -9 -x bpecho 2>/dev/null
+	pkill -9 -x bping 2>/dev/null
+	pkill -9 -x bpdriver 2>/dev/null
+	pkill -9 -x bpcounter 2>/dev/null
+	pkill -9 -x tcpv4cla 2>/dev/null
+	pkill -9 -x tcpcli 2>/dev/null
+	ionstop >/dev/null 2>&1
+	killm >/dev/null 2>&1
+}
+
+clear_impairment()
+{
+	$TC qdisc del dev lo root >/dev/null 2>&1
+}
+
+finish()
+{
+	clear_impairment
+	cleanup_ion
+	rm -f "$CERT" "$KEY" ping.out counter.out driver.out bpdriverAduFile
+	rm -f "${CONFIGDIR}/bench_runtime.bprc" \
+		"${CONFIGDIR}/bench_runtime.ipnrc"
+}
+
+trap 'finish; exit 130' INT TERM
+
+# Bring up the node for this mode, with bpecho answering pings.
+start_node()
+{
+	mode="$1"
+	proto="$(mode_proto "$mode")"
+	duct="127.0.0.1:$(mode_port "$mode")"
+	daemon="$(mode_daemon "$mode")"
+	clicmd="$(mode_clicmd "$mode" "$2")"
+
+	sed -e "s|PROTO|${proto}|g" -e "s|DUCT|${duct}|g" \
+		-e "s|CLICMD|${clicmd}|g" \
+		-e "s|config/bench.ipnrc|config/bench_runtime.ipnrc|g" \
+		"${CONFIGDIR}/bench.bprc" > "${CONFIGDIR}/bench_runtime.bprc"
+	sed -e "s|PROTO|${proto}|g" -e "s|DUCT|${duct}|g" \
+		"${CONFIGDIR}/bench.ipnrc" > "${CONFIGDIR}/bench_runtime.ipnrc"
+
+	cleanup_ion
+	clear_impairment
+	sleep 1
+	ionadmin "${CONFIGDIR}/bench.ionrc" >/dev/null 2>&1
+	sleep 1
+	bpadmin "${CONFIGDIR}/bench_runtime.bprc" >/dev/null 2>&1
+	printf 'a endpoint %s q\na endpoint %s q\n' "$PINGEID" "$ECHOEID" \
+		| bpadmin >/dev/null 2>&1
+
+	for _ in $(seq 1 15); do
+		pgrep -x "$daemon" >/dev/null && break
+		sleep 1
+	done
+
+	if ! pgrep -x "$daemon" >/dev/null; then
+		echo "ERROR: $daemon did not start in mode '$mode'." >&2
+		grep -iE "$daemon|can't|error" ion.log 2>/dev/null | tail -10
+		finish
+		exit 1
+	fi
+
+	bpecho "$ECHOEID" >/dev/null 2>&1 &
+	sleep 2
+}
+
+# ping <count> <interval> <size> <priority>: runs bping, leaving one round
+# trip in ms per line in ping.out.  bping sleeps out its whole -q wait
+# after the last ping even when every answer is in, so it is told to wait
+# for all of them instead (-q -1), and interrupted - which it handles by
+# reporting and exiting - if some never come.
+ping_rtts()
+{
+	local limit
+
+	limit=$(awk -v c="$1" -v i="$2" \
+		'BEGIN { w = 10 * i; printf "%d", c * i + (w < 10 ? 10 : w) }')
+
+	timeout -s INT "$limit" bping -c "$1" -i "$2" -s "$3" -p "$4" -q -1 \
+		"$PINGEID" "$ECHOEID" 2>/dev/null \
+		| sed -nE 's/.* time=([0-9]+\.[0-9]+) s$/\1/p' \
+		| awk '{ printf "%.3f\n", $1 * 1000 }' > ping.out
+}
+
+# row <scenario> <mode> <size> <priority> <load> <delay> <loss> <sent>:
+# summarises ping.out on stdout and in the CSV.
+row()
+{
+	local rcvd stats delay
+
+	rcvd=$(wc -l < ping.out)
+	if [ "$rcvd" -gt 0 ]; then
+		# Nearest-rank percentiles over the round trips that came back.
+		stats=$(sort -n ping.out | awk '{ v[NR] = $1 }
+			function q(p,  k) { k = int(p * NR + 0.999999)
+				if (k < 1) k = 1; return v[k] }
+			END { printf "%.3f %.3f %.3f %.3f %.3f", v[1],
+				q(0.5), q(0.9), q(0.99), v[NR] }')
+	else
+		stats="n/a n/a n/a n/a n/a"
+	fi
+
+	# shellcheck disable=SC2086
+	set -- "$@" $stats
+	delay="$6"
+	[ "$7" != 0 ] && delay="$6/$7%"
+	printf '%-7s %-9s %6s %4s %10s %7s %5s %5s %9s %9s %9s %9s %9s\n' \
+		"$1" "$2" "$3" "$4" "$5" "$delay" "$8" "$rcvd" "$9" "${10}" \
+		"${11}" "${12}" "${13}"
+	echo "$1,$2,$3,$4,$5,$6,$7,$8,$rcvd,$9,${10},${11},${12},${13}" \
+		>> "$RESULTS"
+
+	if [ "$rcvd" -lt "$8" ]; then
+		echo "  note: $(($8 - rcvd)) of $8 pings did not come back" \
+			"within bping's wait." >&2
+	fi
+}
+
+scenario_idle()
+{
+	for size in $LAT_SIZES; do
+		ping_rtts "$LAT_COUNT" "$LAT_INTERVAL" "$size" 1
+		row idle "$1" "$size" std 0 0 0 "$LAT_COUNT"
+	done
+}
+
+# Every ping starts without a session: -t 1 ends one that has been idle
+# for a second, and the pings are three seconds apart.  Each session ends
+# with a note from its passive end, the one that names the peer's port,
+# so ion.log says whether every ping did start one.
+scenario_cold()
+{
+	local before ended
+
+	if [ "$1" = tcpv3 ]; then
+		return
+	fi
+
+	start_node "$1" " -t 1"
+	before=$(idle_ends)
+	ping_rtts "$LAT_COLD_COUNT" 3 "$PINGSIZE" 1
+	sleep 3
+	ended=$(( $(idle_ends) - before ))
+	row cold "$1" "$PINGSIZE" std 0 0 0 "$LAT_COLD_COUNT"
+	if [ "$ended" -lt "$LAT_COLD_COUNT" ]; then
+		echo "  note: only $ended of $LAT_COLD_COUNT pings started a" \
+			"session; the others found one still open." >&2
+	fi
+
+	start_node "$1" ""
+}
+
+idle_ends()
+{
+	grep -cE "terminating idle session with: .*:[0-9]+$" ion.log \
+		2>/dev/null
+}
+
+# Pings, at standard and then expedited priority, while bpdriver streams
+# bulk bundles through the same link at each rate.  The load starts two
+# seconds before the pings and is sized to outlast them by a second.
+# bpdriver's report of the rate it achieved, on its stdout, goes into a
+# note: a link that can't carry the load slows bpdriver down rather than
+# dropping anything.  The whole load is delivered before the next row.
+#
+# A rate beyond what the link carries fills ION's outbound queue, and
+# bping, which creates its bundles without waiting for ZCO space, then
+# loses pings to that rather than to the CL.
+scenario_loaded()
+{
+	local rate prio count dpid cpid achieved
+
+	for rate in $LAT_LOAD_RATES; do
+		for prio in 1 2; do
+			count=$(awk -v r="$rate" -v c="$LAT_COUNT" \
+				-v i="$LAT_INTERVAL" -v s="$LAT_LOAD_SIZE" \
+				'BEGIN { printf "%d", r / 8 * (c * i + 3) / s + 1 }')
+
+			: > counter.out
+			bpcounter ipn:1.2 "$count" > counter.out 2>&1 &
+			cpid=$!
+			sleep 1
+			bpdriver "$count" ipn:1.1 ipn:1.2 "-$LAT_LOAD_SIZE" \
+				"i$rate" > driver.out 2>&1 &
+			dpid=$!
+			sleep 2
+
+			ping_rtts "$LAT_COUNT" "$LAT_INTERVAL" "$PINGSIZE" \
+				"$prio"
+			wait "$dpid" 2>/dev/null
+
+			# bpcounter ends once the whole load is in, and
+			# reports only every five seconds until then.
+			for _ in $(seq 1 600); do
+				kill -0 "$cpid" 2>/dev/null || break
+				sleep 0.1
+			done
+			if kill -0 "$cpid" 2>/dev/null; then
+				kill -INT "$cpid" 2>/dev/null
+				sleep 1
+				kill -9 "$cpid" 2>/dev/null
+			fi
+			wait "$cpid" 2>/dev/null
+
+			row loaded "$1" "$PINGSIZE" \
+				"$( [ "$prio" = 2 ] && echo exp || echo std)" \
+				"$rate" 0 0 "$LAT_COUNT"
+			achieved=$(grep "Throughput (Mbps)" driver.out \
+				2>/dev/null | tail -1 | grep -oE "[0-9]+\.[0-9]+$")
+			echo "  (bulk: $((rate / 1000000)) Mbps offered," \
+				"${achieved:-?} Mbps achieved by bpdriver)" >&2
+		done
+	done
+}
+
+# netem delays every packet on the loopback, both directions, so each
+# leg of a ping pays the delay once.  The pings are spaced further apart
+# as the delay grows, so that one never queues behind the last.
+scenario_delay()
+{
+	local spec delay loss interval
+
+	for spec in $LAT_DELAYS; do
+		delay="${spec%%:*}"
+		loss=0
+		[ "$spec" != "$delay" ] && loss="${spec#*:}"
+
+		clear_impairment
+		if ! $TC qdisc add dev lo root netem delay "${delay}ms" \
+				loss "${loss}%" >/dev/null 2>&1; then
+			echo "ERROR: could not install netem on lo." >&2
+			finish
+			exit 1
+		fi
+
+		interval=$(awk -v i="$LAT_INTERVAL" -v d="$delay" \
+			'BEGIN { printf "%.3f", i + 8 * d / 1000 }')
+		ping_rtts "$LAT_COUNT" "$interval" "$PINGSIZE" 1
+		row delay "$1" "$PINGSIZE" std 0 "$delay" "$loss" "$LAT_COUNT"
+	done
+
+	clear_impairment
+}
+
+where="on the host"
+[ -n "${LAT_INNER:-}" ] && where="in namespaces"
+echo "TCPCLv4 CLA latency benchmark: modes [$LAT_MODES]," \
+	"scenarios [$LAT_SCENARIOS], $LAT_COUNT pings per row ($where)"
+
+cleanup_ion
+sleep 1
+rm -f ion.log "$CERT" "$KEY" ping.out counter.out driver.out
+echo "scenario,mode,size_bytes,priority,load_bps,delay_ms,loss_pct,sent,received,min_ms,p50_ms,p90_ms,p99_ms,max_ms" \
+	> "$RESULTS"
+
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
+	-keyout "$KEY" -out "$CERT" -days 1 -nodes -subj "/CN=localhost" \
+	>/dev/null 2>&1
+if [ ! -f "$CERT" ]; then
+	echo "ERROR: could not generate a certificate." >&2
+	exit 1
+fi
+
+printf '%-7s %-9s %6s %4s %10s %7s %5s %5s %9s %9s %9s %9s %9s\n' \
+	"scen." "mode" "size" "prio" "load b/s" "delay" "sent" "rcvd" \
+	"min ms" "p50 ms" "p90 ms" "p99 ms" "max ms"
+
+for mode in $LAT_MODES; do
+	start_node "$mode" ""
+	for scenario in $LAT_SCENARIOS; do
+		case "$scenario" in
+		idle) scenario_idle "$mode" ;;
+		cold) scenario_cold "$mode" ;;
+		loaded) scenario_loaded "$mode" ;;
+		delay) scenario_delay "$mode" ;;
+		*)
+			echo "ERROR: unknown scenario '$scenario'." >&2
+			finish
+			exit 1
+			;;
+		esac
+	done
+done
+
+echo "Results written to $RESULTS"
+trap - INT TERM
+finish

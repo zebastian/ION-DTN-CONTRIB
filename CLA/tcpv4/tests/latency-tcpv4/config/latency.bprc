@@ -1,0 +1,20 @@
+# bprc for the TCPCLv4 latency test.  DUCT and CLICMD are
+# substituted by dotest.
+1
+# ION acquires a bundle into the SDR heap only while it fits
+# maxAcqInHeap, and spools it through a file otherwise - one
+# open/write/close/unlink per bundle, which would be measured instead of
+# the convergence layer.  The default is 560 bytes.
+m heapmax 262144
+a scheme ipn 'ipnfw' 'ipnadminep'
+# ipn:1.1 -> ipn:1.2 carries the bulk load, ipn:1.3 -> ipn:1.4 the pings.
+a endpoint ipn:1.1 q
+a endpoint ipn:1.2 q
+a endpoint ipn:1.3 q
+a endpoint ipn:1.4 q
+m payloadcrc 0
+a protocol tcpv4 1400 100
+a induct  tcpv4 DUCT 'CLICMD'
+a outduct tcpv4 DUCT ''
+r 'ipnadmin config/latency_runtime.ipnrc'
+s

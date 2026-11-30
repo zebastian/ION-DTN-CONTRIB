@@ -426,10 +426,14 @@ tests/revocation-tcpv4/     path validation against a CRL (.optional)
 tests/protocol-tcpv4/       error paths, against a synthetic peer (.optional)
 tests/netfuzz-tcpv4/        a live daemon fuzzed over the network (.optional)
 tests/interop-dtn7-rs/      cross-project interop against dtn7-rs (.optional)
+tests/latency-tcpv4/        latency guard: warm, loaded, delayed, new session
+                            (.optional)
 tests/fuzz/                 libFuzzer targets for the dependency-free units,
                             and their corpus (replayed by make check)
 bench/bench-tcpv4           throughput benchmark (TLS / plaintext / TCPCLv3)
 bench/bench-tcpv4-impaired  the same sweep over a delayed / lossy link
+bench/bench-tcpv4-latency   round-trip latency: idle, new session, under load,
+                            over a delayed link
 ```
 
 ## Threading
@@ -526,6 +530,19 @@ limit while BP was congested.
 - `tests/loopback-tcpv4-notls` — `-T none`: Enable TLS negotiated to false,
   bundle transfer, idle session termination (`-t 8`), and re-establishment of
   the session afterwards.
+- `tests/latency-tcpv4` — a guard on how long a bundle takes, in plaintext
+  and over TLS. It pings `bpecho` across the loopback and fails when the
+  median round trip passes its limit: 10 ms on a warm session (p90 25 ms),
+  15 ms beside a 50 Mbit/s bulk stream, 50 + 10 ms over a link netem delays
+  25 ms each way, and 20 ms (plaintext) or 40 ms (TLS) on a session the ping
+  has to open. That is about ten times what an idle desktop measures (see
+  "Latency" below), headroom for slower or busier machines, and still far
+  below what the guard is there to catch: a Nagle stall costs 80 ms a round
+  trip, an extra round trip on the delayed link 50 ms. `LATENCY_SCALE`
+  multiplies every limit; a phase over its limit is measured again before
+  it fails; under `vgcheck` it measures without applying limits. It runs
+  itself in private namespaces, so it can neither stop nor be stopped by
+  another node on the host.
 - `bench/bench-tcpv4-impaired` — the same measurement path over a delayed
   link (`misc/linkimpair` behind an NFQUEUE), sweeping round-trip time at a
   fixed bundle size. This is what shows the transmission window working:
@@ -745,6 +762,84 @@ both bounds in one argument.
 > acknowledgment, a ~40 ms stall per bundle. The segment now goes out as a
 > single `writev` (or a single corked TLS record), and every socket sets
 > `TCP_NODELAY`.
+
+### Latency
+
+`bench/bench-tcpv4-latency` measures how long one bundle takes rather than
+how many a link moves. It pings across the same single-node loopback,
+`bping` -> CL -> `bpecho` -> CL -> `bping`, so every sample is a round trip
+that crosses the convergence layer twice, and it reports min/p50/p90/p99/max
+per mode and scenario: an idle link swept over payload sizes; a ping that
+has to open the session (`-t 1` ends each one in between); pings beside a
+`bpdriver` bulk stream, at standard and expedited priority; and a link netem
+delays. It runs itself in private namespaces, so it cannot meet another ION
+node on the host, and netem needs no root there.
+
+Same host, 100 pings a row (20 on a new session), round trip p50 / p99 in
+ms:
+
+| scenario | tcpv4 TLS | tcpv4 plaintext | TCPCLv3 (`tcpcli`) |
+|----------|----------:|----------------:|-------------------:|
+| idle, 64 B | 1.00 / 1.11 | 0.86 / 1.06 | 81.9 / 83.4 |
+| idle, 8 KiB | 0.99 / 1.22 | 0.86 / 0.98 | 82.0 / 83.2 |
+| new session | 4.11 / 6.18 | 1.65 / 2.74 | - |
+| beside 100 Mbit/s of 64 KiB bundles | 0.75 / 1.16 | 0.75 / 1.18 | 3.34 / 5.91 |
+| beside ~383 Mbit/s, standard | 0.95 / 1.29 | 1.22 / 30.5 | 1.39 / 1.99 |
+| beside ~383 Mbit/s, expedited | 0.87 / 1.24 | 0.86 / 1.21 | 1.32 / 2.05 |
+| 5 ms each way | 10.83 / 10.98 | | 66.0 / 67.0 |
+| 25 ms each way | 50.89 / 51.04 | | 166.1 / 166.9 |
+| 100 ms each way | 200.93 / 201.06 | | 541.2 / 542.7 |
+
+Reading it:
+
+- On a warm session a round trip takes under a millisecond, TLS included,
+  and size hardly matters up to 8 KiB.
+- Opening the session costs the first bundle about 0.8 ms in plaintext and
+  3.1 ms with TLS: the TCP handshake, the contact headers, the TLS 1.3
+  handshake and `SESS_INIT`.
+- Over a delayed link the round trip is twice the delay plus the same
+  0.9 ms, so the CL adds no round trips of its own (plaintext tracks TLS
+  there to within 0.1 ms). With 1% loss a ping whose packet is dropped
+  waits out TCP's retransmission timeout, 125-375 ms in the runs here.
+- A moderate bulk stream does not slow the pings down; they come out a
+  little faster, most likely because busy cores sleep less deeply than idle
+  ones, which is worth remembering when comparing idle figures between
+  machines. Near the link's capacity it depends on whether a queue forms:
+  in one plaintext run standard pings queued behind the bulk in ION's
+  outduct queue (p99 30 ms) while expedited ones, which `bpDequeue` serves
+  first, did not (p99 1.2 ms).
+- `tcpcli` loses 40 ms on every crossing of an idle link. It writes the
+  TCPCLv3 header and the payload separately on a socket without
+  `TCP_NODELAY`, so Nagle holds the payload until the peer's delayed ACK of
+  the header arrives - the stall this CLA once had (see the note above).
+  Under load the ACKs keep flowing and the stall shrinks; over a delayed link
+  it costs an extra round trip per bundle.
+
+Where the time goes, from timestamps taken in every process along the path
+(an `LD_PRELOAD` shim around libbp's entry points, the ZCO reads and the
+CLA's socket calls; it is not part of this tree), for one leg of a plaintext
+64 B ping on an idle link, p50 of 200:
+
+| step | µs |
+|------|---:|
+| `bp_send` in the application | 63 |
+| ION: forwarder, `bpclm` and the outduct queue, up to `bpDequeue` | 234 |
+| tcpv4cla: the sender thread hands the bundle to the transmit thread | 26 |
+| tcpv4cla: ZCO read, segment written to the socket | 24 |
+| the loopback, and the receiver thread handing the transfer to the delivery thread | 57 |
+| ION: acquisition (`bpContinueAcq`, `bpEndAcq`) | 138 |
+| ION: delivery to `bp_receive` | 40 |
+| one way | 583 |
+
+ION accounts for about 80% of it and this CLA for about a sixth, most of
+that the two hand-offs between its threads; TLS adds a few tens of
+microseconds. Those hand-offs are what lets the CLA pipeline transfers (see
+"What the transmission window is worth"); `tcpcli`, which reads and writes
+on one thread, spends some 40-50 µs less per leg, before its Nagle stall. A
+400 Mbit/s bulk stream leaves the median leg where it was and adds 100-200
+µs at p90, when a ping lands behind a 64 KiB segment already on the socket.
+
+`tests/latency-tcpv4` (see "Testing") turns these figures into limits.
 
 ## Observing traffic in Wireshark
 
