@@ -55,10 +55,20 @@ static int	sinkEmit(void *ctx, const unsigned char *bundle, size_t len)
 {
 	Sink		*sk = (Sink *) ctx;
 	unsigned char	want[2048];
+	char		num[6];
 	int		i;
 
-	if (len < 7 || bundle[0] != '#' || sscanf((const char *) bundle + 1,
-			"%5d", &i) != 1 || i < 0 || i >= 1000)
+	/*	The bundle is not NUL-terminated, so its index is copied
+	 *	out before sscanf reads it.				*/
+	if (len < 7 || bundle[0] != '#')
+	{
+		sk->bad++;
+		return 0;
+	}
+
+	memcpy(num, bundle + 1, 5);
+	num[5] = '\0';
+	if (sscanf(num, "%5d", &i) != 1 || i < 0 || i >= 1000)
 	{
 		sk->bad++;
 		return 0;
