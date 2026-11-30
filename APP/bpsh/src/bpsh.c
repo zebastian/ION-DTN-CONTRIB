@@ -515,6 +515,24 @@ static void historyPrint(void)
 	fflush(stdout);
 }
 
+/*	Give the history back: it is in ION's working memory, which
+ *	outlives this process.						*/
+static void historyFree(void)
+{
+	while (historyCount > 0)
+	{
+		MRELEASE(history[--historyCount]);
+	}
+
+	if (history != NULL)
+	{
+		MRELEASE(history);
+		history = NULL;
+	}
+
+	historyCap = 0;
+}
+
 /*	Replace the edit buffer with src (cursor to end).		*/
 static void loadLine(char *buf, size_t size, size_t *len, size_t *pos,
 		const char *src)
@@ -1150,6 +1168,7 @@ int main(int argc, char **argv)
 	else
 	{
 		repl();
+		historyFree();
 	}
 
 done:
