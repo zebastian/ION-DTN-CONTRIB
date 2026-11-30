@@ -1,0 +1,6 @@
+# Nodes 1 and 2, both ways, for an hour, at rates that never pace the
+# bundles being counted.
+m horizon +0
+a range   +0 +3600  1 2  1
+a contact +0 +3600  1 2  1000000000
+a contact +0 +3600  2 1  1000000000

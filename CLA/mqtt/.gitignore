@@ -1,5 +1,12 @@
 # loopback-mysql test run artifacts
 tests/*/ion.log
+tests/*/config/*_runtime.*
+tests/*/node*/ion.log
+tests/*/node*/counter.out
+tests/*/node*/bpdriverAduFile
+tests/*/ion_nodes
+tests/*/ping.out
+tests/*/hostrun
 doc/*.1
 mqttcli
 mqttclo

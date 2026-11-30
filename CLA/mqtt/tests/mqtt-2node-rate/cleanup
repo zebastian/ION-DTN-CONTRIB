@@ -1,0 +1,17 @@
+#!/bin/bash
+# A run in private namespaces takes its broker and nodes with it when it
+# ends; only a run on the host (which leaves hostrun behind) has any to stop.
+export ION_NODE_LIST_DIR=$PWD
+if [ -f hostrun ]; then
+	pkill -9 -x bpecho 2>/dev/null
+	pkill -9 -x bping 2>/dev/null
+	pkill -9 -x bpdriver 2>/dev/null
+	pkill -9 -x bpcounter 2>/dev/null
+	pkill -9 -x mqttcli 2>/dev/null
+	pkill -9 -x mqttclo 2>/dev/null
+	pkill -f "mosquitto -c $PWD/mosquitto.conf" 2>/dev/null
+	killm f >/dev/null 2>&1
+fi
+rm -f hostrun ping.out ion_nodes node*/ion.log node*/counter.out
+rm -f node*/bpdriverAduFile
+exit 0

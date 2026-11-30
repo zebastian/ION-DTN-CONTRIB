@@ -26,6 +26,15 @@ Persistent MQTT sessions (C<cleansession=0>) are used.  On connection
 failure, the daemon retries with exponential backoff (1 second up to
 30 seconds).
 
+Bundles are published one at a time.  Each is reported to BP as
+transmitted when the broker acknowledges it (PUBACK), and as failed if
+no acknowledgement comes within 10 seconds or the connection is lost
+first.  The acknowledgement covers the hop to the broker only: a broker
+drops the messages it holds for a subscriber beyond its queue limit
+(mosquitto's C<max_queued_messages>, 1000 by default) although it has
+acknowledged them, so a broker that is to carry bulk transfers should be
+given room (C<max_queued_messages 0>, or a C<max_queued_bytes> bound).
+
 B<mqttclo> is spawned automatically by B<bpadmin> in response to the 's'
 (START) command that starts operation of the Bundle Protocol; the text
 of the command that is used to spawn the task must be provided at the

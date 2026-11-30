@@ -1,0 +1,5 @@
+1 2 node.ionconfig
+s
+m horizon +0
+m production 1000000000
+m consumption 1000000000

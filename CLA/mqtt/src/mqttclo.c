@@ -6,6 +6,109 @@
 #include "platform.h"		/*	First: ION's feature-test macros.	*/
 #include "mqttcla.h"
 
+/*	How long a publication may wait for the broker's PUBACK.	*/
+
+#define MQTT_PUBACK_TIMEOUT_SEC	10
+
+/*	The client runs in Paho's multi-threaded mode: a thread of Paho's
+ *	own reads the broker's acknowledgements and reports each one through
+ *	noteDelivery, which wakes the sender at once.  The synchronous
+ *	MQTTClient_waitForCompletion that this replaces waits in steps of
+ *	MQTTClient_yield, which runs for 100 ms whether or not the PUBACK
+ *	has come; that cost every bundle after the first 100 ms and held a
+ *	duct to about ten bundles a second.				*/
+
+typedef struct
+{
+	pthread_mutex_t			mutex;
+	pthread_cond_t			cond;
+	MQTTClient_deliveryToken	acked;	/*	Last token acked.	*/
+	int				lost;	/*	Connection lost.	*/
+} PubAcks;
+
+static void	noteDelivery(void *context, MQTTClient_deliveryToken dt)
+{
+	PubAcks	*acks = (PubAcks *) context;
+
+	pthread_mutex_lock(&acks->mutex);
+	acks->acked = dt;
+	pthread_cond_signal(&acks->cond);
+	pthread_mutex_unlock(&acks->mutex);
+}
+
+static void	noteConnectionLost(void *context, char *cause)
+{
+	PubAcks	*acks = (PubAcks *) context;
+
+	(void) cause;
+	pthread_mutex_lock(&acks->mutex);
+	acks->lost = 1;
+	pthread_cond_signal(&acks->cond);
+	pthread_mutex_unlock(&acks->mutex);
+}
+
+/*	mqttclo subscribes to nothing, but Paho's multi-threaded mode
+ *	insists on a handler for arriving messages.			*/
+
+static int	discardMessage(void *context, char *topicName, int topicLen,
+			MQTTClient_message *message)
+{
+	(void) context;
+	(void) topicLen;
+	MQTTClient_freeMessage(&message);
+	MQTTClient_free(topicName);
+	return 1;
+}
+
+/*	Called before each publication, so that the acknowledgement it
+ *	waits for is one that came after it.  A PUBACK may arrive before
+ *	MQTTClient_publishMessage has even returned the token; it is then
+ *	already noted when awaitPuback looks.  A connection lost before the
+ *	client connected again is no reason to fail this publication.	*/
+
+static void	expectPuback(PubAcks *acks, int connected)
+{
+	pthread_mutex_lock(&acks->mutex);
+	acks->acked = 0;		/*	MQTT packet IDs start at 1.	*/
+	acks->lost = !connected;
+	pthread_mutex_unlock(&acks->mutex);
+}
+
+/*	Waits for the broker's PUBACK of token, a second at a time so that
+ *	the end of the duct is noticed, until the connection is lost or
+ *	MQTT_PUBACK_TIMEOUT_SEC have passed.  Returns 0 if it came.	*/
+
+static int	awaitPuback(PubAcks *acks, MQTTClient_deliveryToken token,
+			sm_SemId semaphore)
+{
+	struct timespec	deadline;
+	int		seconds;
+	int		acked;
+
+	pthread_mutex_lock(&acks->mutex);
+	for (seconds = 0; seconds < MQTT_PUBACK_TIMEOUT_SEC; seconds++)
+	{
+		if (acks->acked == token || acks->lost
+				|| sm_SemEnded(semaphore))
+		{
+			break;
+		}
+
+		clock_gettime(CLOCK_REALTIME, &deadline);
+		deadline.tv_sec += 1;
+		while (acks->acked != token && !acks->lost
+				&& pthread_cond_timedwait(&acks->cond,
+					&acks->mutex, &deadline) != ETIMEDOUT)
+		{
+			;	/*	Woken: look again.		*/
+		}
+	}
+
+	acked = (acks->acked == token);
+	pthread_mutex_unlock(&acks->mutex);
+	return acked ? 0 : -1;
+}
+
 static sm_SemId		mqttcloSemaphore(sm_SemId *semid)
 {
 	static sm_SemId	semaphore = -1;
@@ -68,6 +171,7 @@ int	main(int argc, char *argv[])
 	MQTTClient_SSLOptions	sslOpts;
 	MQTTClient_message	pubmsg = MQTTClient_message_initializer;
 	MQTTClient_deliveryToken token;
+	PubAcks			acks;
 	MqttClaConfig		mqttCfg;
 	int			rc;
 	int			pause = 0;
@@ -162,6 +266,25 @@ int	main(int argc, char *argv[])
 	if (rc != MQTTCLIENT_SUCCESS)
 	{
 		putErrmsg("mqttclo: MQTTClient_create failed.", serverURI);
+		MRELEASE(buffer);
+		return -1;
+	}
+
+	/*	The callbacks go in before the first connection, as Paho
+	 *	requires; they are what puts the client in its
+	 *	multi-threaded mode.					*/
+
+	memset(&acks, 0, sizeof acks);
+	pthread_mutex_init(&acks.mutex, NULL);
+	pthread_cond_init(&acks.cond, NULL);
+	rc = MQTTClient_setCallbacks(client, &acks, noteConnectionLost,
+			discardMessage, noteDelivery);
+	if (rc != MQTTCLIENT_SUCCESS)
+	{
+		putErrmsg("mqttclo: can't set MQTT callbacks.", serverURI);
+		MQTTClient_destroy(&client);
+		pthread_cond_destroy(&acks.cond);
+		pthread_mutex_destroy(&acks.mutex);
 		MRELEASE(buffer);
 		return -1;
 	}
@@ -286,6 +409,7 @@ int	main(int argc, char *argv[])
 		pubmsg.qos = MQTT_QOS;
 		pubmsg.retained = 0;
 
+		expectPuback(&acks, MQTTClient_isConnected(client));
 		rc = MQTTClient_publishMessage(client, topic, &pubmsg,
 				&token);
 		if (rc != MQTTCLIENT_SUCCESS)
@@ -295,12 +419,10 @@ int	main(int argc, char *argv[])
 		}
 		else
 		{
-			rc = MQTTClient_waitForCompletion(client, token,
-					10000);
-			if (rc != MQTTCLIENT_SUCCESS)
+			if (awaitPuback(&acks, token, vduct->semaphore) < 0)
 			{
 				writeMemo("[?] mqttclo: publish delivery "
-						"timed out.");
+						"not acknowledged.");
 				bytesSent = -1;
 			}
 			else
@@ -355,6 +477,8 @@ int	main(int argc, char *argv[])
 		MQTTClient_destroy(&client);
 	}
 
+	pthread_cond_destroy(&acks.cond);
+	pthread_mutex_destroy(&acks.mutex);
 	writeErrmsgMemos();
 	writeMemo("[i] mqttclo duct has ended.");
 	MRELEASE(buffer);
