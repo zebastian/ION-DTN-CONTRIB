@@ -881,7 +881,7 @@ int	main(int argc, char **argv)
 	isignal(SIGTERM, handleQuit);
 	isignal(SIGUSR1, handleStats);
 	isignal(SIGPIPE, SIG_IGN);
-	if (pthread_begin(&receiver, NULL, receiveBundles, NULL) < 0)
+	if (pthread_begin(&receiver, NULL, receiveBundles, NULL) != 0)
 	{
 		putSysErrmsg("bptun can't start receiver thread", NULL);
 		exitCode = 1;

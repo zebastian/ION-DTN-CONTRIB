@@ -1141,7 +1141,7 @@ int main(int argc, char **argv)
 		if (wantStdin)
 		{
 			if (pthread_begin(&forwarder, NULL, stdinForwarder, NULL)
-					< 0)
+					!= 0)
 			{
 				fprintf(stderr, "bpsh: stdin forwarder thread failed\n");
 				exitCode = 1;

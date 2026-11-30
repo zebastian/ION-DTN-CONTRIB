@@ -8,9 +8,7 @@
 1	clang-tidy	bugprone-not-null-terminated-result	APP/bpdemux/src/bpdemuxadmin.c		the result from calling 'memcpy' is not null-terminated
 1	clang-tidy	bugprone-not-null-terminated-result	APP/bpsh/src/bpsh.c		the result from calling 'memcpy' is not null-terminated
 1	clang-tidy	bugprone-not-null-terminated-result	CLA/quota/src/quotaadmin.c		the result from calling 'memcpy' is not null-terminated
-1	clang-tidy	bugprone-posix-return	APP/bpsh/src/bpsh.c		the comparison always evaluates to false because  always returns non-negative values
 1	clang-tidy	bugprone-posix-return	APP/bptraceroute/src/bptraceroute.c		the comparison always evaluates to false because  always returns non-negative values
-1	clang-tidy	bugprone-posix-return	APP/bptun/src/bptun.c		the comparison always evaluates to false because  always returns non-negative values
 1	clang-tidy	bugprone-signal-handler,cert-msc54-cpp,cert-sig30-c	APP/bpsh/src/bpshd.c		standard function 'bp_interrupt' may not be asynchronous-safe; calling it from a signal handler may be dangerous
 1	clang-tidy	bugprone-signal-handler,cert-msc54-cpp,cert-sig30-c	APP/bpsh/src/bpshd.c		standard function 'ionPauseAttendant' may not be asynchronous-safe; calling it from a signal handler may be dangerous
 1	clang-tidy	bugprone-switch-missing-default-case	APP/bptraceroute/src/bptraceroute.c		switching on non-enum value without default case may not cover all cases
