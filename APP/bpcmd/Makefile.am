@@ -5,7 +5,7 @@
 # to the source.  Builds against an installed ION-DTN; only ION's public
 # header (bp.h) is used.
 
-AM_CPPFLAGS = $(ION_CFLAGS)
+AM_CPPFLAGS = -I$(top_srcdir)/include $(ION_CFLAGS)
 
 bin_PROGRAMS = bpcmdd
 

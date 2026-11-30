@@ -42,7 +42,7 @@ endif
 EXTRA_DIST = README.md include/README include/bpP.h include/bpP-4.0.1.h \
 	include/bpP-4.0.2.h include/bpP-4.1.3s.h include/bpP-4.1.4.h \
 	include/bpP-4.2.0.h include/ioncompat.h include/compat/cbor.h \
-	include/compat/crc.h
+	include/compat/crc.h include/contribnum.h
 
 # `make valgrind` builds the enabled contributions and runs their unit tests
 # and tests/ folders under valgrind and the sanitizers; it fails on anything

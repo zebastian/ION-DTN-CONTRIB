@@ -75,3 +75,26 @@ defines (FQN_MAX_LENGTH, CborNegativeInteger), except ion_network.h,
 whose presence configure tests in the ION prefix and reports through
 ION_CONTRIB_HAVE_ION_NETWORK_H.  On 4.1.4 and later the header only
 includes ION's own.
+
+contribnum.h - numbers from operator input
+------------------------------------------
+
+contribParseInt() and contribParseLong() parse a decimal number that must
+be the whole text and lie in a given range, for options, configuration
+and environment variables.  Unlike atoi(), they tell a malformed or
+out-of-range value from a valid one.
+
+ION's platform.h comes first
+----------------------------
+
+Every source file that uses ION includes ION's platform.h before any
+other header.  platform.h defines the feature-test macros
+(_POSIX_C_SOURCE, _DEFAULT_SOURCE, ...) that the C library reads when
+its first header is included; a system header included earlier would
+leave POSIX functions such as getnameinfo, clock_gettime or rand_r
+undeclared under ION's own compiler flags (-std=iso9899:2018), with
+which a contribution moved into ION is built.  The sources that do not
+use ION - the codecs, rule parsers and fuzz harnesses, also built
+without ION's headers by "make fuzz" - define _POSIX_C_SOURCE
+themselves where they need POSIX functions.  misc/analyze checks both
+with its ionflags build.

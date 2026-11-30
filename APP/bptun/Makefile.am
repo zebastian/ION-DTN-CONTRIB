@@ -5,7 +5,7 @@
 # to bptun's endpoint becomes one packet.  Builds against an installed
 # ION-DTN; only ION's public API is used.  Linux only (TUN/TAP).
 
-AM_CPPFLAGS = $(ION_CFLAGS)
+AM_CPPFLAGS = -I$(top_srcdir)/include $(ION_CFLAGS)
 
 bin_PROGRAMS = bptun
 
