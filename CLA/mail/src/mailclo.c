@@ -319,7 +319,13 @@ static unsigned char	*extractBundle(Sdr sdr, Object bundleZco, size_t *len)
 
 	zco_start_transmitting(bundleZco, &reader);
 	zco_track_file_offset(&reader);
-	CHKNULL(sdr_begin_xn(sdr));
+	if (!sdr_begin_xn(sdr))
+	{
+		putErrmsg("Can't issue from ZCO.", NULL);
+		free(buf);
+		return NULL;
+	}
+
 	bytesToSend = zco_transmit(sdr, &reader, bundleLength, (char *) buf);
 	if (sdr_end_xn(sdr) < 0 || bytesToSend < 0)
 	{

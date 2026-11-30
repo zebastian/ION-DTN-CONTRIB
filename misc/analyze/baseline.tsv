@@ -33,8 +33,6 @@
 1	clang-tidy	clang-analyzer-core.NullDereference	CLA/zcl/src/zclcodec.c		Access to field 'used' results in a dereference of a null pointer (loaded from variable 'victim')
 1	clang-tidy	clang-analyzer-unix.Malloc	APP/bpsh/src/bpshd.c		Potential leak of memory pointed to by 'copy'
 1	clang-tidy	clang-analyzer-unix.Malloc	APP/bptraceroute/src/bptraceroute.c		Potential leak of memory pointed to by 'text'
-1	clang-tidy	clang-analyzer-unix.Malloc	CLA/mail/src/mailclo.c		Potential leak of memory pointed to by 'buf'
-1	clang-tidy	clang-analyzer-unix.Malloc	CLA/zcl/src/zclo.c		Potential leak of memory pointed to by 'buf'
 10	clang-tidy	concurrency-mt-unsafe	APP/bpcmd/src/bpcmdd.c		function is not thread safe
 5	clang-tidy	concurrency-mt-unsafe	APP/bpsh/src/bpsh.c		function is not thread safe
 5	clang-tidy	concurrency-mt-unsafe	APP/bpsh/src/bpshd.c		function is not thread safe
