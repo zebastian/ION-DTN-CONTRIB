@@ -177,9 +177,14 @@ build()
 		cc=$O/cc-record
 	fi
 	# shellcheck disable=SC2086
-	make -k -j"$JOBS" --no-print-directory -C "$TB/$c" "${dirs[@]}" \
-		CC="${cc:-cc}" CFLAGS="$cflags" $progs \
-		> "$O/$tool/${c//\//_}.log" 2>&1
+	if ! make -k -j"$JOBS" --no-print-directory -C "$TB/$c" "${dirs[@]}" \
+			CC="${cc:-cc}" CFLAGS="$cflags" $progs \
+			> "$O/$tool/${c//\//_}.log" 2>&1; then
+		# What does not build cannot be analysed: a finding of its
+		# own, which no baseline accepts.
+		echo "analyze: the $tool build of $c failed" \
+			>> "$O/$tool/${c//\//_}.log"
+	fi
 	unset ANALYZE_CDB
 	return 0
 }

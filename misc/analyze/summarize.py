@@ -22,7 +22,7 @@ import re
 import sys
 
 DIAG = re.compile(r'^(?P<file>[^\s:][^:]*):(?P<line>\d+):(?:(?P<col>\d+):)? '
-                  r'(?P<sev>warning|error): (?P<msg>.*?)'
+                  r'(?P<sev>warning|error|fatal error): (?P<msg>.*?)'
                   r'(?: \[(?P<check>[^\]]+)\])?$')
 FUNC = re.compile(r"^(?P<file>[^\s:][^:]*): In function '(?P<fn>[^']+)':$")
 
@@ -68,6 +68,7 @@ def relative(path, comp, src, out, tool):
 
 def collect(opts, comps):
     found = []		# (key, location)
+    failed = []		# builds that failed
     for tool in opts['tools']:
         for comp in comps:
             log = os.path.join(opts['out'], tool, comp.replace('/', '_')
@@ -77,6 +78,9 @@ def collect(opts, comps):
             func = {}
             for ln in open(log, errors='replace'):
                 ln = ln.rstrip('\n')
+                if ln.startswith('analyze: the ') and ln.endswith(' failed'):
+                    failed.append(ln[len('analyze: '):])
+                    continue
                 m = FUNC.match(ln)
                 if m:
                     func[m.group('file')] = m.group('fn')
@@ -104,7 +108,7 @@ def collect(opts, comps):
         if (key, loc) not in seen:
             seen.add((key, loc))
             unique.append((key, loc, msg))
-    return unique
+    return unique, failed
 
 
 def load_baseline(path):
@@ -120,9 +124,13 @@ def load_baseline(path):
 
 def main():
     opts, comps = parse_args(sys.argv[1:])
-    found = collect(opts, comps)
+    found, failed = collect(opts, comps)
     counts = collections.Counter(key for key, _, _ in found)
     base = load_baseline(opts['baseline'])
+
+    if opts['update'] and failed:
+        print('baseline NOT updated: ' + '; '.join(failed))
+        return 1
 
     if opts['update']:
         # Keep the entries of components and tools not checked this time.
@@ -160,6 +168,10 @@ def main():
         w(f'  {tool:11} {per_tool.get(tool, 0):4} finding(s), '
           f'{known} of them in the baseline')
     w('')
+    for f in failed:
+        w(f'BUILD FAILED: {f} (see its log); it was not fully analysed')
+    if failed:
+        w('')
     w(f'=== NEW FINDINGS: {len(new)} ===')
     for key, loc, msg in new:
         tool, check, rel, fn, _ = key
@@ -176,10 +188,14 @@ def main():
             w(f'[{k[0]}] {k[2]}' + (f' (in {k[3]})' if k[3] else '')
               + f': {k[4]} [{k[1]}]')
     w('')
-    w('RESULT: ' + (f'FAIL, {len(new)} new finding(s)' if new
-                    else 'PASS, no new findings'))
+    if failed:
+        w(f'RESULT: FAIL, {len(failed)} build(s) failed'
+          + (f', {len(new)} new finding(s)' if new else ''))
+    else:
+        w('RESULT: ' + (f'FAIL, {len(new)} new finding(s)' if new
+                        else 'PASS, no new findings'))
     print('\n'.join(out))
-    return 1 if new else 0
+    return 1 if new or failed else 0
 
 
 if __name__ == '__main__':
