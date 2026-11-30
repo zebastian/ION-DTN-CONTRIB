@@ -70,6 +70,9 @@ static int parseAllowedEids(const char *arg)
 	allowedEids = malloc(maxPats * sizeof(char *));
 	if (copy == NULL || allowedEids == NULL)
 	{
+		free(copy);
+		free(allowedEids);
+		allowedEids = NULL;
 		return -1;
 	}
 

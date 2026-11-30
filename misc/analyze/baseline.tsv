@@ -47,7 +47,6 @@
 1	fanalyzer	-Wanalyzer-fd-leak	CLA/tcpv4/src/tcpv4sessint.h		leak of file descriptor ‘*e.listenSock’ [CWE-N]
 3	fanalyzer	-Wanalyzer-fd-leak	CLA/tcpv4/src/tcpv4session.c		leak of file descriptor ‘*e.listenSock’ [CWE-N]
 1	fanalyzer	-Wanalyzer-malloc-leak	APP/bpcmd/src/bpcmdd.c		leak of ‘<unknown>’ [CWE-N]
-1	fanalyzer	-Wanalyzer-malloc-leak	APP/bpsh/src/bpshd.c		leak of ‘copy’ [CWE-N]
 1	fanalyzer	-Wanalyzer-null-dereference	CLA/zcl/src/zclcodec.c		dereference of NULL ‘victim’ [CWE-N]
 1	fanalyzer	-Wanalyzer-out-of-bounds	APP/bptraceroute/src/bptraceroute.c		stack-based buffer underwrite [CWE-N]
 1	ionflags	-Wcast-qual	APP/bpsh/src/bpshd.c		cast discards ‘const’ qualifier from pointer target type
