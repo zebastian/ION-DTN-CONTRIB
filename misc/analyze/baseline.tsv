@@ -40,9 +40,7 @@
 1	clang-tidy	concurrency-mt-unsafe	APP/bptraceroute/src/bptraceroute.c		function is not thread safe
 2	clang-tidy	concurrency-mt-unsafe	APP/bptun/src/bptun.c		function is not thread safe
 1	clang-tidy	concurrency-mt-unsafe	CLA/quota/src/quotaadmin.c		function is not thread safe
-1	fanalyzer	-Wanalyzer-fd-leak	APP/bpsh/src/bpshd_session.c		leak of file descriptor ‘dataPipe[N]’ [CWE-N]
-1	fanalyzer	-Wanalyzer-fd-leak	APP/bpsh/src/bpshd_session.c		leak of file descriptor ‘inPipe[N]’ [CWE-N]
-1	fanalyzer	-Wanalyzer-fd-leak	APP/bpsh/src/bpshd_session.c		leak of file descriptor ‘outPipe[N]’ [CWE-N]
+1	fanalyzer	-Wanalyzer-fd-leak	APP/bpsh/src/bpshd_session.c		leak of file descriptor ‘dupN(wire[i], i)’ [CWE-N]
 1	fanalyzer	-Wanalyzer-fd-leak	CLA/tcpv4/src/tcpv4sessint.h		leak of file descriptor ‘*(void *)parm.listenSock’ [CWE-N]
 1	fanalyzer	-Wanalyzer-fd-leak	CLA/tcpv4/src/tcpv4sessint.h		leak of file descriptor ‘*e.listenSock’ [CWE-N]
 3	fanalyzer	-Wanalyzer-fd-leak	CLA/tcpv4/src/tcpv4session.c		leak of file descriptor ‘*e.listenSock’ [CWE-N]
@@ -71,10 +69,12 @@
 1	ionflags	-Wimplicit-function-declaration	CLA/quic/src/quicsession.c		implicit declaration of function ‘clock_gettime’
 1	ionflags	-Wimplicit-function-declaration	CLA/quic/src/quicsession.c		implicit declaration of function ‘freeaddrinfo’
 1	ionflags	-Wimplicit-function-declaration	CLA/quic/src/quicsession.c		implicit declaration of function ‘getaddrinfo’
+1	ionflags	-Wimplicit-function-declaration	CLA/quic/src/quicsession.c		implicit declaration of function ‘rand_r’; did you mean ‘randCb’?
 1	ionflags	-Wimplicit-function-declaration	CLA/quota/src/quotarules.c		implicit declaration of function ‘strtok_r’; did you mean ‘strtok’?
 1	ionflags	-Wimplicit-function-declaration	CLA/quota/tests/fuzz/fuzz_rules.c		implicit declaration of function ‘strtok_r’; did you mean ‘strtok’?
 1	ionflags	-Wimplicit-function-declaration	CLA/quota/tests/quotarules_test.c		implicit declaration of function ‘strtok_r’; did you mean ‘strtok’?
 1	ionflags	-Wimplicit-function-declaration	CLA/tcpv4/src/tcpv4session.c		implicit declaration of function ‘getnameinfo’
+1	ionflags	-Wimplicit-function-declaration	CLA/tcpv4/src/tcpv4session.c		implicit declaration of function ‘pthread_kill’; did you mean ‘pthread_self’?
 1	ionflags	-Wimplicit-function-declaration	CLA/tcpv4/src/tcpv4session.c		implicit declaration of function ‘rand_r’; did you mean ‘rand’?
 1	ionflags	-Wimplicit-function-declaration	CLA/tcpv4/src/tcpv4tx.c		implicit declaration of function ‘clock_gettime’
 1	ionflags	-Wimplicit-function-declaration	CLA/tcpv4/tests/fuzz/fuzz_nodeid.c		implicit declaration of function ‘strdup’; did you mean ‘strcmp’?
@@ -100,7 +100,7 @@
 4	ionflags	error	CLA/quic/src/quicsession.c		invalid use of undefined type ‘struct addrinfo’
 2	ionflags	error	CLA/quic/src/quicsession.c		storage size of ‘hints’ isn’t known
 1	ionflags	error	CLA/quic/src/quicsession.c		‘AI_PASSIVE’ undeclared (first use in this function)
-1	ionflags	error	CLA/quic/src/quicsession.c		‘CLOCK_MONOTONIC’ undeclared (first use in this function)
+2	ionflags	error	CLA/quic/src/quicsession.c		‘CLOCK_MONOTONIC’ undeclared (first use in this function)
 2	ionflags	error	CLA/quic/src/quicsession.c		‘CLOCK_REALTIME’ undeclared (first use in this function)
 1	ionflags	error	CLA/tcpv4/src/tcpv4session.c		‘NI_MAXHOST’ undeclared (first use in this function)
 1	ionflags	error	CLA/tcpv4/src/tcpv4session.c		‘NI_MAXSERV’ undeclared (first use in this function)
