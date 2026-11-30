@@ -120,6 +120,11 @@ void tcpv4EngineReleaseSenders(Tcpv4Engine *e, int signum);
  *	their sender threads first.					*/
 void tcpv4EngineStop(Tcpv4Engine *e);
 
+/*	The most ION working memory one session takes under cfg: its
+ *	transmit buffer, its two acquisition windows grown to full size,
+ *	its read-ahead buffer and the session itself.			*/
+uvast tcpv4SessionFootprint(const Tcpv4ClaConfig *cfg);
+
 #ifdef __cplusplus
 }
 #endif
