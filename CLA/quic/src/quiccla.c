@@ -401,6 +401,7 @@ int main(int argc, char *argv[])
 	if (ionStartAttendant(&Rx.attendant) < 0)
 	{
 		putErrmsg("quiccla can't initialize blocking acquisition.", NULL);
+		bpReleaseAcqArea(Rx.work);
 		return -1;
 	}
 
@@ -409,6 +410,7 @@ int main(int argc, char *argv[])
 	{
 		putErrmsg("quiccla: can't start QUIC engine.", NULL);
 		ionStopAttendant(&Rx.attendant);
+		bpReleaseAcqArea(Rx.work);
 		return -1;
 	}
 
@@ -464,6 +466,7 @@ int main(int argc, char *argv[])
 	ionPauseAttendant(&Rx.attendant); /* Unblock a stalled acquisition. */
 	quicEngineStop(Engine);
 	ionStopAttendant(&Rx.attendant);
+	bpReleaseAcqArea(Rx.work);
 
 	while (Neighbors != NULL)
 	{
