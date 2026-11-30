@@ -348,6 +348,7 @@ tests/certprofile-tcpv4/    certificate profile / key usage (.optional)
 tests/revocation-tcpv4/     path validation against a CRL (.optional)
 tests/protocol-tcpv4/       error paths, against a synthetic peer (.optional)
 tests/netfuzz-tcpv4/        a live daemon fuzzed over the network (.optional)
+tests/interop-dtn7-rs/      cross-project interop against dtn7-rs (.optional)
 tests/fuzz/                 libFuzzer targets for the dependency-free units,
                             and their corpus (replayed by make check)
 bench/bench-tcpv4           throughput benchmark (TLS / plaintext / TCPCLv3)
@@ -494,9 +495,76 @@ limit while BP was congested.
   bundle gets through, while `-E prefer` keeps the session but marks the
   accepted side inbound only, so a merely claimed node ID cannot attract
   egress.
+- `tests/interop-dtn7-rs` — live cross-project interop against a
+  [dtn7-rs](https://github.com/dtn7/dtn7-rs) node, a TCPCLv4 written
+  independently, in Rust. It has two phases, each over a single session, to
+  prove that session bidirectional. In phase 1 ION opens the session and
+  dtn7-rs, which has no address for ION, replies over it. In phase 2 dtn7-rs
+  opens the session and ION replies over the one it accepted. Each phase
+  carries a bundle each way and ends with a `SESS_TERM` that dtn7-rs
+  answers. ION advertises a 2000-octet Segment MRU, so dtn7-rs's bundles
+  arrive as several segments. A phase fails if either side logs a protocol
+  complaint about the other. dtn7-rs has no TLS, so `tcpv4cla` runs with
+  `-T prefer` and the session continues in plaintext. The test SKIPs unless
+  `dtnd`, `dtnrecv` and `dtnquery` from dtn7-rs are on `PATH` (or in
+  `DTN7_BIN_DIR`); see "Interoperability" below.
 
 Both loopback tests are marked `.optional`; the TLS one needs `openssl` to
 generate a throwaway certificate.
+
+## Interoperability
+
+`tests/interop-dtn7-rs` passes against **dtn7-rs 0.21.0**:
+
+```
+cargo install dtn7 --version 0.21.0 --locked --root ~/dtn7
+cd tests/interop-dtn7-rs && DTN7_BIN_DIR=~/dtn7/bin ./dotest
+```
+
+What it shows working between the two implementations:
+
+- the contact header, and the Enable TLS negotiation of §4.3 falling back
+  to plaintext;
+- `SESS_INIT` and its parameter negotiation (§4.6, §4.7);
+- transfers both ways, segmented to the peer's Segment MRU and acknowledged
+  per segment (§5.2.2, §5.2.3);
+- the Transfer Length extension item, which dtn7-rs skips (§5.2.5);
+- either end replying over a session the other opened;
+- `SESS_TERM` and its reply (§6.1).
+
+What it cannot show: dtn7-rs implements no TLS, so TLS, certificates and
+NODE-ID authentication are covered only by the tests against ION itself
+above. An interop test for those needs a second implementation that does TLS.
+
+A packet capture of the test (Wireshark's `tcpcl` dissector) shows dtn7-rs
+departing from RFC 9174 in a few places. `tcpv4cla` tolerates all of them:
+
+- As the passive entity it sends its contact header straight away, rather
+  than once it has received the active entity's (§4.2).
+- Its `XFER_ACK` carries no flags, where §5.2.3 has it repeat those of the
+  segment it acknowledges.
+- It answers only every second `KEEPALIVE`, and while they keep arriving it
+  sends none of its own, so on a 5 s interval it is silent for 10 s
+  (§5.1.1). That is inside `tcpv4cla`'s reception timeout of twice the
+  interval, with about one clock tick to spare. A 40 s idle session survived
+  this in a manual run.
+- Its "bundle ID" transfer extension item, used with its
+  `refuse-existing-bundles` option, has item type 0x0001, which §5.2.5.1
+  assigns to Transfer Length. It therefore reads `tcpv4cla`'s Transfer
+  Length item as a bundle ID. That is harmless, since the value matches no
+  stored bundle. The test leaves the option at its default, off.
+- It advertises fixed Segment and Transfer MRUs of 64000 octets, so a
+  bundle for it has to be smaller than that.
+
+One departure is from RFC 9171 rather than RFC 9174, and ION does not
+tolerate it. Every bundle builder dtn7-rs has (`dtnsend`, its `/send` API,
+the `bp7` tool) leaves the primary block without a CRC. §4.3.1 requires one
+unless a BIB covers that block, and ION discards such a bundle as
+inauthentic ("No primary block BIB or primary block CRC"). The test
+therefore builds the bundles dtn7-rs sends with `insertbundle.py`, putting a
+CRC-32C on the primary block, and hands them to `dtnd`'s `/insert` API.
+dtn7-rs keeps that CRC when it forwards them. Routing and the TCPCL session
+are still dtn7-rs's own.
 
 ## Benchmarking
 

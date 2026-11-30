@@ -1,0 +1,1 @@
+Requires dtn7-rs (dtnd, dtnrecv, dtnquery) plus openssl and python3; cross-project interop, not part of the standard regression suite.

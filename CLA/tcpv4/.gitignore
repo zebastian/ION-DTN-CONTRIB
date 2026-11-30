@@ -15,6 +15,11 @@ tests/*/client*.out
 tests/*/probe.out
 tests/*/asan.*
 tests/*/ubsan.*
+tests/*/ion-phase*.log
+tests/*/dtnd-phase*.log
+tests/*/dtn7-run/
+tests/*/payload_*
+tests/*/recv_payload_*
 
 # bench run artifacts
 bench/ion.log

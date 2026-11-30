@@ -1,0 +1,2 @@
+# Bundles destined for node 2 (the dtn7-rs peer) egress via the tcpv4 outduct.
+a plan 2 tcpv4/DTN7_DUCT

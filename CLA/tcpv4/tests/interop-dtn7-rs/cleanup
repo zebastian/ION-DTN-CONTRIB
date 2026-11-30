@@ -1,0 +1,17 @@
+#!/bin/bash
+# dtnd is the dtn7-rs daemon only when it says so (IBR-DTN and DTNME install
+# a dtnd too), and then only the one serving this test's web port.
+for pid in $(pgrep -x dtnd 2>/dev/null); do
+	if tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null \
+			| grep -q -- "-w ${DTN7_WEB_PORT:-3764} "; then
+		kill -9 "$pid" 2>/dev/null
+	fi
+done
+pkill -9 -x tcpv4cla 2>/dev/null
+ionstop >/dev/null 2>&1
+killm >/dev/null 2>&1
+rm -f ion.log ion-phase*.log dtnd-phase*.log testfile* payload_* \
+	recv_payload_* bpacq.*
+rm -f config/interop_runtime.bprc config/interop_runtime.ipnrc
+rm -rf dtn7-run "${TMPDIR:-/tmp}/tcpv4-dtn7"
+exit 0

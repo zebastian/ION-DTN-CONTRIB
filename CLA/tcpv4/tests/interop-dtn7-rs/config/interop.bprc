@@ -1,0 +1,25 @@
+# bprc for the ION node (ipn:1).  Tokens are substituted by dotest:
+#   ION_DUCT   host:port the tcpv4cla daemon listens on (dtn7-rs dials it)
+#   DTN7_DUCT  host:port of the dtn7-rs TCPCL listener (tcpv4cla dials it)
+#   CERT/KEY   this node's certificate and key
+#
+# dtn7-rs implements no TLS: its contact header never sets CAN_TLS.  -T
+# prefer still offers TLS, so the negotiated Enable TLS (the AND of the two
+# flags, RFC 9174 4.3) comes out false and the session continues in
+# plaintext - the opportunistic-security path - rather than being refused,
+# as the default -T require would.  -n leaves a peer certificate unverified
+# and so implies -E none: the node ID dtn7-rs claims in its SESS_INIT is
+# taken on trust, which is what lets ION carry bundles back over a session
+# dtn7-rs opened.  -S 2000 advertises a 2000-octet Segment MRU, so dtn7-rs
+# has to split any larger bundle into several XFER_SEGMENTs.
+1
+m heapmax 262144
+a scheme ipn 'ipnfw' 'ipnadminep'
+a endpoint ipn:1.0 q
+a endpoint ipn:1.2 q
+a endpoint ipn:1.4 q
+a protocol tcpv4 1400 100
+a induct  tcpv4 ION_DUCT 'tcpv4cla -c CERT -k KEY -n -T prefer -S 2000'
+a outduct tcpv4 DTN7_DUCT ''
+r 'ipnadmin config/interop_runtime.ipnrc'
+s
