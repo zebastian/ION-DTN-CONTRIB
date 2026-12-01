@@ -13,8 +13,10 @@ mqttclo
 mqttcla_test
 tests/*/node*/ion-first.log
 tests/*/broker.log
-# certificates and broker database that tests/mqtt-tls-acl makes
+# what tests/mqtt-tls-acl makes: broker files, certificates, database
 tests/mqtt-tls-acl/db/
+tests/mqtt-tls-acl/mosquitto.conf
+tests/mqtt-tls-acl/dtn.acl
 tests/mqtt-tls-acl/*.crt
 tests/mqtt-tls-acl/*.key
 tests/mqtt-tls-acl/*.csr

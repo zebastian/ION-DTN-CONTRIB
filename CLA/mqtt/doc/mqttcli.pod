@@ -75,6 +75,27 @@ Password to decrypt the client private key if it is encrypted.
 
 =back
 
+=head1 BROKER
+
+The broker queues bundles for B<mqttcli> under its persistent session,
+client ID C<ion-cli->I<suffix>, and only once that session exists: a
+bundle sent to the node before its B<mqttcli> first connected, or after
+the broker lost the session, is acknowledged to the sender and dropped.
+So start each node once before others send to it, keep persistence on in
+the broker (mosquitto's default is off, and a restart without it loses
+every session and every queued bundle), and leave
+C<persistent_client_expiration> unset or longer than any node's absence.
+Each node needs a suffix of its own: two B<mqttcli> with the same suffix
+take the session from each other.  A broker also drops what it holds
+for a receiver beyond its queue limit (mosquitto's
+C<max_queued_messages>, 1000 by default).
+
+F<dtn.conf> and F<dtn.acl>, installed with the documentation
+(F</usr/local/share/doc/ion-dtn-contrib/mqtt/> by default), are a
+mosquitto 2.0 configuration that keeps bundles, with TLS client
+certificates for the nodes; the CLA's README says why each setting is
+there.
+
 =head1 EXIT STATUS
 
 =over 4
@@ -93,7 +114,9 @@ B<bpadmin> to restart B<mqttcli>.
 
 =head1 FILES
 
-No configuration files are needed.
+B<mqttcli> needs no configuration file of its own.  F<dtn.conf> and
+F<dtn.acl> in the documentation directory are an example configuration
+for the broker; see L</BROKER>.
 
 =head1 ENVIRONMENT
 

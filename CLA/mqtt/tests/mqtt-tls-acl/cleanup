@@ -15,6 +15,6 @@ fi
 rm -rf db
 rm -f hostrun ping.out broker.log ion_nodes node*/ion.log node*/ion-first.log
 rm -f node*/counter.out node*/bpdriverAduFile
-rm -f dtn-ca.crt dtn-ca.key dtn-ca.srl broker.ext
+rm -f mosquitto.conf dtn.acl dtn-ca.crt dtn-ca.key dtn-ca.srl broker.ext
 rm -f broker.crt broker.key broker.csr node1.* node2.*
 exit 0

@@ -29,11 +29,8 @@ failure, the daemon retries with exponential backoff (1 second up to
 Bundles are published one at a time.  Each is reported to BP as
 transmitted when the broker acknowledges it (PUBACK), and as failed if
 no acknowledgement comes within 10 seconds or the connection is lost
-first.  The acknowledgement covers the hop to the broker only: a broker
-drops the messages it holds for a subscriber beyond its queue limit
-(mosquitto's C<max_queued_messages>, 1000 by default) although it has
-acknowledged them, so a broker that is to carry bulk transfers should be
-given room (C<max_queued_messages 0>, or a C<max_queued_bytes> bound).
+first.  The acknowledgement covers the hop to the broker only; see
+L</BROKER>.
 
 B<mqttclo> is spawned automatically by B<bpadmin> in response to the 's'
 (START) command that starts operation of the Bundle Protocol; the text
@@ -86,6 +83,41 @@ Password to decrypt the client private key if it is encrypted.
 
 =back
 
+=head1 BROKER
+
+Once the broker has acknowledged a bundle, ION lets go of it and the
+broker holds the only copy, so the broker's settings decide whether the
+bundle arrives.  With mosquitto's defaults it can be lost without a
+trace in ION:
+
+=over 4
+
+=item *
+
+the broker drops what it holds for a receiver beyond its queue limit
+(C<max_queued_messages>, 1000 by default, or C<max_queued_bytes>),
+after acknowledging it;
+
+=item *
+
+a broker without persistence loses what it holds when it restarts, and
+a crash loses what it queued since its last save;
+
+=item *
+
+a bundle for a node whose B<mqttcli> has never connected, or whose
+session the broker has lost, is acknowledged and dropped, and so is one
+the broker's ACL does not let this node write.
+
+=back
+
+F<dtn.conf> and F<dtn.acl>, installed with the documentation
+(F</usr/local/share/doc/ion-dtn-contrib/mqtt/> by default), are a
+mosquitto 2.0 configuration that avoids these, with TLS client
+certificates for the nodes; the CLA's README says why each setting is
+there.  B<mqttclo> sends bundles of up to 256 KiB, so a broker's
+C<max_packet_size>, if set, must be larger.
+
 =head1 EXIT STATUS
 
 =over 4
@@ -104,7 +136,9 @@ B<bpadmin> to restart B<mqttclo>.
 
 =head1 FILES
 
-No configuration files are needed.
+B<mqttclo> needs no configuration file of its own.  F<dtn.conf> and
+F<dtn.acl> in the documentation directory are an example configuration
+for the broker; see L</BROKER>.
 
 =head1 ENVIRONMENT
 

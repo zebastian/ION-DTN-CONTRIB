@@ -1,0 +1,16 @@
+# Access control for the MQTT CLA (see dtn.conf); mosquitto wants this
+# file readable by its own user only (chmod 600).
+#
+# One block per node.  The user is the CN of the node's certificate, which
+# is also the suffix of its induct: a node reads only its own topic and
+# may send to every node.  Under MQTT 3.1.1, which the CLA speaks, the
+# broker acknowledges a publish this file forbids and drops it, so a node
+# without a write rule loses its bundles silently.
+
+user node1
+topic read ion/bundles/node1
+topic write ion/bundles/#
+
+user node2
+topic read ion/bundles/node2
+topic write ion/bundles/#

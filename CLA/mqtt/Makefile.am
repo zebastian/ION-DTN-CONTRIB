@@ -24,6 +24,12 @@ mqttcla_test_SOURCES = tests/mqttcla_test.c
 mqttcla_test_CPPFLAGS = $(AM_CPPFLAGS) -I$(srcdir)/src
 mqttcla_test_LDADD = $(ION_LIBS) $(MQTT_LIBS) -lpthread
 
+# --- broker configuration, installed as an example --- #
+# The mosquitto setup the README recommends; tests/mqtt-tls-acl runs it.
+
+mqttbrokerdir = $(docdir)/mqtt
+dist_mqttbroker_DATA = doc/broker/dtn.conf doc/broker/dtn.acl
+
 # --- man pages (generated from POD when pod2man is available) --- #
 
 POD1 = doc/mqttcli.pod doc/mqttclo.pod

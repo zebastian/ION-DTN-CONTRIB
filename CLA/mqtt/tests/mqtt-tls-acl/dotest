@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 #
-# Two nodes through a broker set up to keep bundles (mosquitto.conf,
-# dtn.acl): TLS with one client certificate per node, whose CN the ACL
-# names, persistence, and queue limits that don't drop bundles.
+# Two nodes through the broker configuration this CLA ships,
+# doc/broker/dtn.conf and dtn.acl: TLS with one client certificate per
+# node, whose CN the ACL names, persistence, and queue limits that don't
+# drop bundles.  dotest runs the shipped files with only this test's port
+# and paths put in, and fails if a line it puts them into has changed.
 #
 #   1. start     each node's daemons get their TLS options from the duct's
 #                command, to which bpadmin appends the duct name, and come
@@ -116,6 +118,31 @@ start_broker()
 	return 1
 }
 
+# mosquitto.conf and dtn.acl from the shipped files: the listener on this
+# test's port, the certificates and the ACL in the test directory, and
+# persistence on, which the shipped file leaves to the distribution's
+# mosquitto.conf.  Each line changed must have been there to change.
+make_broker_conf()
+{
+	local doc=$HERE/../../doc/broker
+
+	sed -e 's|^acl_file /etc/mosquitto/dtn.acl$|acl_file dtn.acl|' \
+		-e 's|^#persistence true$|persistence true|' \
+		-e 's|^#persistence_location .*$|persistence_location db/|' \
+		-e "s|^listener 8883\$|listener $PORT 127.0.0.1|" \
+		-e 's#^\(cafile\|certfile\|keyfile\) /etc/mosquitto/certs/#\1 #' \
+		"$doc/dtn.conf" > mosquitto.conf || return 1
+	cp "$doc/dtn.acl" dtn.acl && chmod 600 dtn.acl || return 1
+	! grep -v '^#' mosquitto.conf | grep -qE "/etc/|/var/" \
+		&& grep -qx "acl_file dtn.acl" mosquitto.conf \
+		&& grep -qx "persistence true" mosquitto.conf \
+		&& grep -qx "persistence_location db/" mosquitto.conf \
+		&& grep -qx "listener $PORT 127.0.0.1" mosquitto.conf \
+		&& grep -qx "cafile dtn-ca.crt" mosquitto.conf \
+		&& grep -qx "certfile broker.crt" mosquitto.conf \
+		&& grep -qx "keyfile broker.key" mosquitto.conf
+}
+
 # A CA, the broker's certificate for 127.0.0.1, and one per node whose CN
 # is the node's suffix; a node's daemons take its certificate and key in
 # one PEM file.
@@ -225,7 +252,11 @@ rm -rf db
 rm -f ping.out broker.log ion_nodes node*/ion.log node*/ion-first.log \
 	node*/counter.out
 mkdir db
-chmod 600 dtn.acl
+
+if ! make_broker_conf; then
+	fail "doc/broker/dtn.conf no longer has a line this test adapts."
+	exit 1
+fi
 
 echo "Making certificates..."
 if ! make_certs >/dev/null 2>&1; then
