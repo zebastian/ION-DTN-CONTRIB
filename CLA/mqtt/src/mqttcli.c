@@ -161,7 +161,7 @@ int	mqttcli(saddr a1, saddr a2, saddr a3, saddr a4, saddr a5,
 #else
 int	main(int argc, char *argv[])
 {
-	char	*ductName = (argc > 1 ? argv[1] : NULL);
+	char	*ductName = (argc > 1 ? argv[argc - 1] : NULL);
 	int	largc = argc;
 	char	**largv = argv;
 #endif
@@ -186,11 +186,20 @@ int	main(int argc, char *argv[])
 
 	if (ductName == NULL)
 	{
-		PUTS("Usage: mqttcli <host:port/suffix> "
-				"[-u user] [-p pass] [-t] "
+		PUTS("Usage: mqttcli [-u user] [-p pass] [-t] "
 				"[-c cafile] [-C capath] "
-				"[-k keystore] [-K keypass]");
+				"[-k keystore] [-K keypass] "
+				"<host:port/suffix>");
 		return 0;
+	}
+
+	/*	Attached first, so that an error in the arguments goes
+	 *	to ion.log rather than to the stdout of bpadmin.	*/
+
+	if (bpAttach() < 0)
+	{
+		putErrmsg("mqttcli can't attach to BP.", NULL);
+		return -1;
 	}
 
 	if (parseMqttArgs(largc, largv, &mqttCfg) < 0)
@@ -203,12 +212,6 @@ int	main(int argc, char *argv[])
 			topicSuffix) < 0)
 	{
 		putErrmsg("mqttcli: invalid duct name.", ductName);
-		return -1;
-	}
-
-	if (bpAttach() < 0)
-	{
-		putErrmsg("mqttcli can't attach to BP.", NULL);
 		return -1;
 	}
 

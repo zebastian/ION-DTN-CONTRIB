@@ -10,3 +10,17 @@ tests/*/hostrun
 doc/*.1
 mqttcli
 mqttclo
+mqttcla_test
+tests/*/node*/ion-first.log
+tests/*/broker.log
+# certificates and broker database that tests/mqtt-tls-acl makes
+tests/mqtt-tls-acl/db/
+tests/mqtt-tls-acl/*.crt
+tests/mqtt-tls-acl/*.key
+tests/mqtt-tls-acl/*.csr
+tests/mqtt-tls-acl/*.pem
+tests/mqtt-tls-acl/*.srl
+tests/mqtt-tls-acl/*.ext
+mqttcla_test.log
+mqttcla_test.trs
+test-suite.log

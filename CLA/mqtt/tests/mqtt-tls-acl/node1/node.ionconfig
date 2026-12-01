@@ -1,0 +1,5 @@
+wmKey 61761
+sdrName mqtttls1
+wmSize 20000000
+configFlags 1
+heapWords 5000000

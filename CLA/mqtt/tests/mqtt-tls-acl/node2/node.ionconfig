@@ -1,0 +1,5 @@
+wmKey 61762
+sdrName mqtttls2
+wmSize 20000000
+configFlags 1
+heapWords 5000000

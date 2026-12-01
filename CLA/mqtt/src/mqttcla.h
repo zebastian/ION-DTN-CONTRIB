@@ -122,9 +122,11 @@ static int	buildMqttTopic(const char *suffix, char *buf, int bufLen)
 /*
  * Parse optional command-line arguments for authentication and TLS.
  *
- * argv[0] is the program name, argv[1] is the duct name (already
- * consumed by the caller).  This function scans argv[2..argc-1]
- * for the following flags:
+ * bpadmin starts the daemon with the duct's command and the duct name
+ * appended to it, so argv[0] is the program name, argv[argc - 1] is the
+ * duct name (taken by the caller), and the options are argv[1..argc-2].
+ * An option whose value is missing is an error; the duct name is never
+ * taken for it.  The flags:
  *
  *   -u <username>       MQTT username
  *   -p <password>       MQTT password
@@ -139,17 +141,18 @@ static int	buildMqttTopic(const char *suffix, char *buf, int bufLen)
 static int	parseMqttArgs(int argc, char *argv[], MqttClaConfig *cfg)
 {
 	int	i;
+	int	last = argc - 1;	/*	Where the duct name is.	*/
 
 	memset(cfg, 0, sizeof(MqttClaConfig));
 
-	for (i = 2; i < argc; i++)
+	for (i = 1; i < last; i++)
 	{
-		if (strcmp(argv[i], "-u") == 0 && i + 1 < argc)
+		if (strcmp(argv[i], "-u") == 0 && i + 1 < last)
 		{
 			istrcpy(cfg->username, argv[++i],
 					MQTT_MAX_CRED_LEN);
 		}
-		else if (strcmp(argv[i], "-p") == 0 && i + 1 < argc)
+		else if (strcmp(argv[i], "-p") == 0 && i + 1 < last)
 		{
 			istrcpy(cfg->password, argv[++i],
 					MQTT_MAX_CRED_LEN);
@@ -158,25 +161,25 @@ static int	parseMqttArgs(int argc, char *argv[], MqttClaConfig *cfg)
 		{
 			cfg->useTls = 1;
 		}
-		else if (strcmp(argv[i], "-c") == 0 && i + 1 < argc)
+		else if (strcmp(argv[i], "-c") == 0 && i + 1 < last)
 		{
 			istrcpy(cfg->caFile, argv[++i],
 					MQTT_MAX_PATH_LEN);
 			cfg->useTls = 1;
 		}
-		else if (strcmp(argv[i], "-C") == 0 && i + 1 < argc)
+		else if (strcmp(argv[i], "-C") == 0 && i + 1 < last)
 		{
 			istrcpy(cfg->caPath, argv[++i],
 					MQTT_MAX_PATH_LEN);
 			cfg->useTls = 1;
 		}
-		else if (strcmp(argv[i], "-k") == 0 && i + 1 < argc)
+		else if (strcmp(argv[i], "-k") == 0 && i + 1 < last)
 		{
 			istrcpy(cfg->keyStore, argv[++i],
 					MQTT_MAX_PATH_LEN);
 			cfg->useTls = 1;
 		}
-		else if (strcmp(argv[i], "-K") == 0 && i + 1 < argc)
+		else if (strcmp(argv[i], "-K") == 0 && i + 1 < last)
 		{
 			istrcpy(cfg->keyPassword, argv[++i],
 					MQTT_MAX_CRED_LEN);

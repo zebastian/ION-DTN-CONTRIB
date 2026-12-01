@@ -143,7 +143,7 @@ int	mqttclo(saddr a1, saddr a2, saddr a3, saddr a4, saddr a5,
 #else
 int	main(int argc, char *argv[])
 {
-	char	*ductName = (argc > 1 ? argv[1] : NULL);
+	char	*ductName = (argc > 1 ? argv[argc - 1] : NULL);
 	int	largc = argc;
 	char	**largv = argv;
 #endif
@@ -180,11 +180,20 @@ int	main(int argc, char *argv[])
 
 	if (ductName == NULL)
 	{
-		PUTS("Usage: mqttclo <host:port/suffix> "
-				"[-u user] [-p pass] [-t] "
+		PUTS("Usage: mqttclo [-u user] [-p pass] [-t] "
 				"[-c cafile] [-C capath] "
-				"[-k keystore] [-K keypass]");
+				"[-k keystore] [-K keypass] "
+				"<host:port/suffix>");
 		return 0;
+	}
+
+	/*	Attached first, so that an error in the arguments goes
+	 *	to ion.log rather than to the stdout of bpadmin.	*/
+
+	if (bpAttach() < 0)
+	{
+		putErrmsg("mqttclo can't attach to BP.", NULL);
+		return -1;
 	}
 
 	if (parseMqttArgs(largc, largv, &mqttCfg) < 0)
@@ -203,12 +212,6 @@ int	main(int argc, char *argv[])
 	if (buildMqttTopic(topicSuffix, topic, sizeof(topic)) < 0)
 	{
 		putErrmsg("mqttclo: can't build topic.", topicSuffix);
-		return -1;
-	}
-
-	if (bpAttach() < 0)
-	{
-		putErrmsg("mqttclo can't attach to BP.", NULL);
 		return -1;
 	}
 

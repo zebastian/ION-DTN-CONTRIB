@@ -49,4 +49,9 @@ tests/loopback-mqtt/       basic loopback send/receive (.optional)
 tests/mqtt-store-forward/  offline subscriber queuing and redelivery (.optional)
 tests/mqtt-2node-rate/     latency and rate both ways between two nodes
                            (.optional)
+tests/mqtt-tls-acl/        two nodes through a broker with TLS client
+                           certificates, an ACL and persistence
+                           (.optional)
+tests/mqttcla_test.c       unit test of the option and duct name parsers
+                           (make check)
 ```

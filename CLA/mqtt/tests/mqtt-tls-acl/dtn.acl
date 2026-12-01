@@ -1,0 +1,9 @@
+# One block per node.  The user is the CN of the node's certificate,
+# which is also the suffix of its induct.
+user node1
+topic read ion/bundles/node1
+topic write ion/bundles/#
+
+user node2
+topic read ion/bundles/node2
+topic write ion/bundles/#

@@ -1,0 +1,18 @@
+1
+# ION acquires a bundle into the SDR heap only while it fits maxAcqInHeap,
+# and spools it through a file otherwise; the default is 560 bytes.
+m heapmax 262144
+a scheme ipn 'ipnfw' 'ipnadminep'
+# ipn:2.1 sends, ipn:2.2 counts what the other node sends;
+# ipn:2.3 pings and ipn:2.4 echoes.
+a endpoint ipn:2.1 q
+a endpoint ipn:2.2 q
+a endpoint ipn:2.3 q
+a endpoint ipn:2.4 q
+a protocol mqtt 1400 100
+# Both daemons log in with this node's certificate (CN node2): the ACL
+# lets it read its own topic and write to the other node's.  bpadmin
+# appends the duct name to each command.
+a induct  mqtt 127.0.0.1:19836/node2 'mqttcli -c ../dtn-ca.crt -k ../node2.pem'
+a outduct mqtt 127.0.0.1:19836/node1 'mqttclo -c ../dtn-ca.crt -k ../node2.pem'
+s

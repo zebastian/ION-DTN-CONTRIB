@@ -4,9 +4,9 @@ mqttcli - DTN MQTT convergence layer input task
 
 =head1 SYNOPSIS
 
-B<mqttcli> I<host>:I<port>/I<suffix> [B<-u> I<username>] [B<-p> I<password>]
-[B<-t>] [B<-c> I<cafile>] [B<-C> I<capath>] [B<-k> I<keystore>]
-[B<-K> I<keypassword>]
+B<mqttcli> [B<-u> I<username>] [B<-p> I<password>] [B<-t>] [B<-c> I<cafile>]
+[B<-C> I<capath>] [B<-k> I<keystore>] [B<-K> I<keypassword>]
+I<host>:I<port>/I<suffix>
 
 =head1 DESCRIPTION
 
@@ -28,8 +28,9 @@ B<mqttcli> is spawned automatically by B<bpadmin> in response to the 's'
 (START) command that starts operation of the Bundle Protocol; the text
 of the command that is used to spawn the task must be provided at the
 time the "mqtt" convergence layer protocol is added to the BP database.
-The convergence layer input task is terminated by B<bpadmin> in
-response to an 'x' (STOP) command.
+B<bpadmin> appends the duct name to that command, so the options go in
+the command and the duct name comes last.  The convergence layer input
+task is terminated by B<bpadmin> in response to an 'x' (STOP) command.
 
 B<mqttcli> requires the Eclipse Paho MQTT C client library
 (libpaho-mqtt3c).  For TLS support, the library must have been built
@@ -107,6 +108,12 @@ The following diagnostics may be issued to the B<ion.log> log file:
 =item mqttcli can't attach to BP.
 
 B<bpadmin> has not yet initialized Bundle Protocol operations.
+
+=item mqttcla: unknown argument.
+
+The induct's command holds an option B<mqttcli> does not know, or an
+option without its value; the message names it.  It is followed by
+"mqttcli: invalid arguments.", and B<mqttcli> exits.
 
 =item No such mqtt duct.
 

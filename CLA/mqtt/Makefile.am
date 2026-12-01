@@ -17,6 +17,13 @@ mqttcli_LDADD = $(ION_LIBS) $(MQTT_LIBS) -lpthread
 mqttclo_SOURCES = src/mqttclo.c
 mqttclo_LDADD = $(ION_LIBS) $(MQTT_LIBS) -lpthread
 
+# The parsers in src/mqttcla.h: options, duct name, topic, connection.
+check_PROGRAMS = mqttcla_test
+TESTS = mqttcla_test
+mqttcla_test_SOURCES = tests/mqttcla_test.c
+mqttcla_test_CPPFLAGS = $(AM_CPPFLAGS) -I$(srcdir)/src
+mqttcla_test_LDADD = $(ION_LIBS) $(MQTT_LIBS) -lpthread
+
 # --- man pages (generated from POD when pod2man is available) --- #
 
 POD1 = doc/mqttcli.pod doc/mqttclo.pod
