@@ -3,9 +3,10 @@
 # Inter-project TCPCLv4 interop test: ION-DTN (tcpv4cla) <-> dtn7-rs.
 #
 # Both stacks implement TCPCL version 4, RFC 9174, from independent
-# codebases (ION: C, with GnuTLS or Mbed TLS; dtn7-rs: Rust, on tokio).  A
-# TCPCLv4 session is bidirectional: once it is established, either entity
-# may transfer bundles over it, whichever of the two opened the connection.
+# codebases (ION: C, with GnuTLS, Mbed TLS or OpenSSL; dtn7-rs: Rust, on
+# tokio).  A TCPCLv4 session is bidirectional: once it is established,
+# either entity may transfer bundles over it, whichever of the two opened
+# the connection.
 # This test proves that both ways, with a SINGLE session per phase:
 #
 #   Phase 1  ION is the active entity.  tcpv4cla opens the connection to
