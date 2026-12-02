@@ -15,8 +15,6 @@
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <mbedtls/build_info.h>
-#include <mbedtls/ctr_drbg.h>
-#include <mbedtls/entropy.h>
 #include <mbedtls/error.h>
 #include <mbedtls/net_sockets.h>
 #include <mbedtls/oid.h>
@@ -24,13 +22,19 @@
 #include <mbedtls/x509_crl.h>
 #include <mbedtls/x509_crt.h>
 #include <psa/crypto.h>
+#if MBEDTLS_VERSION_MAJOR < 4
+#include <mbedtls/psa_util.h>
+#endif
 
 /*	RFC 9174 4.4.3 requires the handshake to be TLS 1.3, which Mbed TLS
  *	has only from 3.6 on, and only when the build was configured for it.
  *	The convergence layer runs a handshake per session on its own thread
- *	and shares one configuration - credentials, trust anchors, random
- *	generator - between them, which is what the threading layer of the
- *	library is there to make safe.					*/
+ *	and shares one configuration - credentials, trust anchors - between
+ *	them, all drawing on the one PSA random generator, which is what the
+ *	threading layer of the library is there to make safe.  Mbed TLS 4
+ *	removed the random generator arguments that 3.6 still takes; the
+ *	two places that differ say so below, and can go once 3.6 is no
+ *	longer maintained (March 2027).					*/
 
 #if MBEDTLS_VERSION_NUMBER < 0x03060000
 #error "The TCPCLv4 Mbed TLS backend needs Mbed TLS 3.6 or later."
@@ -111,18 +115,16 @@ static const int defaultSuites[] = {
 
 struct Tcpv4TlsCreds
 {
-	mbedtls_ssl_config	 conf;
-	mbedtls_entropy_context	 entropy;
-	mbedtls_ctr_drbg_context drbg;
-	mbedtls_x509_crt	 cert;	/*	Our own chain.		*/
-	mbedtls_pk_context	 key;
-	mbedtls_x509_crt	 ca;	/*	Trust anchors.		*/
-	mbedtls_x509_crl	 crl;
+	mbedtls_ssl_config	conf;
+	mbedtls_x509_crt	cert;	/*	Our own chain.		*/
+	mbedtls_pk_context	key;
+	mbedtls_x509_crt	ca;	/*	Trust anchors.		*/
+	mbedtls_x509_crl	crl;
 
 	/*	Mbed TLS keeps the list rather than copying it, so it
 	 *	lives as long as the configuration that cites it.	*/
 
-	int			 suites[TCPV4_MAX_SUITES + 1];
+	int			suites[TCPV4_MAX_SUITES + 1];
 };
 
 /*	One per connection, and allocated from the process heap rather than
@@ -172,8 +174,6 @@ static void credsInit(Tcpv4TlsCreds *creds)
 {
 	memset(creds, 0, sizeof(*creds));
 	mbedtls_ssl_config_init(&creds->conf);
-	mbedtls_entropy_init(&creds->entropy);
-	mbedtls_ctr_drbg_init(&creds->drbg);
 	mbedtls_x509_crt_init(&creds->cert);
 	mbedtls_pk_init(&creds->key);
 	mbedtls_x509_crt_init(&creds->ca);
@@ -187,8 +187,6 @@ static void credsDestroy(Tcpv4TlsCreds *creds)
 	mbedtls_x509_crt_free(&creds->ca);
 	mbedtls_pk_free(&creds->key);
 	mbedtls_x509_crt_free(&creds->cert);
-	mbedtls_ctr_drbg_free(&creds->drbg);
-	mbedtls_entropy_free(&creds->entropy);
 	MRELEASE(creds);
 }
 
@@ -285,8 +283,10 @@ Tcpv4TlsCreds *tcpv4TlsCredsNew(const Tcpv4ClaConfig *cfg, int isServer)
 
 	credsInit(creds);
 
-	/*	TLS 1.3 does its cryptography through the PSA interface,
-	 *	which has to be started before any of it is asked for.	*/
+	/*	Mbed TLS does its cryptography through the PSA interface -
+	 *	the random generator included, and from 4.0 on the parsing
+	 *	of keys and certificates as well - which has to be started
+	 *	before any of it is asked for.				*/
 
 	if (psa_crypto_init() != PSA_SUCCESS)
 	{
@@ -328,18 +328,13 @@ Tcpv4TlsCreds *tcpv4TlsCredsNew(const Tcpv4ClaConfig *cfg, int isServer)
 		return NULL;
 	}
 
-	rc = mbedtls_ctr_drbg_seed(&creds->drbg, mbedtls_entropy_func,
-			&creds->entropy, (const unsigned char *) "tcpv4cla", 8);
-	if (rc != 0)
-	{
-		putErrmsg("tcpv4cla: can't seed TLS random generator.",
-				tlsErr(rc, err, sizeof err));
-		credsDestroy(creds);
-		return NULL;
-	}
+	/*	Mbed TLS 4 always uses the PSA random generator; 3.6 has to
+	 *	be handed one, and is handed that same generator.	*/
 
-	mbedtls_ssl_conf_rng(&creds->conf, mbedtls_ctr_drbg_random,
-			&creds->drbg);
+#if MBEDTLS_VERSION_MAJOR < 4
+	mbedtls_ssl_conf_rng(&creds->conf, mbedtls_psa_get_random,
+			MBEDTLS_PSA_RANDOM_STATE);
+#endif
 
 	if (cfg->caFile[0] != '\0')
 	{
@@ -405,9 +400,14 @@ Tcpv4TlsCreds *tcpv4TlsCredsNew(const Tcpv4ClaConfig *cfg, int isServer)
 		rc = mbedtls_x509_crt_parse_file(&creds->cert, cfg->certFile);
 		if (rc == 0)
 		{
+#if MBEDTLS_VERSION_MAJOR < 4
 			rc = mbedtls_pk_parse_keyfile(&creds->key, cfg->keyFile,
-					NULL, mbedtls_ctr_drbg_random,
-					&creds->drbg);
+					NULL, mbedtls_psa_get_random,
+					MBEDTLS_PSA_RANDOM_STATE);
+#else
+			rc = mbedtls_pk_parse_keyfile(&creds->key, cfg->keyFile,
+					NULL);
+#endif
 		}
 
 		if (rc == 0)
