@@ -94,11 +94,11 @@ def main():
 
 	# Straight to the local node, whatever proxy the environment names.
 	opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-	request = urllib.request.Request("http://127.0.0.1:%s/insert" % port,
+	request = urllib.request.Request(f"http://127.0.0.1:{port}/insert",
 					 data=bundle, method="POST")
 	with opener.open(request, timeout=10) as response:
 		if response.status != 200:
-			sys.exit("dtnd refused the bundle: %d" % response.status)
+			sys.exit(f"dtnd refused the bundle: {response.status}")
 
 if __name__ == "__main__":
 	main()
