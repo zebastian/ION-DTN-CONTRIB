@@ -75,8 +75,10 @@ def collect(opts, comps):
                                + '.log')
             if not os.path.exists(log):
                 continue
+            with open(log, errors='replace') as fh:
+                lines = fh.readlines()
             func = {}
-            for ln in open(log, errors='replace'):
+            for ln in lines:
                 ln = ln.rstrip('\n')
                 if ln.startswith('analyze: the ') and ln.endswith(' failed'):
                     failed.append(ln[len('analyze: '):])
@@ -114,11 +116,12 @@ def collect(opts, comps):
 def load_baseline(path):
     base = collections.Counter()
     if os.path.exists(path):
-        for ln in open(path):
-            if not ln.strip() or ln.startswith('#'):
-                continue
-            n, *key = ln.rstrip('\n').split('\t')
-            base[tuple(key)] = int(n)
+        with open(path) as fh:
+            for ln in fh:
+                if not ln.strip() or ln.startswith('#'):
+                    continue
+                n, *key = ln.rstrip('\n').split('\t')
+                base[tuple(key)] = int(n)
     return base
 
 
@@ -143,8 +146,8 @@ def main():
                      'accepted, as\n# count, tool, check, file, function, '
                      'message.  Written by\n# "analyze --update-baseline"; '
                      'see README.md.\n')
-            for k in sorted(keep):
-                fh.write('\t'.join([str(keep[k])] + list(k)) + '\n')
+            fh.writelines('\t'.join([str(keep[k])] + list(k)) + '\n'
+                          for k in sorted(keep))
         print(f'baseline updated: {sum(counts.values())} finding(s) in '
               f'{len(counts)} kind(s) recorded')
         return 0
@@ -174,7 +177,7 @@ def main():
         w('')
     w(f'=== NEW FINDINGS: {len(new)} ===')
     for key, loc, msg in new:
-        tool, check, rel, fn, _ = key
+        tool, check, _rel, fn, _ = key
         where = f'{loc}' + (f" (in {fn})" if fn else '')
         w(f'[{tool}] {where}: {msg} [{check}]')
     gone = [k for k, n in base.items()

@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 import sys
-import re
 from pathlib import Path
 
 GPIO = Path("/sys/class/gpio")

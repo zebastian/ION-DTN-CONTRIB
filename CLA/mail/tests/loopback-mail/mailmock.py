@@ -26,9 +26,9 @@ def handle_smtp(conn):
         if not line:
             break
         cmd = line.strip().upper()
-        if cmd.startswith(b"EHLO") or cmd.startswith(b"HELO"):
+        if cmd.startswith((b"EHLO", b"HELO")):
             conn.sendall(b"250-mailmock\r\n250 SIZE 104857600\r\n")
-        elif cmd.startswith(b"MAIL") or cmd.startswith(b"RCPT"):
+        elif cmd.startswith((b"MAIL", b"RCPT")):
             conn.sendall(b"250 OK\r\n")
         elif cmd.startswith(b"DATA"):
             conn.sendall(b"354 End with <CR><LF>.<CR><LF>\r\n")
@@ -46,7 +46,7 @@ def handle_smtp(conn):
         elif cmd.startswith(b"QUIT"):
             conn.sendall(b"221 Bye\r\n")
             break
-        elif cmd.startswith(b"RSET") or cmd.startswith(b"NOOP"):
+        elif cmd.startswith((b"RSET", b"NOOP")):
             conn.sendall(b"250 OK\r\n")
         else:
             conn.sendall(b"250 OK\r\n")
@@ -74,7 +74,7 @@ def handle_pop3(conn):
             with LOCK:
                 live = [m for i, m in enumerate(MESSAGES) if i not in deleted]
             conn.sendall(
-                ("+OK %d %d\r\n" % (len(live), sum(len(m) for m in live)))
+                f"+OK {len(live)} {sum(len(m) for m in live)}\r\n"
                 .encode())
         elif cmd in (b"LIST", b"UIDL"):
             with LOCK:
@@ -84,9 +84,9 @@ def handle_pop3(conn):
                 if i in deleted:
                     continue
                 if cmd == b"LIST":
-                    conn.sendall(("%d %d\r\n" % (i + 1, len(m))).encode())
+                    conn.sendall(f"{i + 1} {len(m)}\r\n".encode())
                 else:
-                    conn.sendall(("%d UID%d\r\n" % (i + 1, i + 1)).encode())
+                    conn.sendall(f"{i + 1} UID{i + 1}\r\n".encode())
             conn.sendall(b".\r\n")
         elif cmd == b"RETR" and len(parts) > 1:
             idx = int(parts[1]) - 1

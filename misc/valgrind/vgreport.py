@@ -188,7 +188,8 @@ def san_frame(fn, where, mod):
 def parse_asan(path, own, modules):
     """Findings in one AddressSanitizer, LeakSanitizer or UBSan log."""
     out = []
-    lines = open(path, errors='replace').read().splitlines()
+    with open(path, errors='replace') as fh:
+        lines = fh.read().splitlines()
     i = 0
     while i < len(lines):
         ln = lines[i]
@@ -247,8 +248,9 @@ def parse_asan(path, own, modules):
 def parse_tsan(path, own, modules):
     """Findings in one ThreadSanitizer log."""
     out = []
-    text = open(path, errors='replace').read()
-    for block in re.split(r'^={10,}$', text, flags=re.M):
+    with open(path, errors='replace') as fh:
+        text = fh.read()
+    for block in re.split(r'^={10,}$', text, flags=re.MULTILINE):
         m = re.search(r'WARNING: ThreadSanitizer: (.+?) \(pid=\d+\)', block)
         if not m:
             continue
@@ -315,7 +317,9 @@ def parse_ionmem(path, sources, pids):
     out = []
     space = 'working memory'
     running = set()
-    for ln in open(path, errors='replace'):
+    with open(path, errors='replace') as fh:
+        trace = fh.readlines()
+    for ln in trace:
         if ln.startswith('== running:'):
             running = set(ln.split(':', 1)[1].split())
             continue
@@ -325,7 +329,7 @@ def parse_ionmem(path, sources, pids):
         m = IONMEM_LINE.search(ln)
         if not m:
             continue
-        line, name, pid, size, bad_free = m.groups()
+        line, name, pid, _size, bad_free = m.groups()
         if pid not in pids or pid in running:
             continue
         base = os.path.basename(name.strip())
@@ -336,25 +340,28 @@ def parse_ionmem(path, sources, pids):
         kind = 'SdrLeak' if space == 'sdr' else 'IonMemLeak'
         if bad_free:
             out.append(('unattributed' if ours else 'other', kind + 'Free',
-                        f'{prog} freed, at {base}:{line}, {space} that was '
-                        f'not allocated while the trace ran',
+                        (f'{prog} freed, at {base}:{line}, {space} that was '
+                         f'not allocated while the trace ran'),
                         (kind + 'Free', short(f), prog), [], None, f))
         elif ours and space != 'sdr':
-            out.append(('contrib', kind, f'{prog} allocated {space} at '
-                        f'{base}:{line} and never released it',
+            out.append(('contrib', kind,
+                        (f'{prog} allocated {space} at '
+                         f'{base}:{line} and never released it'),
                         (kind, short(f), prog), [], None, f))
         elif ours:
             # The SDR is persistent: records such as rules are meant to
             # stay, and only a reader of the code can tell them from
             # leaks.
-            out.append(('unattributed', kind, f'{prog} allocated {space} '
-                        f'at {base}:{line} that is still there (a record '
-                        f'meant to stay, or a leak)',
+            out.append(('unattributed', kind,
+                        (f'{prog} allocated {space} '
+                         f'at {base}:{line} that is still there (a record '
+                         f'meant to stay, or a leak)'),
                         (kind, short(f), prog), [], None, f))
         elif space != 'sdr':
-            out.append(('unattributed', kind, f'ION code ({base}:{line}) '
-                        f'allocated {space} in {prog} that was never '
-                        f'released', (kind, short(f), prog), [], None, f))
+            out.append(('unattributed', kind,
+                        (f'ION code ({base}:{line}) allocated {space} in '
+                         f'{prog} that was never released'),
+                        (kind, short(f), prog), [], None, f))
         # ION's own SDR allocations in a CLA are bundles still in flight.
     return out
 
@@ -370,7 +377,8 @@ def coverage(logdir):
         try:
             res = subprocess.run(['gcov', '--json-format', '--stdout', gcda],
                                  cwd=os.path.dirname(gcda),
-                                 capture_output=True, text=True, timeout=120)
+                                 capture_output=True, text=True, timeout=120,
+                                 check=False)
         except (OSError, subprocess.TimeoutExpired):
             continue
         for doc in res.stdout.splitlines():
@@ -425,11 +433,12 @@ def short(f):
 def parse_xml(path):
     """The errors and fatal signals in one valgrind XML file, which may be
     cut short if the process was killed."""
-    text = open(path, errors='replace').read()
+    with open(path, errors='replace') as fh:
+        text = fh.read()
     finished = bool(re.search(r'<state>\s*FINISHED\s*</state>', text))
     tool = (re.search(r'<tool>(\w+)</tool>', text) or [None, '?'])[1]
     items = []
-    for m in re.finditer(r'<(error|fatal_signal)>.*?</\1>', text, re.S):
+    for m in re.finditer(r'<(error|fatal_signal)>.*?</\1>', text, re.DOTALL):
         try:
             el = ET.fromstring(m.group(0))
         except ET.ParseError:
@@ -500,8 +509,8 @@ def analyse_error(el, own):
 
 def parse_fds(path, own):
     """Descriptors left open at exit, from the text log."""
-    lines = [re.sub(r'^==\d+== ?', '', ln.rstrip('\n'))
-             for ln in open(path, errors='replace')]
+    with open(path, errors='replace') as fh:
+        lines = [re.sub(r'^==\d+== ?', '', ln.rstrip('\n')) for ln in fh]
     out = []
     i = 0
     while i < len(lines):
@@ -530,8 +539,9 @@ def parse_fds(path, own):
             fn, where = decider
             f = {'fn': fn, 'file': where.rsplit(':', 1)[0],
                  'line': where.rsplit(':', 1)[1] if ':' in where else ''}
-            out.append((o, 'FdLeak', f'Open {m.group(1)} at exit: '
-                        f'{m.group(3)[:80]}', ('FdLeak', short(f)),
+            out.append((o, 'FdLeak',
+                        f'Open {m.group(1)} at exit: {m.group(3)[:80]}',
+                        ('FdLeak', short(f)),
                         [('', [{'fn': a, 'path': b} for a, b in frames])],
                         None, f))
         i = j
@@ -554,10 +564,11 @@ def main():
     status = []
     sp = os.path.join(logdir, 'status.tsv')
     if os.path.exists(sp):
-        for ln in open(sp):
-            f = ln.rstrip('\n').split('\t')
-            if len(f) >= 5:
-                status.append(f)
+        with open(sp) as fh:
+            for ln in fh:
+                f = ln.rstrip('\n').split('\t')
+                if len(f) >= 5:
+                    status.append(f)
 
     runs = collections.Counter()       # (tool, test) -> processes
     unfinished = collections.Counter()
@@ -572,8 +583,8 @@ def main():
                 other_by_lib[(tooldir, re.sub(r'\.so.*', '', lib))] += 1
                 continue
             k = (tooldir, o) + key
-            c = ctx.setdefault(k, dict(n=0, where=set(), head=head,
-                                       stacks=stacks, supp=supp))
+            c = ctx.setdefault(k, {'n': 0, 'where': set(), 'head': head,
+                                   'stacks': stacks, 'supp': supp})
             c['n'] += 1
             c['where'].add(f'{test}:{prog}' if prog else test)
 
@@ -654,10 +665,10 @@ def main():
     fails = 0
     for owner, title in (('contrib', 'FINDINGS IN CONTRIBUTION CODE'),
                          ('unattributed',
-                          'For review (these do not fail the run): '
-                          'uninitialised values with no recorded origin, '
-                          'ION allocations left behind by a contribution\'s '
-                          'process')):
+                          ('For review (these do not fail the run): '
+                           'uninitialised values with no recorded origin, '
+                           'ION allocations left behind by a '
+                           'contribution\'s process'))):
         items = [(k, v) for k, v in ctx.items() if k[1] == owner]
         if owner == 'contrib':
             fails = len(items)
@@ -706,13 +717,17 @@ def main():
     notes = []
     skp = os.path.join(logdir, 'skipped.tsv')
     if os.path.exists(skp):
-        for ln in sorted(set(open(skp))):
+        with open(skp) as fh:
+            skipped = sorted(set(fh))
+        for ln in skipped:
             tool, comp = ln.rstrip('\n').split('\t')
             notes.append(f'[{tool}] {comp}: not run, as its .vgcheck '
                          f'file asks')
     unp = os.path.join(logdir, 'uninstrumented.tsv')
     if os.path.exists(unp):
-        for ln in sorted(set(open(unp))):
+        with open(unp) as fh:
+            uninstrumented = sorted(set(fh))
+        for ln in uninstrumented:
             tool, test, prog = ln.rstrip('\n').split('\t')
             notes.append(f'[{tool}] {test}: names {prog}, but it never ran '
                          f'under {tool} (does the test start it by path '
