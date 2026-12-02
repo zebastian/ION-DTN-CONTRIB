@@ -2,7 +2,7 @@
 
 A Bundle Protocol v7 convergence layer adapter implementing **TCPCL version
 4**, [RFC 9174](https://www.rfc-editor.org/rfc/rfc9174.html), over TLS 1.3
-(**GnuTLS**, **Mbed TLS** or **OpenSSL**).
+(**OpenSSL**, **GnuTLS** or **Mbed TLS**).
 
 ION ships a TCPCL **version 3** adapter (`tcpcli`, RFC 7242). TCPCLv4 is a
 different protocol on the wire — different contact header, different message
@@ -92,7 +92,7 @@ a plan 20 quota/20                  # bundles for node 20 go to the shaper
 | Area | Status |
 |------|--------|
 | Contact header, version negotiation, `CAN_TLS` (§4.2, §4.3) | implemented |
-| TLS 1.3 handshake, mutual certificates, SNI (§4.4) | implemented (GnuTLS, Mbed TLS or OpenSSL) |
+| TLS 1.3 handshake, mutual certificates, SNI (§4.4) | implemented (OpenSSL, GnuTLS or Mbed TLS) |
 | `SESS_INIT` exchange + parameter negotiation (§4.6, §4.7) | implemented |
 | Session extension items (§4.8) | parsed; unknown CRITICAL ends the session |
 | `KEEPALIVE`, `MSG_REJECT` (§5.1) | implemented |
@@ -133,12 +133,16 @@ The TLS 1.3 §4.4.3 requires can come from any of three libraries, chosen when
 the tree is configured:
 
 ```
-./configure --enable-cla-tcpv4                          # auto: GnuTLS, Mbed TLS, OpenSSL
-./configure --enable-cla-tcpv4 --with-tcpv4-tls=mbedtls # Mbed TLS >= 3.6
+./configure --enable-cla-tcpv4                          # auto: OpenSSL, GnuTLS, Mbed TLS
 ./configure --enable-cla-tcpv4 --with-tcpv4-tls=openssl # OpenSSL >= 3.0
+./configure --enable-cla-tcpv4 --with-tcpv4-tls=gnutls  # GnuTLS >= 3.6.5
+./configure --enable-cla-tcpv4 --with-tcpv4-tls=mbedtls # Mbed TLS >= 3.6
 ```
 
-GnuTLS needs 3.6.5 or later (TLS 1.3). Mbed TLS needs 3.6 or later, built with
+OpenSSL needs 3.0 or later (`libssl-dev`); it has had TLS 1.3 since 1.1.1, but
+that line is long out of support. Another OpenSSL is named with
+`OPENSSL_CFLAGS` / `OPENSSL_LIBS` or through `PKG_CONFIG_PATH`. GnuTLS needs
+3.6.5 or later (TLS 1.3). Mbed TLS needs 3.6 or later, built with
 `MBEDTLS_SSL_PROTO_TLS1_3` — TLS 1.3 arrived in 3.x and can still be compiled
 out — and with `MBEDTLS_THREADING_C`, since the CLA shares one TLS
 configuration between the handshakes of concurrent sessions and that is what
@@ -146,12 +150,10 @@ the library's threading layer makes safe. `configure` asks the headers for all
 three rather than trusting a version number. Note that only recent
 distributions package Mbed TLS 3.6 (Debian and Ubuntu shipped 2.28 for a long
 while); where the packaged one is older, build 3.6 and name it with
-`MBEDTLS_CFLAGS` / `MBEDTLS_LIBS` or through `PKG_CONFIG_PATH`. OpenSSL needs
-3.0 or later (`libssl-dev`); it has had TLS 1.3 since 1.1.1, but that line is
-long out of support. Another OpenSSL is named with `OPENSSL_CFLAGS` /
-`OPENSSL_LIBS` or through `PKG_CONFIG_PATH`. `auto` tries the three in the
-order above. `tcpv4cla` names the backend it is running with in its start-up
-line in `ion.log`.
+`MBEDTLS_CFLAGS` / `MBEDTLS_LIBS` or through `PKG_CONFIG_PATH`. `auto` tries
+the three in the order above, so a system with OpenSSL gets OpenSSL.
+`tcpv4cla` names the backend it is running with in its start-up line in
+`ion.log`.
 
 All of the CLA's use of a TLS library is confined behind `src/tcpv4tls.h` and
 implemented in one `src/tcpv4tls_<backend>.c`, so the session engine, the
@@ -180,7 +182,7 @@ see are not:
   carrying no extended key usage at all. A certificate carrying
   `id-kp-bundleSecurity` alone, which is what §4.4.5 recommends issuing, is
   accepted from a *peer* under every backend but cannot be used as this node's
-  own under Mbed TLS. GnuTLS and OpenSSL offer it.
+  own under Mbed TLS. OpenSSL and GnuTLS offer it.
 
 ### Node ID authentication
 
@@ -278,8 +280,8 @@ otherName:1.3.6.1.5.5.7.8.11;IA5:ipn:1.0" \
     -addext "keyUsage=digitalSignature"
 ```
 
-The TLS code is isolated behind `tcpv4tls.h` — the GnuTLS, Mbed TLS and
-OpenSSL backends are three implementations of it — so a wolfSSL backend, say,
+The TLS code is isolated behind `tcpv4tls.h` — the OpenSSL, GnuTLS and
+Mbed TLS backends are three implementations of it — so a wolfSSL backend, say,
 can be added as a sibling `tcpv4tls_*.c` without touching the engine. The
 certificate decoding the libraries do not do for us (the NODE-ID `otherName`,
 the extension walk) lives once in `tcpv4x509.c` rather than in each backend.

@@ -1,12 +1,13 @@
 #!/bin/sh
 # install-deps.sh — prerequisites for the TCPCLv4 CLA.
-#   (default)  build deps: GnuTLS dev (TLS 1.3, RFC 9174 4.4.3).
+#   (default)  build deps: OpenSSL dev, the TLS 1.3 backend configure
+#              picks first (RFC 9174 4.4.3); the backend needs OpenSSL 3.0.
+#   gnutls     build deps: GnuTLS dev, an alternative TLS backend
+#              (--with-tcpv4-tls=gnutls).
 #   mbedtls    build deps: Mbed TLS dev, an alternative TLS backend
 #              (--with-tcpv4-tls=mbedtls).  Note that the packaged Mbed TLS
 #              is 3.6 or later only on recent distributions; the backend
 #              needs 3.6 for TLS 1.3, and configure says so if it is older.
-#   openssl    build deps: OpenSSL dev, an alternative TLS backend
-#              (--with-tcpv4-tls=openssl); the backend needs OpenSSL 3.0.
 #   test       test deps:  openssl, for the loopback test's certificate.
 
 set -eu
@@ -27,11 +28,11 @@ fi
 
 case "${1:-build}" in
 test) PKGS="openssl" ;;
-build) PKGS="libgnutls28-dev" ;;
+build) PKGS="libssl-dev" ;;
+gnutls) PKGS="libgnutls28-dev" ;;
 mbedtls) PKGS="libmbedtls-dev" ;;
-openssl) PKGS="libssl-dev" ;;
 *)
-	echo "usage: $0 [mbedtls|openssl|test]" >&2
+	echo "usage: $0 [gnutls|mbedtls|test]" >&2
 	exit 1
 	;;
 esac
