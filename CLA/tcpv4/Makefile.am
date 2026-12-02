@@ -9,14 +9,17 @@ AM_CPPFLAGS = -I$(top_srcdir)/include $(ION_CFLAGS) $(TCPV4_CFLAGS)
 bin_PROGRAMS = tcpv4cla
 
 noinst_HEADERS = src/tcpv4cla.h src/tcpv4session.h src/tcpv4sessint.h \
-	src/tcpv4tls.h src/tcpv4x509.h src/tcpv4msg.h src/tcpv4nodeid.h
+	src/tcpv4tls.h src/tcpv4x509.h src/tcpv4tlslock.h src/tcpv4msg.h \
+	src/tcpv4nodeid.h
 
 # TLS backend, chosen by configure (--with-tcpv4-tls).  RFC 9174 4.4.3
 # mandates TLS 1.3; GnuTLS and Mbed TLS both ship here, and a further
 # tcpv4tls_*.c can be swapped in behind the same interface.  The certificate
-# decoding neither library does for us is shared rather than written twice.
+# decoding neither library does for us is shared rather than written twice, and
+# so is the lock a backend needs where its library takes one thread at a time
+# on a connection.
 if TCPV4_TLS_MBEDTLS
-TCPV4_TLS_SOURCES = src/tcpv4tls_mbedtls.c src/tcpv4x509.c
+TCPV4_TLS_SOURCES = src/tcpv4tls_mbedtls.c src/tcpv4x509.c src/tcpv4tlslock.c
 else
 TCPV4_TLS_SOURCES = src/tcpv4tls_gnutls.c src/tcpv4x509.c
 endif
