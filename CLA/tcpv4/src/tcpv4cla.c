@@ -1,23 +1,28 @@
 /*
-	tcpv4cla.c:	BP TCPCLv4 convergence-layer daemon (RFC 9174).
+ * tcpv4cla.c: BP TCPCLv4 convergence-layer daemon (RFC 9174).
+ *
+ * Accepts inbound TCPCL sessions and injects the bundles
+ * they carry into ION, and opens sessions for the egress
+ * plans that cite tcpv4 outducts and drains those
+ * outducts, transmitting over the session to that node
+ * (reusing an existing session to the node when one
+ * exists).  It drains the tcpv4 outducts that no plan
+ * cites as well, which a shaper or tunnel CLA (quotaclo,
+ * zclo -T) hands its bundles on to, sending each to the
+ * node its plan named.
+ */
+// clang-format off
+#include "platform.h" /* First: ION's feature-test macros. */
+// clang-format on
 
-			Accepts inbound TCPCL sessions and injects the bundles
-			they carry into ION, and opens sessions for the egress
-			plans that cite tcpv4 outducts and drains those
-			outducts, transmitting over the session to that node
-			(reusing an existing session to the node when one
-			exists).  It drains the tcpv4 outducts that no plan
-			cites as well, which a shaper or tunnel CLA (quotaclo,
-			zclo -T) hands its bundles on to, sending each to the
-			node its plan named.
-									*/
-#include "platform.h"		/*	First: ION's feature-test macros.	*/
 #include "tcpv4session.h"
 #include "tcpv4tls.h"
 
-/*	Per-session receive state.  Every session's receiver thread gets its
- *	own acquisition work area and attendant, so that one session
- *	stalling on ZCO space cannot corrupt another's acquisition.	*/
+/*
+ * Per-session receive state.  Every session's receiver thread gets its
+ * own acquisition work area and attendant, so that one session
+ * stalling on ZCO space cannot corrupt another's acquisition.
+ */
 
 typedef struct Tcpv4Rx
 {
@@ -25,20 +30,22 @@ typedef struct Tcpv4Rx
 	AcqWorkArea    *work;
 	ReqAttendant	attendant;
 	int		hasAttendant;
-	int		acquiring;	/* A transfer is part way in.	*/
+	int		acquiring; /* A transfer is part way in. */
 } Tcpv4Rx;
 
-/*	One egress neighbour: a node reachable via a tcpv4 outduct.  A
- *	sender thread drains the outduct and transmits over the session to
- *	nodeId, opening one to the outduct's host:port if none exists.
- *	nodeId is empty for an outduct that no plan cites; each of its
- *	bundles then goes to its own proximate node (see bundleProxNode).
+/*
+ * One egress neighbour: a node reachable via a tcpv4 outduct.  A
+ * sender thread drains the outduct and transmits over the session to
+ * nodeId, opening one to the outduct's host:port if none exists.
+ * nodeId is empty for an outduct that no plan cites; each of its
+ * bundles then goes to its own proximate node (see bundleProxNode).
  *
- *	The neighbour is named by the plan's neighbour EID rather than by a
- *	node number, so a peer named in any EID scheme is reachable: it is
- *	that EID which the peer's own SESS_INIT node ID is matched against
- *	(RFC 9174 4.6) and which its certificate has to authenticate
- *	(4.4.4.3), and neither of those is an ipn-only question.		*/
+ * The neighbour is named by the plan's neighbour EID rather than by a
+ * node number, so a peer named in any EID scheme is reachable: it is
+ * that EID which the peer's own SESS_INIT node ID is matched against
+ * (RFC 9174 4.6) and which its certificate has to authenticate
+ * (4.4.4.3), and neither of those is an ipn-only question.
+ */
 
 typedef struct Tcpv4Neighbor
 {
@@ -50,13 +57,13 @@ typedef struct Tcpv4Neighbor
 	int		      hasSender;
 } Tcpv4Neighbor;
 
-static Tcpv4Engine     *Engine;
-static VInduct	       *RxInduct;
-static Tcpv4Rx	       *Receivers;
-static pthread_mutex_t	ReceiversMutex = PTHREAD_MUTEX_INITIALIZER;
-static Tcpv4Neighbor   *Neighbors;
-static pthread_mutex_t	NeighborsMutex = PTHREAD_MUTEX_INITIALIZER;
-static volatile int	Running;
+static Tcpv4Engine    *Engine;
+static VInduct	      *RxInduct;
+static Tcpv4Rx	      *Receivers;
+static pthread_mutex_t ReceiversMutex = PTHREAD_MUTEX_INITIALIZER;
+static Tcpv4Neighbor  *Neighbors;
+static pthread_mutex_t NeighborsMutex = PTHREAD_MUTEX_INITIALIZER;
+static volatile int    Running;
 
 static void interruptThread(int signum)
 {
@@ -67,7 +74,7 @@ static void interruptThread(int signum)
 	ionKillMainThread("tcpv4cla");
 }
 
-/*	*	*	Reception	*	*	*	*	*/
+/* Reception */
 
 static void *rxOpen(void *user)
 {
@@ -107,15 +114,17 @@ static void *rxOpen(void *user)
 	return rx;
 }
 
-/*	Inject a received bundle into ION a window at a time, so that a
- *	bundle of any size is acquired in bounded memory.  Each of these
- *	is called on the session's delivery thread, and only there, so the
- *	acquisition work area is never touched by two threads at once.
+/*
+ * Inject a received bundle into ION a window at a time, so that a
+ * bundle of any size is acquired in bounded memory.  Each of these
+ * is called on the session's delivery thread, and only there, so the
+ * acquisition work area is never touched by two threads at once.
  *
- *	bpContinueAcq is given the attendant so that, when ZCO reception
- *	space is exhausted, it blocks until space frees rather than
- *	dropping the bundle; that stalls the delivery thread, then the
- *	receiver thread behind it, and so backpressures the peer.	*/
+ * bpContinueAcq is given the attendant so that, when ZCO reception
+ * space is exhausted, it blocks until space frees rather than
+ * dropping the bundle; that stalls the delivery thread, then the
+ * receiver thread behind it, and so backpressures the peer.
+ */
 
 static int rxBegin(void *parm)
 {
@@ -142,8 +151,10 @@ static int rxAppend(void *parm, unsigned char *data, int len)
 
 	if (bpContinueAcq(rx->work, (char *) data, len, &rx->attendant, 0) < 0)
 	{
-		/*	Give back whatever ZCO space the acquisition has
-		 *	taken so far, which the next bpBeginAcq would not.	*/
+		/*
+		 * Give back whatever ZCO space the acquisition has
+		 * taken so far, which the next bpBeginAcq would not.
+		 */
 
 		rx->acquiring = 0;
 		bpCancelAcq(rx->work);
@@ -168,10 +179,12 @@ static int rxEnd(void *parm)
 	return 0;
 }
 
-/*	Abandon a transfer that was begun but will not be completed - one
- *	refused part way through, or one the session died under - so that
- *	the ZCO space it has taken so far is released rather than held
- *	until the daemon exits.						*/
+/*
+ * Abandon a transfer that was begun but will not be completed - one
+ * refused part way through, or one the session died under - so that
+ * the ZCO space it has taken so far is released rather than held
+ * until the daemon exits.
+ */
 
 static void rxCancel(void *parm)
 {
@@ -211,8 +224,10 @@ static void rxClose(void *parm)
 	MRELEASE(rx);
 }
 
-/*	Unblock every acquisition that is waiting for ZCO space, so that
- *	the receiver threads can notice the shutdown.			*/
+/*
+ * Unblock every acquisition that is waiting for ZCO space, so that
+ * the receiver threads can notice the shutdown.
+ */
 
 static void pauseReceivers(void)
 {
@@ -230,12 +245,14 @@ static void pauseReceivers(void)
 	pthread_mutex_unlock(&ReceiversMutex);
 }
 
-/*	What this node will actually accept: the reception ZCO budget the
- *	operator gave ION.  RFC 9174 4.7 asks that the Transfer MRU be "a
- *	firm limitation of what the entity will accept", and this is that
- *	limitation - a bundle beyond it could not be acquired however much
- *	memory this adapter were willing to spend on it.  Returns 0 when
- *	the budget cannot be read.					*/
+/*
+ * What this node will actually accept: the reception ZCO budget the
+ * operator gave ION.  RFC 9174 4.7 asks that the Transfer MRU be "a
+ * firm limitation of what the entity will accept", and this is that
+ * limitation - a bundle beyond it could not be acquired however much
+ * memory this adapter were willing to spend on it.  Returns 0 when
+ * the budget cannot be read.
+ */
 
 static uvast ionReceptionBudget(void)
 {
@@ -244,7 +261,7 @@ static uvast ionReceptionBudget(void)
 	double file;
 	double bulk;
 
-	CHKZERO(sdr_begin_xn(sdr));	/*	Just to lock memory.	*/
+	CHKZERO(sdr_begin_xn(sdr)); /* Just to lock memory. */
 	heap = zco_get_max_heap_occupancy(sdr, ZcoInbound);
 	file = zco_get_max_file_occupancy(sdr, ZcoInbound);
 	bulk = zco_get_max_bulk_occupancy(sdr, ZcoInbound);
@@ -258,9 +275,11 @@ static uvast ionReceptionBudget(void)
 	return (uvast) (heap + file + bulk);
 }
 
-/*	Fill in the Transfer MRU the operator left to us, and say what it
- *	came to: an operator reading the log should not have to work out
- *	what this induct told its peers it would accept.		*/
+/*
+ * Fill in the Transfer MRU the operator left to us, and say what it
+ * came to: an operator reading the log should not have to work out
+ * what this induct told its peers it would accept.
+ */
 
 static void resolveTransferMru(Tcpv4ClaConfig *cfg)
 {
@@ -283,13 +302,15 @@ static void resolveTransferMru(Tcpv4ClaConfig *cfg)
 	writeMemo(txt);
 }
 
-/*	ION acquires a bundle into the SDR heap only while the whole of it
- *	fits maxAcqInHeap - bpadmin's "m heapmax" - and writes the rest to
- *	a file, one open/write/close/unlink per bundle.  That costs far
- *	more than this convergence layer does, and the default is 560
- *	bytes, so a node that has not raised it spools very nearly every
- *	bundle through the file system.  The cliff is silent, so say so
- *	when it lies below a bundle that fits one acquisition window.	*/
+/*
+ * ION acquires a bundle into the SDR heap only while the whole of it
+ * fits maxAcqInHeap - bpadmin's "m heapmax" - and writes the rest to
+ * a file, one open/write/close/unlink per bundle.  That costs far
+ * more than this convergence layer does, and the default is 560
+ * bytes, so a node that has not raised it spools very nearly every
+ * bundle through the file system.  The cliff is silent, so say so
+ * when it lies below a bundle that fits one acquisition window.
+ */
 
 static void checkAcqHeapMax(int acqWindow)
 {
@@ -317,16 +338,18 @@ static void checkAcqHeapMax(int acqWindow)
 	writeMemo(txt);
 }
 
-/*	ION's working memory is one partition shared by every ION task on
- *	the node, and each session of this induct takes its buffers from
- *	it.  A partition too small for the sessions -L admits fails only as
- *	they come up: a session that cannot have its acquisition windows is
- *	turned down with "Resource exhaustion" and redialled into the same
- *	shortage.  So compare the two at start-up and say so.		*/
+/*
+ * ION's working memory is one partition shared by every ION task on
+ * the node, and each session of this induct takes its buffers from
+ * it.  A partition too small for the sessions -L admits fails only as
+ * they come up: a session that cannot have its acquisition windows is
+ * turned down with "Resource exhaustion" and redialled into the same
+ * shortage.  So compare the two at start-up and say so.
+ */
 
 static void checkWorkingMemory(const Tcpv4ClaConfig *cfg)
 {
-	PsmUsageSummary	usage;
+	PsmUsageSummary usage;
 	uvast		perSession = tcpv4SessionFootprint(cfg);
 	uvast		total = perSession * (uvast) cfg->maxSessions;
 	char		txt[512];
@@ -340,22 +363,25 @@ static void checkWorkingMemory(const Tcpv4ClaConfig *cfg)
 	isprintf(txt, sizeof(txt),
 			"[?] tcpv4cla: a session takes " UVAST_FIELDSPEC
 			" bytes of ION working memory, so the %d sessions -L"
-			" admits could take " UVAST_FIELDSPEC ", more than the "
-			UVAST_FIELDSPEC " there is.  Lower -L, -X or the -M"
+			" admits could take " UVAST_FIELDSPEC
+			", more than the " UVAST_FIELDSPEC
+			" there is.  Lower -L, -X or the -M"
 			" window, or raise wmSize.",
 			perSession, cfg->maxSessions, total,
 			(uvast) usage.partitionSize);
 	writeMemo(txt);
 }
 
-/*	*	*	Transmission	*	*	*	*	*/
+/* Transmission */
 
-/*	The engine reads a bundle's octets through these, so that it needs
- *	to know nothing of ZCOs or of BP.  A bundle is streamed out a
- *	bufferful at a time rather than copied whole into memory, which
- *	keeps each SDR transaction short - the SDR lock is held against
- *	every other ION task for its duration - and takes the ceiling off
- *	how large a bundle this CLA can send.				*/
+/*
+ * The engine reads a bundle's octets through these, so that it needs
+ * to know nothing of ZCOs or of BP.  A bundle is streamed out a
+ * bufferful at a time rather than copied whole into memory, which
+ * keeps each SDR transaction short - the SDR lock is held against
+ * every other ION task for its duration - and takes the ceiling off
+ * how large a bundle this CLA can send.
+ */
 
 typedef struct
 {
@@ -372,8 +398,7 @@ static int txOpen(void *user, Object bundle, void **cursor)
 	c = MTAKE(sizeof(Tcpv4TxCursor));
 	if (c == NULL)
 	{
-		putErrmsg("tcpv4cla: no memory for a transmission cursor.",
-				NULL);
+		putErrmsg("tcpv4cla: no memory for a transmission cursor.", NULL);
 		return -1;
 	}
 
@@ -410,10 +435,12 @@ static void txClose(void *user, void *cursor)
 	MRELEASE(cursor);
 }
 
-/*	Report one transfer's outcome to BP.  This runs on whichever engine
- *	thread established it - the receiver thread when an XFER_ACK
- *	completes the transfer, the clock thread when a failed session is
- *	reaped - and every bundle handed to the engine reaches it once.	*/
+/*
+ * Report one transfer's outcome to BP.  This runs on whichever engine
+ * thread established it - the receiver thread when an XFER_ACK
+ * completes the transfer, the clock thread when a failed session is
+ * reaped - and every bundle handed to the engine reaches it once.
+ */
 
 static void txDone(void *user, Object bundle, int succeeded)
 {
@@ -437,24 +464,26 @@ static void txDone(void *user, Object bundle, int succeeded)
 	}
 }
 
-/*	The node a bundle in an outduct that no plan cites is to be sent
- *	to: its proximate node, the neighbour EID of the plan that
- *	enqueued it, which ION records with the bundle and keeps while it
- *	is in transit.  A shaper or tunnel CLA that moves bundles on from
- *	its own duct to such an outduct (quotaclo; zclo with its carriers)
- *	leaves it as the plan set it.  The node ID therefore comes from
- *	the local configuration, as a plan's does, and is matched against
- *	the peer's SESS_INIT in the same way.
+/*
+ * The node a bundle in an outduct that no plan cites is to be sent
+ * to: its proximate node, the neighbour EID of the plan that
+ * enqueued it, which ION records with the bundle and keeps while it
+ * is in transit.  A shaper or tunnel CLA that moves bundles on from
+ * its own duct to such an outduct (quotaclo; zclo with its carriers)
+ * leaves it as the plan set it.  The node ID therefore comes from
+ * the local configuration, as a plan's does, and is matched against
+ * the peer's SESS_INIT in the same way.
  *
- *	ION can look a bundle up only by its ID, which an anonymous bundle
- *	(source dtn:none) doesn't have - zclo sends its carriers that way.
- *	Such a bundle goes to the node it is destined for, which for a
- *	carrier is the peer's zcl endpoint and so the neighbour; should
- *	the node at the duct's address be another, its SESS_INIT won't
- *	match and the session is not used.
+ * ION can look a bundle up only by its ID, which an anonymous bundle
+ * (source dtn:none) doesn't have - zclo sends its carriers that way.
+ * Such a bundle goes to the node it is destined for, which for a
+ * carrier is the peer's zcl endpoint and so the neighbour; should
+ * the node at the duct's address be another, its SESS_INIT won't
+ * match and the session is not used.
  *
- *	Fills nodeId, which must hold SDRSTRING_BUFSZ octets; returns 0,
- *	or -1 if neither yields a node.					*/
+ * Fills nodeId, which must hold SDRSTRING_BUFSZ octets; returns 0,
+ * or -1 if neither yields a node.
+ */
 
 static void destinationNode(Sdr sdr, Object bundleZco, char *nodeId)
 {
@@ -481,12 +510,14 @@ static void destinationNode(Sdr sdr, Object bundleZco, char *nodeId)
 	{
 		if (allocator == 0)
 		{
-			isprintf(nodeId, SDRSTRING_BUFSZ, "ipn:" UVAST_FIELDSPEC
-					".0", (uvast) node);
+			isprintf(nodeId, SDRSTRING_BUFSZ,
+					"ipn:" UVAST_FIELDSPEC ".0",
+					(uvast) node);
 		}
 		else
 		{
-			isprintf(nodeId, SDRSTRING_BUFSZ, "ipn:" UVAST_FIELDSPEC
+			isprintf(nodeId, SDRSTRING_BUFSZ,
+					"ipn:" UVAST_FIELDSPEC
 					"." UVAST_FIELDSPEC ".0",
 					(uvast) allocator, (uvast) node);
 		}
@@ -508,15 +539,15 @@ static void destinationNode(Sdr sdr, Object bundleZco, char *nodeId)
 
 static int bundleProxNode(Object bundleZco, char *nodeId)
 {
-	Sdr	sdr = getIonsdr();
-	Object	bundleObj = 0;
+	Sdr    sdr = getIonsdr();
+	Object bundleObj = 0;
 	OBJ_POINTER(Bundle, bundle);
 
 	nodeId[0] = '\0';
 	CHKERR(sdr_begin_xn(sdr));
 	if (retrieveSerializedBundle(bundleZco, &bundleObj) == 0)
 	{
-		if (bundleObj == 0)	/*	Not catalogued.		*/
+		if (bundleObj == 0) /* Not catalogued. */
 		{
 			destinationNode(sdr, bundleZco, nodeId);
 		}
@@ -525,8 +556,7 @@ static int bundleProxNode(Object bundleZco, char *nodeId)
 			GET_OBJ_POINTER(sdr, Bundle, bundle, bundleObj);
 			if (bundle->proxNodeEid)
 			{
-				sdr_string_read(sdr, nodeId,
-						bundle->proxNodeEid);
+				sdr_string_read(sdr, nodeId, bundle->proxNodeEid);
 			}
 		}
 	}
@@ -535,26 +565,31 @@ static int bundleProxNode(Object bundleZco, char *nodeId)
 	return tcpv4NodeIdIsSet(nodeId) ? 0 : -1;
 }
 
-/*	Wait seconds before the next bundle, or less if the outduct is
- *	stopped meanwhile: a stop joins the sender, and bpStop kills a CLA
- *	that has not ended 5 s after it was asked to.			*/
+/*
+ * Wait seconds before the next bundle, or less if the outduct is
+ * stopped meanwhile: a stop joins the sender, and bpStop kills a CLA
+ * that has not ended 5 s after it was asked to.
+ */
 
 static void pauseSender(Tcpv4Neighbor *nb, int seconds)
 {
-	int	tenths;
+	int tenths;
 
-	for (tenths = 10 * seconds; tenths > 0
-			&& !sm_SemEnded(nb->vduct->semaphore); tenths--)
+	for (tenths = 10 * seconds;
+			tenths > 0 && !sm_SemEnded(nb->vduct->semaphore);
+			tenths--)
 	{
 		microsnooze(100000);
 	}
 }
 
-/*	Drain one tcpv4 outduct, handing each bundle to the session to the
- *	neighbour (opening one on demand, or reusing an accepted one).
- *	The hand-off does not wait for the bundle to be written, let alone
- *	acknowledged, so this thread goes straight back to the outduct and
- *	several transfers are in flight at once.			*/
+/*
+ * Drain one tcpv4 outduct, handing each bundle to the session to the
+ * neighbour (opening one on demand, or reusing an accepted one).
+ * The hand-off does not wait for the bundle to be written, let alone
+ * acknowledged, so this thread goes straight back to the outduct and
+ * several transfers are in flight at once.
+ */
 
 static void *senderThread(void *parm)
 {
@@ -568,8 +603,10 @@ static void *senderThread(void *parm)
 	char		proxNodeId[SDRSTRING_BUFSZ];
 	const char     *nodeId = nb->nodeId;
 
-	/*	Adopt the outduct: mark it serviced by this thread and make
-	 *	sure its semaphore is live so bpDequeue can be woken.	*/
+	/*
+	 * Adopt the outduct: mark it serviced by this thread and make
+	 * sure its semaphore is live so bpDequeue can be woken.
+	 */
 
 	nb->vduct->hasThread = 1;
 	nb->vduct->cloThread = pthread_self();
@@ -583,12 +620,12 @@ static void *senderThread(void *parm)
 			break;
 		}
 
-		if (bundleZco == 0) /*	Outduct closed.			*/
+		if (bundleZco == 0) /* Outduct closed. */
 		{
 			break;
 		}
 
-		if (bundleZco == 1) /*	Corrupt bundle.			*/
+		if (bundleZco == 1) /* Corrupt bundle. */
 		{
 			continue;
 		}
@@ -597,10 +634,12 @@ static void *senderThread(void *parm)
 		bundleLength = zco_length(sdr, bundleZco);
 		sdr_exit_xn(sdr);
 
-		/*	An outduct that no plan cites names no node; each
-		 *	bundle's proximate node does.  A bundle without one
-		 *	can't be sent and goes back to BP like a declined
-		 *	one.							*/
+		/*
+		 * An outduct that no plan cites names no node; each
+		 * bundle's proximate node does.  A bundle without one
+		 * can't be sent and goes back to BP like a declined
+		 * one.
+		 */
 
 		if (perBundle)
 		{
@@ -616,32 +655,34 @@ static void *senderThread(void *parm)
 			nodeId = proxNodeId;
 		}
 
-		/*	From here the engine owns the bundle and reports its
-		 *	outcome through txDone - unless it declines it, in
-		 *	which case it is still ours to requeue.		*/
+		/*
+		 * From here the engine owns the bundle and reports its
+		 * outcome through txDone - unless it declines it, in
+		 * which case it is still ours to requeue.
+		 */
 
-		if (tcpv4NodeIdIsSet(nodeId)
-				&& tcpv4EngineSendTo(Engine, nodeId,
-					    nb->outductName, bundleZco,
-					    bundleLength)
-				== 0)
+		if (tcpv4NodeIdIsSet(nodeId) &&
+				tcpv4EngineSendTo(Engine, nodeId, nb->outductName,
+						bundleZco, bundleLength) == 0)
 		{
 			refusals = 0;
 			continue;
 		}
 
-		/*	No session took the bundle, so it goes back to BP to
-		 *	be offered again.  BP offers it again at once, and
-		 *	the reason the engine declined is usually one that
-		 *	has not gone away a microsecond later - a
-		 *	reconnection backoff that has seconds to run, a peer
-		 *	that is down, a bundle larger than the peer's
-		 *	Transfer MRU, which will be refused for as long as
-		 *	the bundle lives.  Without a pause here the two of
-		 *	us spin: dequeue, decline, requeue, dequeue.  So
-		 *	wait, a little longer for each successive refusal,
-		 *	and say so once rather than once per turn round the
-		 *	loop.							*/
+		/*
+		 * No session took the bundle, so it goes back to BP to
+		 * be offered again.  BP offers it again at once, and
+		 * the reason the engine declined is usually one that
+		 * has not gone away a microsecond later - a
+		 * reconnection backoff that has seconds to run, a peer
+		 * that is down, a bundle larger than the peer's
+		 * Transfer MRU, which will be refused for as long as
+		 * the bundle lives.  Without a pause here the two of
+		 * us spin: dequeue, decline, requeue, dequeue.  So
+		 * wait, a little longer for each successive refusal,
+		 * and say so once rather than once per turn round the
+		 * loop.
+		 */
 
 		if (refusals == 0)
 		{
@@ -656,18 +697,22 @@ static void *senderThread(void *parm)
 		}
 
 		refusals++;
-		pauseSender(nb, refusals < TCPV4_RETRY_MAX_SEC
-				? refusals : TCPV4_RETRY_MAX_SEC);
+		pauseSender(nb,
+				refusals < TCPV4_RETRY_MAX_SEC ?
+						refusals :
+						TCPV4_RETRY_MAX_SEC);
 	}
 
 	nb->vduct->hasThread = 0;
 	return NULL;
 }
 
-/*	Add a sender for a tcpv4 outduct if one is not already running;
- *	nodeId is empty for an outduct that no plan cites.  Called on the
- *	(single) rescan thread, so no lock is needed to insert; the
- *	NeighborsMutex only guards traversal from the shutdown path.	*/
+/*
+ * Add a sender for a tcpv4 outduct if one is not already running;
+ * nodeId is empty for an outduct that no plan cites.  Called on the
+ * (single) rescan thread, so no lock is needed to insert; the
+ * NeighborsMutex only guards traversal from the shutdown path.
+ */
 
 static int ensureNeighbor(const char *nodeId, const char *outductName,
 		VOutduct *vduct)
@@ -680,7 +725,7 @@ static int ensureNeighbor(const char *nodeId, const char *outductName,
 	{
 		if (strcmp(nb->outductName, outductName) == 0)
 		{
-			return 0; /* Already have a sender.		*/
+			return 0; /* Already have a sender. */
 		}
 	}
 
@@ -718,8 +763,10 @@ static int ensureNeighbor(const char *nodeId, const char *outductName,
 	return 0;
 }
 
-/*	Scan egress plans for tcpv4 outducts and make sure each has a
- *	sender.								*/
+/*
+ * Scan egress plans for tcpv4 outducts and make sure each has a
+ * sender.
+ */
 
 static int scanPlans(void)
 {
@@ -746,7 +793,7 @@ static int scanPlans(void)
 	if (protocolElt == 0)
 	{
 		sdr_exit_xn(sdr);
-		return 0; /* No tcpv4 protocol configured yet.		*/
+		return 0; /* No tcpv4 protocol configured yet. */
 	}
 
 	protocolObj = sdr_list_data(sdr, protocolElt);
@@ -756,7 +803,7 @@ static int scanPlans(void)
 		vplan = (VPlan *) psp(wm, sm_list_data(wm, vplanElt));
 		if (!tcpv4NodeIdIsSet(vplan->neighborEid))
 		{
-			continue; /* A plan with no neighbour to name.	*/
+			continue; /* A plan with no neighbour to name. */
 		}
 
 		planObj = sdr_list_data(sdr, vplan->planElt);
@@ -767,14 +814,13 @@ static int scanPlans(void)
 			outductElt = sdr_list_data(sdr, ductElt);
 			GET_OBJ_POINTER(sdr, Outduct, outduct,
 					sdr_list_data(sdr, outductElt));
-			if (outduct->protocol != protocolObj
-					|| outduct->name[0] == '#')
+			if (outduct->protocol != protocolObj ||
+					outduct->name[0] == '#')
 			{
-				continue; /* Not a plannable tcpv4 duct.	*/
+				continue; /* Not a plannable tcpv4 duct. */
 			}
 
-			istrcpy(outductName, outduct->name,
-					sizeof(outductName));
+			istrcpy(outductName, outduct->name, sizeof(outductName));
 			findOutduct("tcpv4", outductName, &vduct, &vductElt);
 			if (vductElt == 0)
 			{
@@ -782,8 +828,7 @@ static int scanPlans(void)
 			}
 
 			if (ensureNeighbor(vplan->neighborEid, outductName,
-					    vduct)
-					< 0)
+					    vduct) < 0)
 			{
 				result = -1;
 				break;
@@ -800,12 +845,14 @@ static int scanPlans(void)
 	return result;
 }
 
-/*	Scan the tcpv4 outducts that no plan cites and make sure each has
- *	a sender as well.  A shaper or tunnel CLA hands its bundles on to
- *	such a duct (quotaclo; zclo -T), and insists that no plan cite it,
- *	or bpclm could pass the bundles to it directly and skip the shaper
- *	or the tunnel.  Their sender takes the node each bundle is for
- *	from the bundle (bundleProxNode).				*/
+/*
+ * Scan the tcpv4 outducts that no plan cites and make sure each has
+ * a sender as well.  A shaper or tunnel CLA hands its bundles on to
+ * such a duct (quotaclo; zclo -T), and insists that no plan cite it,
+ * or bpclm could pass the bundles to it directly and skip the shaper
+ * or the tunnel.  Their sender takes the node each bundle is for
+ * from the bundle (bundleProxNode).
+ */
 
 static int scanUnplannedDucts(void)
 {
@@ -815,7 +862,7 @@ static int scanUnplannedDucts(void)
 	PsmAddress   vductElt;
 	VOutduct    *vduct;
 	OBJ_POINTER(Outduct, outduct);
-	int	     result = 0;
+	int result = 0;
 
 	CHKERR(sdr_begin_xn(sdr));
 	for (vductElt = sm_list_first(wm, vdb->outducts); vductElt;
@@ -829,10 +876,9 @@ static int scanUnplannedDucts(void)
 
 		GET_OBJ_POINTER(sdr, Outduct, outduct,
 				sdr_list_data(sdr, vduct->outductElt));
-		if (outduct->planDuctListElt != 0
-				|| outduct->name[0] == '#')
+		if (outduct->planDuctListElt != 0 || outduct->name[0] == '#')
 		{
-			continue; /* A plan cites it: scanPlans' duct.	*/
+			continue; /* A plan cites it: scanPlans' duct. */
 		}
 
 		if (ensureNeighbor("", vduct->ductName, vduct) < 0)
@@ -863,13 +909,13 @@ int main(int argc, char *argv[])
 	int    largc = argc;
 	char **largv = argv;
 #endif
-	VInduct	      *vduct;
-	PsmAddress     vductElt;
-	Tcpv4ClaConfig cfg;
-	Tcpv4Receiver  rx;
+	VInduct		*vduct;
+	PsmAddress	 vductElt;
+	Tcpv4ClaConfig	 cfg;
+	Tcpv4Receiver	 rx;
 	Tcpv4Transmitter tx;
-	char	       hostName[TCPV4_MAX_HOST_LEN];
-	Tcpv4Neighbor *nb;
+	char		 hostName[TCPV4_MAX_HOST_LEN];
+	Tcpv4Neighbor	*nb;
 
 	if (ductName == NULL)
 	{
@@ -961,14 +1007,17 @@ int main(int argc, char *argv[])
 
 		isprintf(txt, sizeof(txt),
 				"[i] tcpv4cla is running, duct '%s' (TLS "
-				"backend: %s).", ductName, tcpv4TlsBackend());
+				"backend: %s).",
+				ductName, tcpv4TlsBackend());
 		writeMemo(txt);
 	}
 
-	/*	Discover tcpv4 outducts and keep discovering them (plans and
-	 *	ducts may be added after start-up), spawning a sender per
-	 *	outduct: for those that plans cite, and for those that none
-	 *	does.								*/
+	/*
+	 * Discover tcpv4 outducts and keep discovering them (plans and
+	 * ducts may be added after start-up), spawning a sender per
+	 * outduct: for those that plans cite, and for those that none
+	 * does.
+	 */
 
 	while (Running)
 	{
@@ -981,7 +1030,7 @@ int main(int argc, char *argv[])
 		snooze(2);
 	}
 
-	/*	Shut down: stop the senders, then the engine.		*/
+	/* Shut down: stop the senders, then the engine. */
 
 	Running = 0;
 	pthread_mutex_lock(&NeighborsMutex);
@@ -995,9 +1044,11 @@ int main(int argc, char *argv[])
 
 	pthread_mutex_unlock(&NeighborsMutex);
 
-	/*	A sender may be dialling a peer that does not answer, or
-	 *	waiting for a session that is coming up.  SIGTERM's handler
-	 *	only notes the stop, which is under way.		*/
+	/*
+	 * A sender may be dialling a peer that does not answer, or
+	 * waiting for a session that is coming up.  SIGTERM's handler
+	 * only notes the stop, which is under way.
+	 */
 
 	tcpv4EngineReleaseSenders(Engine, SIGTERM);
 	for (nb = Neighbors; nb != NULL; nb = nb->next)
@@ -1009,7 +1060,7 @@ int main(int argc, char *argv[])
 		}
 	}
 
-	pauseReceivers(); /* Unblock any stalled acquisition.		*/
+	pauseReceivers(); /* Unblock any stalled acquisition. */
 	tcpv4EngineStop(Engine);
 
 	while (Neighbors != NULL)

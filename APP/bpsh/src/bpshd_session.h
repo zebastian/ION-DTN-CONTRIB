@@ -24,62 +24,76 @@
 extern "C" {
 #endif
 
-/*	Largest bundle the daemon will accept (also the cap passed to
- *	bpsh_recv_frame by both the main loop and a running session).	*/
+/*
+ * Largest bundle the daemon will accept (also the cap passed to
+ * bpsh_recv_frame by both the main loop and a running session).
+ */
 #define BPSHD_RECV_BUFSIZE (64 * 1024)
 
 typedef struct BpshSession BpshSession;
 
-/*	Callback the daemon supplies to bpshSessionRun so a bundle that
- *	arrived mid-command but isn't this session's stdin can be handed
- *	back for the daemon to queue.  The bytes are owned by the caller;
- *	the callback must copy anything it keeps.			*/
+/*
+ * Callback the daemon supplies to bpshSessionRun so a bundle that
+ * arrived mid-command but isn't this session's stdin can be handed
+ * back for the daemon to queue.  The bytes are owned by the caller;
+ * the callback must copy anything it keeps.
+ */
 typedef void (*BpshDeferFn)(void *ctx, unsigned char *bytes, size_t len,
 		const char *srcEid);
 
-/*	bpshSessionSetRunAs: make every subsequently opened session's shell
- *	drop to this uid/gid (and its supplementary groups) before exec.
- *	name is the login name (used for initgroups); home, if non-NULL,
- *	becomes $HOME in the shell.  Call once, before any session is
- *	opened; the daemon typically runs as root and resolves the user
- *	named by its -u option.  Not calling it leaves shells running as
- *	the daemon's own user.						*/
+/*
+ * bpshSessionSetRunAs: make every subsequently opened session's shell
+ * drop to this uid/gid (and its supplementary groups) before exec.
+ * name is the login name (used for initgroups); home, if non-NULL,
+ * becomes $HOME in the shell.  Call once, before any session is
+ * opened; the daemon typically runs as root and resolves the user
+ * named by its -u option.  Not calling it leaves shells running as
+ * the daemon's own user.
+ */
 extern void bpshSessionSetRunAs(uid_t uid, gid_t gid, const char *name,
 		const char *home);
 
-/*	bpshSessionOpen: fork a /bin/sh and wire up its pipes.  sap is the
- *	endpoint replies are sent on.  wantStdin keeps the fd-3 stdin pipe
- *	open for forwarding.  Returns NULL on failure.			*/
+/*
+ * bpshSessionOpen: fork a /bin/sh and wire up its pipes.  sap is the
+ * endpoint replies are sent on.  wantStdin keeps the fd-3 stdin pipe
+ * open for forwarding.  Returns NULL on failure.
+ */
 extern BpshSession *bpshSessionOpen(BpSAP sap, const char *sourceEid,
 		uvast sessionId, int wantStdin);
 
-/*	bpshSessionClose: terminate the shell, close fds, free.		*/
+/* bpshSessionClose: terminate the shell, close fds, free. */
 extern void bpshSessionClose(BpshSession *s);
 
-/*	bpshSessionSendCwd: read the shell's current working directory and
- *	send it to the client as a CWD frame.  No-op if the cwd can't be
- *	determined (e.g. no /proc).  Sent at INIT and after each command
- *	so the client can show it in the prompt.			*/
+/*
+ * bpshSessionSendCwd: read the shell's current working directory and
+ * send it to the client as a CWD frame.  No-op if the cwd can't be
+ * determined (e.g. no /proc).  Sent at INIT and after each command
+ * so the client can show it in the prompt.
+ */
 extern void bpshSessionSendCwd(BpshSession *s);
 
-/*	bpshSessionRun: run one command line in the session's shell,
- *	streaming STDOUT / STDERR / EXIT back to the client.  While it
- *	runs, the session services its own forwarded-stdin bundles off
- *	sap; any other bundle is passed to defer(ctx, ...).  *running is
- *	polled so a shutdown request can unwind the poll.  Returns 0.	*/
+/*
+ * bpshSessionRun: run one command line in the session's shell,
+ * streaming STDOUT / STDERR / EXIT back to the client.  While it
+ * runs, the session services its own forwarded-stdin bundles off
+ * sap; any other bundle is passed to defer(ctx, ...).  *running is
+ * polled so a shutdown request can unwind the poll.  Returns 0.
+ */
 extern int bpshSessionRun(BpshSession *s, const char *cmdline,
 		const int *running, BpshDeferFn defer, void *ctx);
 
-/*	bpshSessionExpired: has the session gone without a command longer
- *	than the idle timeout (default 24h; env BPSHD_IDLE_TIMEOUT, 0
- *	disables)?  The daemon calls this to lazily reap dead clients.	*/
+/*
+ * bpshSessionExpired: has the session gone without a command longer
+ * than the idle timeout (default 24h; env BPSHD_IDLE_TIMEOUT, 0
+ * disables)?  The daemon calls this to lazily reap dead clients.
+ */
 extern int bpshSessionExpired(const BpshSession *s);
 
-/*	Accessors the daemon needs for routing and validation.		*/
+/* Accessors the daemon needs for routing and validation. */
 extern const char *bpshSessionEid(const BpshSession *s);
 extern uvast	   bpshSessionId(const BpshSession *s);
 extern int	   bpshSessionAlive(const BpshSession *s);
-extern uvast	   bpshSessionNextSeq(BpshSession *s); /* returns, then ++	*/
+extern uvast	   bpshSessionNextSeq(BpshSession *s); /* returns, then ++ */
 
 #ifdef __cplusplus
 }

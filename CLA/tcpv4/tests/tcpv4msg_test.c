@@ -1,7 +1,7 @@
 /*
-	tcpv4msg_test.c:	round-trip unit tests for the TCPCLv4 codec.
-				Built and run via `make check`.
-									*/
+ * tcpv4msg_test.c: round-trip unit tests for the TCPCLv4 codec.
+ * Built and run via `make check`.
+ */
 
 #include <assert.h>
 #include <string.h>
@@ -26,11 +26,13 @@ static void test_contact(void)
 	assert(out.version == TMSG_VERSION);
 	assert(out.flags == TMSG_CONTACT_CAN_TLS);
 
-	/*	A truncated header must report "need more" (0)...	*/
+	/* A truncated header must report "need more" (0)... */
 	assert(tcpv4MsgDecodeContact(buf, n - 1, &out) == 0);
 
-	/*	...but a wrong magic string is a hard error (-1), which
-	 *	RFC 9174 4.3 answers by closing the connection.		*/
+	/*
+	 * ...but a wrong magic string is a hard error (-1), which
+	 * RFC 9174 4.3 answers by closing the connection.
+	 */
 	buf[1] = 'X';
 	assert(tcpv4MsgDecodeContact(buf, n, &out) == -1);
 	buf[1] = 't';
@@ -54,8 +56,10 @@ static void test_sess_init(void)
 	assert(n > 0);
 	assert(tcpv4MsgType(buf, n) == TMSG_SESS_INIT);
 
-	/*	Fixed part is 1 + 2 + 8 + 8 + 2 octets, then the node ID
-	 *	and the 4-octet extension list length.			*/
+	/*
+	 * Fixed part is 1 + 2 + 8 + 8 + 2 octets, then the node ID
+	 * and the 4-octet extension list length.
+	 */
 	assert(n == 21 + (int) strlen(nodeId) + 4);
 
 	assert(tcpv4MsgDecodeSessInit(buf, n, &out) == n);
@@ -66,20 +70,22 @@ static void test_sess_init(void)
 	assert(memcmp(out.nodeId, nodeId, out.nodeIdLen) == 0);
 	assert(out.sessExtLen == 0);
 
-	/*	A truncated buffer must report "need more" (0).		*/
+	/* A truncated buffer must report "need more" (0). */
 	assert(tcpv4MsgDecodeSessInit(buf, n - 1, &out) == 0);
 }
 
 static void test_sess_init_extensions(void)
 {
-	/*	One extension item: flags 0x01 (CRITICAL), type 0x0102,
-	 *	length 2, value {0xAA, 0xBB}.				*/
-	static const uint8_t ext[] = {0x01, 0x01, 0x02, 0x00, 0x02, 0xAA, 0xBB};
-	Tcpv4SessInit	     in;
-	Tcpv4SessInit	     out;
-	Tcpv4ExtItem	     item;
-	size_t		     off = 0;
-	int		     n;
+	/*
+	 * One extension item: flags 0x01 (CRITICAL), type 0x0102,
+	 * length 2, value {0xAA, 0xBB}.
+	 */
+	static const uint8_t ext[] = { 0x01, 0x01, 0x02, 0x00, 0x02, 0xAA, 0xBB };
+	Tcpv4SessInit in;
+	Tcpv4SessInit out;
+	Tcpv4ExtItem  item;
+	size_t	      off = 0;
+	int	      n;
 
 	memset(&in, 0, sizeof(in));
 	in.keepalive = 15;
@@ -91,20 +97,20 @@ static void test_sess_init_extensions(void)
 	n = tcpv4MsgEncodeSessInit(buf, sizeof(buf), &in);
 	assert(n > 0);
 	assert(tcpv4MsgDecodeSessInit(buf, n, &out) == n);
-	assert(out.nodeIdLen == 0); /* RFC 9174 4.6: no node ID.	*/
+	assert(out.nodeIdLen == 0); /* RFC 9174 4.6: no node ID. */
 	assert(out.sessExtLen == sizeof(ext));
 
-	assert(tcpv4MsgNextExtItem(out.sessExt, out.sessExtLen, &off, &item)
-			== 1);
+	assert(tcpv4MsgNextExtItem(out.sessExt, out.sessExtLen, &off, &item) == 1);
 	assert(item.flags & TMSG_EXT_CRITICAL);
 	assert(item.type == 0x0102);
 	assert(item.length == 2);
 	assert(item.value[0] == 0xAA && item.value[1] == 0xBB);
-	assert(tcpv4MsgNextExtItem(out.sessExt, out.sessExtLen, &off, &item)
-			== 0);
+	assert(tcpv4MsgNextExtItem(out.sessExt, out.sessExtLen, &off, &item) == 0);
 
-	/*	A list whose last item overruns the declared length is a
-	 *	reception failure (RFC 9174 4.8).			*/
+	/*
+	 * A list whose last item overruns the declared length is a
+	 * reception failure (RFC 9174 4.8).
+	 */
 	off = 0;
 	assert(tcpv4MsgNextExtItem(ext, sizeof(ext) - 1, &off, &item) == -1);
 }
@@ -121,7 +127,7 @@ static void test_xfer_segment(void)
 	in.dataLength = 4096;
 
 	n = tcpv4MsgEncodeXferSegmentHdr(buf, sizeof(buf), &in);
-	assert(n == 22); /* type+flags+id+extlen+datalen.		*/
+	assert(n == 22); /* type+flags+id+extlen+datalen. */
 	assert(tcpv4MsgType(buf, n) == TMSG_XFER_SEGMENT);
 	assert(tcpv4MsgDecodeXferSegmentHdr(buf, n, &out) == n);
 	assert(out.flags == in.flags);
@@ -129,8 +135,10 @@ static void test_xfer_segment(void)
 	assert(out.xferExtLen == 0);
 	assert(out.dataLength == 4096);
 
-	/*	Without START the 4-octet Transfer Extension Items Length
-	 *	is absent (RFC 9174 5.2.2), so the header is shorter.	*/
+	/*
+	 * Without START the 4-octet Transfer Extension Items Length
+	 * is absent (RFC 9174 5.2.2), so the header is shorter.
+	 */
 	in.flags = TMSG_FLAG_END;
 	n = tcpv4MsgEncodeXferSegmentHdr(buf, sizeof(buf), &in);
 	assert(n == 18);
@@ -218,8 +226,10 @@ static void test_msg_reject(void)
 	n = tcpv4MsgEncodeMsgReject(buf, sizeof(buf), &in);
 	assert(n == 3);
 
-	/*	RFC 9174 5.1.2 puts the Reason Code before the rejected
-	 *	Message Header, unlike XFER_ACK's flags-first layout.	*/
+	/*
+	 * RFC 9174 5.1.2 puts the Reason Code before the rejected
+	 * Message Header, unlike XFER_ACK's flags-first layout.
+	 */
 	assert(buf[1] == TMSG_REJECT_TYPE_UNKNOWN);
 	assert(buf[2] == 0x7F);
 
@@ -229,9 +239,11 @@ static void test_msg_reject(void)
 	assert(tcpv4MsgDecodeMsgReject(buf, n - 1, &out) == 0);
 }
 
-/*	The Transfer Length extension item (RFC 9174 5.2.5.1): a round trip
- *	through the encoder and the finder, and the cases the finder has to
- *	tell apart - absent, malformed, and present behind another item.	*/
+/*
+ * The Transfer Length extension item (RFC 9174 5.2.5.1): a round trip
+ * through the encoder and the finder, and the cases the finder has to
+ * tell apart - absent, malformed, and present behind another item.
+ */
 
 static void test_xfer_length_ext(void)
 {
@@ -243,27 +255,29 @@ static void test_xfer_length_ext(void)
 
 	n = tcpv4MsgEncodeXferLengthExt(ext, sizeof(ext), 0x0102030405060708ULL);
 	assert(n == TMSG_XFEREXT_LENGTH_LEN);
-	assert(ext[0] == 0); /* Not CRITICAL.				*/
+	assert(ext[0] == 0); /* Not CRITICAL. */
 	assert(ext[1] == 0 && ext[2] == TMSG_XFEREXT_LENGTH);
 	assert(ext[3] == 0 && ext[4] == 8);
 
 	assert(tcpv4MsgFindXferLength(ext, n, &length) == 1);
 	assert(length == 0x0102030405060708ULL);
 
-	/*	An empty list simply has no item.			*/
+	/* An empty list simply has no item. */
 
 	assert(tcpv4MsgFindXferLength(ext, 0, &length) == 0);
 
-	/*	A list whose item runs past its declared length is a
-	 *	reception failure, not an absent item.			*/
+	/*
+	 * A list whose item runs past its declared length is a
+	 * reception failure, not an absent item.
+	 */
 
 	assert(tcpv4MsgFindXferLength(ext, n - 1, &length) == -1);
 
-	/*	The item is found behind an item of another type.	*/
+	/* The item is found behind an item of another type. */
 
 	other[0] = 0;
 	other[1] = 0;
-	other[2] = 0x42; /* Some other, unknown, type.			*/
+	other[2] = 0x42; /* Some other, unknown, type. */
 	other[3] = 0;
 	other[4] = 2;
 	other[5] = 0xAA;
@@ -274,8 +288,10 @@ static void test_xfer_length_ext(void)
 	assert(tcpv4MsgFindXferLength(list, sizeof(other) + n, &length) == 1);
 	assert(length == 0x0102030405060708ULL);
 
-	/*	A Transfer Length item of the wrong size is ignored rather
-	 *	than believed.						*/
+	/*
+	 * A Transfer Length item of the wrong size is ignored rather
+	 * than believed.
+	 */
 
 	ext[4] = 4;
 	assert(tcpv4MsgFindXferLength(ext, n, &length) == -1);

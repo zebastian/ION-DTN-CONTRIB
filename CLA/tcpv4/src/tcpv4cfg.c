@@ -1,20 +1,23 @@
 /*
-	tcpv4cfg.c:	configuration parsing for the TCPCLv4 convergence
-			layer adapter.
+ * tcpv4cfg.c: configuration parsing for the TCPCLv4 convergence
+ * layer adapter.
+ *
+ * The duct name ION hands the adapter and the optional
+ * command-line arguments that carry the TLS credentials
+ * and the local policies.  Both the daemon and the
+ * session engine parse duct names, so this lives in its
+ * own translation unit rather than in tcpv4cla.h.
+ */
 
-			The duct name ION hands the adapter and the optional
-			command-line arguments that carry the TLS credentials
-			and the local policies.  Both the daemon and the
-			session engine parse duct names, so this lives in its
-			own translation unit rather than in tcpv4cla.h.
-								*/
+// clang-format off
+#include "platform.h" /* First: ION's feature-test macros. */
+// clang-format on
 
-#include "platform.h"		/*	First: ION's feature-test macros.	*/
-#include "tcpv4cla.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include "contribnum.h"
+#include "tcpv4cla.h"
 
 /*
  * Parse a duct name of the form "host[:port]" into components, where host
@@ -34,7 +37,7 @@ int parseTcpv4DuctName(const char *ductName, char *host, int *port)
 		return -1;
 	}
 
-	if (*ductName == '[') /*	Bracketed IPv6 literal.		*/
+	if (*ductName == '[') /* Bracketed IPv6 literal. */
 	{
 		hostStart = ductName + 1;
 		colon = strchr(hostStart, ']');
@@ -50,9 +53,11 @@ int parseTcpv4DuctName(const char *ductName, char *host, int *port)
 	{
 		hostStart = ductName;
 
-		/*	An unbracketed name has at most one colon; more
-		 *	than one means a bare IPv6 literal, which has no
-		 *	port at all.					*/
+		/*
+		 * An unbracketed name has at most one colon; more
+		 * than one means a bare IPv6 literal, which has no
+		 * port at all.
+		 */
 
 		colon = strchr(hostStart, ':');
 		if (colon != NULL && strchr(colon + 1, ':') != NULL)
@@ -60,8 +65,8 @@ int parseTcpv4DuctName(const char *ductName, char *host, int *port)
 			colon = NULL;
 		}
 
-		hostLen = (colon == NULL ? (int) strlen(hostStart)
-					 : (int) (colon - hostStart));
+		hostLen = (colon == NULL ? (int) strlen(hostStart) :
+					   (int) (colon - hostStart));
 	}
 
 	if (hostLen <= 0 || hostLen >= TCPV4_MAX_HOST_LEN)
@@ -72,8 +77,7 @@ int parseTcpv4DuctName(const char *ductName, char *host, int *port)
 	memcpy(host, hostStart, hostLen);
 	host[hostLen] = '\0';
 
-	if (colon != NULL
-			&& contribParseInt(colon + 1, 1, 65535, port) < 0)
+	if (colon != NULL && contribParseInt(colon + 1, 1, 65535, port) < 0)
 	{
 		return -1;
 	}
@@ -97,8 +101,7 @@ static int parseTxWindow(const char *arg, Tcpv4ClaConfig *cfg)
 
 	errno = 0;
 	count = strtoll(arg, &end, 10);
-	if (errno != 0 || end == arg || count < 0
-			|| count > TCPV4_MAX_TX_WINDOW)
+	if (errno != 0 || end == arg || count < 0 || count > TCPV4_MAX_TX_WINDOW)
 	{
 		return -1;
 	}
@@ -135,7 +138,7 @@ static int parseTxWindow(const char *arg, Tcpv4ClaConfig *cfg)
  */
 static int parseTransferMru(const char *arg, Tcpv4ClaConfig *cfg)
 {
-	char		   *end;
+	char		  *end;
 	unsigned long long mru;
 	long long	   window = cfg->acqWindow;
 
@@ -156,8 +159,8 @@ static int parseTransferMru(const char *arg, Tcpv4ClaConfig *cfg)
 		arg = end + 1;
 		errno = 0;
 		window = strtoll(arg, &end, 10);
-		if (errno != 0 || end == arg || window < TCPV4_MIN_ACQ_WINDOW
-				|| window > INT_MAX)
+		if (errno != 0 || end == arg || window < TCPV4_MIN_ACQ_WINDOW ||
+				window > INT_MAX)
 		{
 			return -1;
 		}
@@ -168,8 +171,8 @@ static int parseTransferMru(const char *arg, Tcpv4ClaConfig *cfg)
 		return -1;
 	}
 
-	cfg->transferMru = (mru == 0 ? TCPV4_UNLIMITED_TRANSFER_MRU
-			: (uvast) mru);
+	cfg->transferMru =
+			(mru == 0 ? TCPV4_UNLIMITED_TRANSFER_MRU : (uvast) mru);
 	cfg->acqWindow = (int) window;
 	return 0;
 }
@@ -218,7 +221,7 @@ int parseTcpv4Args(int argc, char *argv[], Tcpv4ClaConfig *cfg)
 	cfg->ekuPolicy = TCPV4_EKUPOL_PREFER;
 	cfg->keepalive = TCPV4_DEFAULT_KEEPALIVE;
 	cfg->segmentMru = TCPV4_DEFAULT_SEGMENT_MRU;
-	cfg->transferMru = 0;	/*	Derived at start-up; see tcpv4cla.c.	*/
+	cfg->transferMru = 0; /* Derived at start-up; see tcpv4cla.c. */
 	cfg->acqWindow = TCPV4_DEFAULT_ACQ_WINDOW;
 	cfg->txBufSize = TCPV4_DEFAULT_TXBUF_SIZE;
 	cfg->maxSessions = TCPV4_DEFAULT_MAX_SESSIONS;
@@ -315,17 +318,16 @@ int parseTcpv4Args(int argc, char *argv[], Tcpv4ClaConfig *cfg)
 		else if (strcmp(argv[i], "-K") == 0 && i + 1 < argc)
 		{
 			if (contribParseInt(argv[++i], 0, TCPV4_MAX_KEEPALIVE,
-					&cfg->keepalive) < 0)
+					    &cfg->keepalive) < 0)
 			{
-				putErrmsg("tcpv4cla: bad -K interval.",
-						argv[i]);
+				putErrmsg("tcpv4cla: bad -K interval.", argv[i]);
 				return -1;
 			}
 		}
 		else if (strcmp(argv[i], "-t") == 0 && i + 1 < argc)
 		{
 			if (contribParseInt(argv[++i], INT_MIN, INT_MAX,
-					&cfg->idleSec) < 0)
+					    &cfg->idleSec) < 0)
 			{
 				putErrmsg("tcpv4cla: bad -t idle time.", argv[i]);
 				return -1;
@@ -339,7 +341,7 @@ int parseTcpv4Args(int argc, char *argv[], Tcpv4ClaConfig *cfg)
 		else if (strcmp(argv[i], "-S") == 0 && i + 1 < argc)
 		{
 			if (contribParseInt(argv[++i], 1, INT_MAX,
-					&cfg->segmentMru) < 0)
+					    &cfg->segmentMru) < 0)
 			{
 				putErrmsg("tcpv4cla: bad -S segment MRU.",
 						argv[i]);
@@ -358,26 +360,27 @@ int parseTcpv4Args(int argc, char *argv[], Tcpv4ClaConfig *cfg)
 		else if (strcmp(argv[i], "-r") == 0 && i + 1 < argc)
 		{
 			if (contribParseInt(argv[++i], 0, INT_MAX,
-					&cfg->rcvBufSize) < 0)
+					    &cfg->rcvBufSize) < 0)
 			{
-				putErrmsg("tcpv4cla: bad -r buffer size.", argv[i]);
+				putErrmsg("tcpv4cla: bad -r buffer size.",
+						argv[i]);
 				return -1;
 			}
 		}
 		else if (strcmp(argv[i], "-w") == 0 && i + 1 < argc)
 		{
 			if (contribParseInt(argv[++i], 0, INT_MAX,
-					&cfg->sndBufSize) < 0)
+					    &cfg->sndBufSize) < 0)
 			{
-				putErrmsg("tcpv4cla: bad -w buffer size.", argv[i]);
+				putErrmsg("tcpv4cla: bad -w buffer size.",
+						argv[i]);
 				return -1;
 			}
 		}
 		else if (strcmp(argv[i], "-L") == 0 && i + 1 < argc)
 		{
-			if (contribParseInt(argv[++i], 1,
-					TCPV4_MAX_SESSIONS_LIMIT,
-					&cfg->maxSessions) < 0)
+			if (contribParseInt(argv[++i], 1, TCPV4_MAX_SESSIONS_LIMIT,
+					    &cfg->maxSessions) < 0)
 			{
 				putErrmsg("tcpv4cla: bad -L session limit.",
 						argv[i]);
@@ -388,15 +391,14 @@ int parseTcpv4Args(int argc, char *argv[], Tcpv4ClaConfig *cfg)
 		{
 			if (parseTxWindow(argv[++i], cfg) < 0)
 			{
-				putErrmsg("tcpv4cla: bad -W window.",
-						argv[i]);
+				putErrmsg("tcpv4cla: bad -W window.", argv[i]);
 				return -1;
 			}
 		}
 		else if (strcmp(argv[i], "-X") == 0 && i + 1 < argc)
 		{
 			if (contribParseInt(argv[++i], TCPV4_MIN_TXBUF_SIZE,
-					INT_MAX, &cfg->txBufSize) < 0)
+					    INT_MAX, &cfg->txBufSize) < 0)
 			{
 				putErrmsg("tcpv4cla: bad -X transmit buffer.",
 						argv[i]);
@@ -415,17 +417,19 @@ int parseTcpv4Args(int argc, char *argv[], Tcpv4ClaConfig *cfg)
 		}
 	}
 
-	if (cfg->tlsPolicy != TCPV4_TLS_DISABLE
-			&& (cfg->certFile[0] == '\0' || cfg->keyFile[0] == '\0'))
+	if (cfg->tlsPolicy != TCPV4_TLS_DISABLE &&
+			(cfg->certFile[0] == '\0' || cfg->keyFile[0] == '\0'))
 	{
 		putErrmsg("tcpv4cla: -c and -k are required unless -T none.",
 				NULL);
 		return -1;
 	}
 
-	/*	Revocation lists say which certificates a CA has withdrawn,
-	 *	which is only a question one can ask of a certificate one
-	 *	is checking at all.				*/
+	/*
+	 * Revocation lists say which certificates a CA has withdrawn,
+	 * which is only a question one can ask of a certificate one
+	 * is checking at all.
+	 */
 
 	if (cfg->crlFile[0] != '\0' && cfg->noVerify)
 	{
@@ -433,10 +437,12 @@ int parseTcpv4Args(int argc, char *argv[], Tcpv4ClaConfig *cfg)
 		return -1;
 	}
 
-	/*	A NODE-ID is only as good as the certificate that carries
-	 *	it, so -n - which is a decision not to authenticate the peer
-	 *	at all - also gives up on authenticating its node ID, unless
-	 *	the operator asked for a policy explicitly.		*/
+	/*
+	 * A NODE-ID is only as good as the certificate that carries
+	 * it, so -n - which is a decision not to authenticate the peer
+	 * at all - also gives up on authenticating its node ID, unless
+	 * the operator asked for a policy explicitly.
+	 */
 
 	if (cfg->noVerify && !eidGiven)
 	{

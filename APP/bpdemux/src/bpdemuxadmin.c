@@ -1,20 +1,24 @@
-/*	bpdemuxadmin.c:	administration of bpdemux's rules, in the manner
-			of ION's other admin programs: commands from a
-			file or typed at the prompt.			*/
+/*
+ * bpdemuxadmin.c: administration of bpdemux's rules, in the manner
+ * of ION's other admin programs: commands from a
+ * file or typed at the prompt.
+ */
 
-#include "platform.h"		/*	First: ION's feature-test macros.	*/
-#include "bpdemux.h"
+// clang-format off
+#include "platform.h" /* First: ION's feature-test macros. */
+// clang-format on
 
 #include <stdio.h>
 #include <unistd.h>
+#include "bpdemux.h"
 
-#define	MAX_TOKENS	16
-#define	LINE_LEN	1024
+#define MAX_TOKENS 16
+#define LINE_LEN   1024
 
-static int	echo = 0;
-static DmxRule	rules[DMX_MAX_RULES];
+static int     echo = 0;
+static DmxRule rules[DMX_MAX_RULES];
 
-static void	printUsage(void)
+static void printUsage(void)
 {
 	PUTS("Valid commands are:");
 	PUTS("\tq\tQuit");
@@ -45,7 +49,7 @@ service");
 optional and for display only.");
 }
 
-static void	printText(char *text)
+static void printText(char *text)
 {
 	if (echo)
 	{
@@ -55,14 +59,13 @@ static void	printText(char *text)
 	PUTS(text);
 }
 
-static void	note(const char *what, const char *detail)
+static void note(const char *what, const char *detail)
 {
-	char	buf[LINE_LEN];
+	char buf[LINE_LEN];
 
 	if (detail)
 	{
-		isprintf(buf, sizeof buf, "bpdemuxadmin: %s (%s)", what,
-				detail);
+		isprintf(buf, sizeof buf, "bpdemuxadmin: %s (%s)", what, detail);
 	}
 	else
 	{
@@ -72,17 +75,19 @@ static void	note(const char *what, const char *detail)
 	printText(buf);
 }
 
-/*	*	*	The rules database	*	*	*	*/
+/* The rules database */
 
-/*	Locks the SDR and reads the root and the rules; 0 (with the
- *	SDR unlocked) if there is none.					*/
-static Object	beginDb(DmxDb *db, int *count)
+/*
+ * Locks the SDR and reads the root and the rules; 0 (with the
+ * SDR unlocked) if there is none.
+ */
+static Object beginDb(DmxDb *db, int *count)
 {
-	Sdr	sdr = getIonsdr();
-	Object	dbObj;
-	Object	elt;
-	int	type;
-	int	n = 0;
+	Sdr    sdr = getIonsdr();
+	Object dbObj;
+	Object elt;
+	int    type;
+	int    n = 0;
 
 	if (sdr_begin_xn(sdr) == 0)
 	{
@@ -97,17 +102,18 @@ static Object	beginDb(DmxDb *db, int *count)
 		return 0;
 	}
 
-	/*	Staged, not just read: every change writes the root back
-	 *	(commitChange), and ION's default SDR configuration
-	 *	(SDR_BOUNDED) lets a transaction write only objects it
-	 *	allocated or staged.					*/
+	/*
+	 * Staged, not just read: every change writes the root back
+	 * (commitChange), and ION's default SDR configuration
+	 * (SDR_BOUNDED) lets a transaction write only objects it
+	 * allocated or staged.
+	 */
 
 	sdr_stage(sdr, (char *) db, dbObj, sizeof(DmxDb));
 	if (db->version != BPDEMUX_DB_VERSION)
 	{
 		sdr_exit_xn(sdr);
-		note("rules database has an unknown version",
-				itoa(db->version));
+		note("rules database has an unknown version", itoa(db->version));
 		return 0;
 	}
 
@@ -124,11 +130,11 @@ static Object	beginDb(DmxDb *db, int *count)
 	return dbObj;
 }
 
-/*	The SDR list element of rule number i, in list order.		*/
-static Object	ruleElt(DmxDb *db, int i)
+/* The SDR list element of rule number i, in list order. */
+static Object ruleElt(DmxDb *db, int i)
 {
-	Sdr	sdr = getIonsdr();
-	Object	elt;
+	Sdr    sdr = getIonsdr();
+	Object elt;
 
 	for (elt = sdr_list_first(sdr, db->rules); elt && i > 0;
 			elt = sdr_list_next(sdr, elt))
@@ -139,9 +145,9 @@ static Object	ruleElt(DmxDb *db, int i)
 	return elt;
 }
 
-static int	commitChange(Object dbObj, DmxDb *db)
+static int commitChange(Object dbObj, DmxDb *db)
 {
-	Sdr	sdr = getIonsdr();
+	Sdr sdr = getIonsdr();
 
 	db->changeCount++;
 	sdr_write(sdr, dbObj, (char *) db, sizeof(DmxDb));
@@ -154,10 +160,9 @@ static int	commitChange(Object dbObj, DmxDb *db)
 	return 0;
 }
 
-static int	checkService(const char *text, uvast ownSvc, int zeroOk,
-			uvast *svc)
+static int checkService(const char *text, uvast ownSvc, int zeroOk, uvast *svc)
 {
-	uint64_t	v;
+	uint64_t v;
 
 	if (zeroOk && strcmp(text, "0") == 0)
 	{
@@ -181,20 +186,19 @@ static int	checkService(const char *text, uvast ownSvc, int zeroOk,
 	return 0;
 }
 
-static int	initialize(int argc, char **argv)
+static int initialize(int argc, char **argv)
 {
-	Sdr		sdr = getIonsdr();
-	DmxDb		db;
-	Object		dbObj;
-	uint64_t	node;
-	uint64_t	svc;
-	int		type;
+	Sdr	 sdr = getIonsdr();
+	DmxDb	 db;
+	Object	 dbObj;
+	uint64_t node;
+	uint64_t svc;
+	int	 type;
 
-	if (argc < 1 || argc > 2 || dmxParseIpnEid(argv[0], &node, &svc) < 0
-			|| !dmxServiceFits(svc))
+	if (argc < 1 || argc > 2 || dmxParseIpnEid(argv[0], &node, &svc) < 0 ||
+			!dmxServiceFits(svc))
 	{
-		note("usage: 1 ipn:<node>.<service> [<default service>]",
-				NULL);
+		note("usage: 1 ipn:<node>.<service> [<default service>]", NULL);
 		return -1;
 	}
 
@@ -208,8 +212,7 @@ static int	initialize(int argc, char **argv)
 	db.version = BPDEMUX_DB_VERSION;
 	db.ownNode = node;
 	db.ownSvc = svc;
-	if (argc == 2 && checkService(argv[1], db.ownSvc, 1,
-			&db.defaultSvc) < 0)
+	if (argc == 2 && checkService(argv[1], db.ownSvc, 1, &db.defaultSvc) < 0)
 	{
 		return -1;
 	}
@@ -239,17 +242,17 @@ static int	initialize(int argc, char **argv)
 	return 0;
 }
 
-/*	*	*	Rules	*	*	*	*	*	*/
+/* Rules */
 
-static int	addRule(int argc, char **argv)
+static int addRule(int argc, char **argv)
 {
-	Sdr		sdr = getIonsdr();
-	DmxDb		db;
-	DmxRule		rule;
-	Object		dbObj;
-	Object		ruleObj;
-	const char	*why;
-	int		count;
+	Sdr	    sdr = getIonsdr();
+	DmxDb	    db;
+	DmxRule	    rule;
+	Object	    dbObj;
+	Object	    ruleObj;
+	const char *why;
+	int	    count;
 
 	if (dmxParseRule(argc, argv, &rule, &why) < 0)
 	{
@@ -288,22 +291,21 @@ static int	addRule(int argc, char **argv)
 	return commitChange(dbObj, &db);
 }
 
-static int	changeRule(int argc, char **argv)
+static int changeRule(int argc, char **argv)
 {
-	Sdr		sdr = getIonsdr();
-	DmxDb		db;
-	DmxRule		rule;
-	Object		dbObj;
-	Object		ruleObj;
-	const char	*why;
-	uvast		svc;
-	int		count;
-	int		i;
+	Sdr	    sdr = getIonsdr();
+	DmxDb	    db;
+	DmxRule	    rule;
+	Object	    dbObj;
+	Object	    ruleObj;
+	const char *why;
+	uvast	    svc;
+	int	    count;
+	int	    i;
 
 	if (argc < 2 || argc > 3)
 	{
-		note("usage: c label <label | name> <service> [<name>]",
-				NULL);
+		note("usage: c label <label | name> <service> [<name>]", NULL);
 		return -1;
 	}
 
@@ -350,15 +352,15 @@ static int	changeRule(int argc, char **argv)
 	return commitChange(dbObj, &db);
 }
 
-static int	deleteRule(int argc, char **argv)
+static int deleteRule(int argc, char **argv)
 {
-	Sdr	sdr = getIonsdr();
-	DmxDb	db;
-	Object	dbObj;
-	Object	elt;
-	Object	ruleObj;
-	int	count;
-	int	i;
+	Sdr    sdr = getIonsdr();
+	DmxDb  db;
+	Object dbObj;
+	Object elt;
+	Object ruleObj;
+	int    count;
+	int    i;
 
 	if (argc != 1)
 	{
@@ -386,13 +388,13 @@ static int	deleteRule(int argc, char **argv)
 	return commitChange(dbObj, &db);
 }
 
-static int	setDefault(int argc, char **argv)
+static int setDefault(int argc, char **argv)
 {
-	Sdr	sdr = getIonsdr();
-	DmxDb	db;
-	Object	dbObj;
-	int	count;
-	uvast	svc;
+	Sdr    sdr = getIonsdr();
+	DmxDb  db;
+	Object dbObj;
+	int    count;
+	uvast  svc;
 
 	if (argc != 2 || strcmp(argv[0], "default") != 0)
 	{
@@ -415,17 +417,19 @@ static int	setDefault(int argc, char **argv)
 	return commitChange(dbObj, &db);
 }
 
-/*	*	*	Info	*	*	*	*	*	*/
+/* Info */
 
-/*	"ipn:N.S: defined, open by pid P, Q bundles queued", or that
- *	the node has no such endpoint; in a transaction.		*/
-static void	describeEndpoint(DmxDb *db, uvast svc, char *buf, size_t size)
+/*
+ * "ipn:N.S: defined, open by pid P, Q bundles queued", or that
+ * the node has no such endpoint; in a transaction.
+ */
+static void describeEndpoint(DmxDb *db, uvast svc, char *buf, size_t size)
 {
-	Sdr		sdr = getIonsdr();
-	EndpointId	eid;
-	VScheme		*vscheme;
-	VEndpoint	*vpoint = NULL;
-		OBJ_POINTER(Endpoint, endpoint);
+	Sdr	   sdr = getIonsdr();
+	EndpointId eid;
+	VScheme	  *vscheme;
+	VEndpoint *vpoint = NULL;
+	OBJ_POINTER(Endpoint, endpoint);
 
 	memset(&eid, 0, sizeof eid);
 	eid.schemeCodeNbr = ipn;
@@ -439,39 +443,41 @@ static void	describeEndpoint(DmxDb *db, uvast svc, char *buf, size_t size)
 
 	if (vpoint == NULL)
 	{
-		isprintf(buf, (int) size, "ipn:" UVAST_FIELDSPEC "."
-				UVAST_FIELDSPEC ": no such endpoint on this node",
+		isprintf(buf, (int) size,
+				"ipn:" UVAST_FIELDSPEC "." UVAST_FIELDSPEC
+				": no such endpoint on this node",
 				db->ownNode, svc);
 		return;
 	}
 
-	GET_OBJ_POINTER(sdr, Endpoint, endpoint, sdr_list_data(sdr,
-			vpoint->endpointElt));
-	isprintf(buf, (int) size, "ipn:" UVAST_FIELDSPEC "." UVAST_FIELDSPEC
+	GET_OBJ_POINTER(sdr, Endpoint, endpoint,
+			sdr_list_data(sdr, vpoint->endpointElt));
+	isprintf(buf, (int) size,
+			"ipn:" UVAST_FIELDSPEC "." UVAST_FIELDSPEC
 			": %s, %ld bundles queued, unopened bundles %s",
 			db->ownNode, svc,
 			vpoint->appPid == ERROR ? "not open" : "open",
 			(long) sdr_list_length(sdr, endpoint->deliveryQueue),
-			endpoint->recvRule == DiscardBundle ? "discarded"
-			: "queued");
+			endpoint->recvRule == DiscardBundle ? "discarded" :
+							      "queued");
 }
 
-static void	printRule(DmxRule *rule)
+static void printRule(DmxRule *rule)
 {
-	char	buf[LINE_LEN];
+	char buf[LINE_LEN];
 
 	memcpy(buf, "a label ", 8);
 	dmxFormatRule(rule, buf + 8, sizeof buf - 8);
 	printText(buf);
 }
 
-static int	info(int argc, char **argv)
+static int info(int argc, char **argv)
 {
-	Sdr	sdr = getIonsdr();
-	DmxDb	db;
-	char	buf[LINE_LEN];
-	int	count;
-	int	i;
+	Sdr   sdr = getIonsdr();
+	DmxDb db;
+	char  buf[LINE_LEN];
+	int   count;
+	int   i;
 
 	if (argc != 0 && (argc != 2 || strcmp(argv[0], "label") != 0))
 	{
@@ -524,13 +530,13 @@ without a rule are abandoned)");
 	return 0;
 }
 
-static int	listRules(int argc, char **argv)
+static int listRules(int argc, char **argv)
 {
-	Sdr	sdr = getIonsdr();
-	DmxDb	db;
-	char	buf[LINE_LEN];
-	int	count;
-	int	i;
+	Sdr   sdr = getIonsdr();
+	DmxDb db;
+	char  buf[LINE_LEN];
+	int   count;
+	int   i;
 
 	(void) argv;
 	if (argc != 0)
@@ -545,9 +551,10 @@ static int	listRules(int argc, char **argv)
 	}
 
 	sdr_exit_xn(sdr);
-	isprintf(buf, sizeof buf, "1 ipn:" UVAST_FIELDSPEC "." UVAST_FIELDSPEC
-			" " UVAST_FIELDSPEC, db.ownNode, db.ownSvc,
-			db.defaultSvc);
+	isprintf(buf, sizeof buf,
+			"1 ipn:" UVAST_FIELDSPEC "." UVAST_FIELDSPEC
+			" " UVAST_FIELDSPEC,
+			db.ownNode, db.ownSvc, db.defaultSvc);
 	printText(buf);
 	for (i = 0; i < count; i++)
 	{
@@ -557,13 +564,13 @@ static int	listRules(int argc, char **argv)
 	return 0;
 }
 
-/*	*	*	Command processing	*	*	*	*/
+/* Command processing */
 
-static int	splitLine(char *line, char **tokens)
+static int splitLine(char *line, char **tokens)
 {
-	int	n = 0;
-	char	*save = NULL;
-	char	*token;
+	int   n = 0;
+	char *save = NULL;
+	char *token;
 
 	for (token = strtok_r(line, " \t\r\n", &save); token;
 			token = strtok_r(NULL, " \t\r\n", &save))
@@ -579,11 +586,11 @@ static int	splitLine(char *line, char **tokens)
 	return n;
 }
 
-/*	Returns 1 to quit, 0 when done, -1 on a failed command.	*/
-static int	processLine(char *line)
+/* Returns 1 to quit, 0 when done, -1 on a failed command. */
+static int processLine(char *line)
 {
-	char	*tokens[MAX_TOKENS];
-	int	n;
+	char *tokens[MAX_TOKENS];
+	int   n;
 
 	n = splitLine(line, tokens);
 	if (n < 0)
@@ -618,8 +625,9 @@ static int	processLine(char *line)
 		return 0;
 
 	case 'e':
-		if (n != 2 || (strcmp(tokens[1], "0") != 0
-				&& strcmp(tokens[1], "1") != 0))
+		if (n != 2 ||
+				(strcmp(tokens[1], "0") != 0 &&
+						strcmp(tokens[1], "1") != 0))
 		{
 			note("usage: e { 0 | 1 }", NULL);
 			return -1;
@@ -667,21 +675,21 @@ static int	processLine(char *line)
 	}
 }
 
-#if defined (ION_LWT)
-int	bpdemuxadmin(saddr a1, saddr a2, saddr a3, saddr a4, saddr a5,
-		saddr a6, saddr a7, saddr a8, saddr a9, saddr a10)
+#if defined(ION_LWT)
+int bpdemuxadmin(saddr a1, saddr a2, saddr a3, saddr a4, saddr a5, saddr a6,
+		saddr a7, saddr a8, saddr a9, saddr a10)
 {
-	char	*cmdFileName = (char *) a1;
+	char *cmdFileName = (char *) a1;
 #else
-int	main(int argc, char **argv)
+int main(int argc, char **argv)
 {
-	char	*cmdFileName = (argc > 1 ? argv[1] : NULL);
+	char *cmdFileName = (argc > 1 ? argv[1] : NULL);
 #endif
-	char	line[LINE_LEN];
-	FILE	*f = stdin;
-	int	interactive = 1;
-	int	failures = 0;
-	int	rc;
+	char  line[LINE_LEN];
+	FILE *f = stdin;
+	int   interactive = 1;
+	int   failures = 0;
+	int   rc;
 
 	if (bpAttach() < 0)
 	{

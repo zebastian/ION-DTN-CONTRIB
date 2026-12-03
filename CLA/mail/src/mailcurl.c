@@ -1,35 +1,37 @@
-/*	mailcurl.c:	libcurl SMTP/POP3 transport for the mail CLA.	*/
+/* mailcurl.c: libcurl SMTP/POP3 transport for the mail CLA. */
 
-#include "platform.h"		/*	First: ION's feature-test macros.	*/
+// clang-format off
+#include "platform.h" /* First: ION's feature-test macros. */
+// clang-format on
+
 #include "mailcurl.h"
-
-#include <string.h>
-#include <stdlib.h>
-#include <stdio.h>
 #include <curl/curl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 #include "contribnum.h"
 
-int	mailCurlGlobalInit(void)
+int mailCurlGlobalInit(void)
 {
 	return curl_global_init(CURL_GLOBAL_DEFAULT) == 0 ? 0 : -1;
 }
 
-void	mailCurlGlobalCleanup(void)
+void mailCurlGlobalCleanup(void)
 {
 	curl_global_cleanup();
 }
 
-int	mailParseServerSpec(const char *spec, char *host, int *port,
-		char *user, char *pass)
+int mailParseServerSpec(const char *spec, char *host, int *port, char *user,
+		char *pass)
 {
-	const char	*at = strchr(spec, '@');
-	const char	*hostpart = spec;
-	const char	*colon;
+	const char *at = strchr(spec, '@');
+	const char *hostpart = spec;
+	const char *colon;
 
-	if (at != NULL)		/*	userinfo present			*/
+	if (at != NULL) /* userinfo present */
 	{
-		const char	*sep = memchr(spec, ':', at - spec);
-		size_t		 ulen = (sep ? sep : at) - spec;
+		const char *sep = memchr(spec, ':', at - spec);
+		size_t	    ulen = (sep ? sep : at) - spec;
 
 		if (ulen >= MAIL_MAX_CRED)
 		{
@@ -40,7 +42,7 @@ int	mailParseServerSpec(const char *spec, char *host, int *port,
 		user[ulen] = '\0';
 		if (sep != NULL)
 		{
-			size_t	plen = at - (sep + 1);
+			size_t plen = at - (sep + 1);
 
 			if (plen >= MAIL_MAX_CRED)
 			{
@@ -57,7 +59,7 @@ int	mailParseServerSpec(const char *spec, char *host, int *port,
 	colon = strrchr(hostpart, ':');
 	if (colon != NULL)
 	{
-		size_t	hostLen = colon - hostpart;
+		size_t hostLen = colon - hostpart;
 
 		if (hostLen == 0 || hostLen >= MAIL_MAX_HOST)
 		{
@@ -80,7 +82,7 @@ int	mailParseServerSpec(const char *spec, char *host, int *port,
 	return 0;
 }
 
-static void	applyTls(CURL *curl, const MailServer *srv)
+static void applyTls(CURL *curl, const MailServer *srv)
 {
 	if (srv->useTls)
 	{
@@ -108,7 +110,7 @@ static void	applyTls(CURL *curl, const MailServer *srv)
 	}
 }
 
-/*	*	*	SMTP send	*	*	*	*	*/
+/* SMTP send */
 
 typedef struct
 {
@@ -117,7 +119,7 @@ typedef struct
 	size_t	    off;
 } Upload;
 
-static size_t	readCb(char *buffer, size_t size, size_t nitems, void *p)
+static size_t readCb(char *buffer, size_t size, size_t nitems, void *p)
 {
 	Upload *u = (Upload *) p;
 	size_t	room = size * nitems;
@@ -137,17 +139,17 @@ static size_t	readCb(char *buffer, size_t size, size_t nitems, void *p)
 	return n;
 }
 
-int	mailSmtpSend(const MailServer *srv, const char *from, const char *to,
+int mailSmtpSend(const MailServer *srv, const char *from, const char *to,
 		const char *msg, size_t msgLen, char *errbuf, size_t errcap)
 {
-	CURL		*curl;
-	CURLcode	 res;
+	CURL		  *curl;
+	CURLcode	   res;
 	struct curl_slist *rcpts = NULL;
-	char		 url[MAIL_MAX_HOST + 32];
-	char		 fromAddr[MAIL_MAX_ADDR + 4];
-	char		 toAddr[MAIL_MAX_ADDR + 4];
-	char		 curlErr[CURL_ERROR_SIZE];
-	Upload		 up;
+	char		   url[MAIL_MAX_HOST + 32];
+	char		   fromAddr[MAIL_MAX_ADDR + 4];
+	char		   toAddr[MAIL_MAX_ADDR + 4];
+	char		   curlErr[CURL_ERROR_SIZE];
+	Upload		   up;
 
 	curl = curl_easy_init();
 	if (curl == NULL)
@@ -155,8 +157,8 @@ int	mailSmtpSend(const MailServer *srv, const char *from, const char *to,
 		return -1;
 	}
 
-	snprintf(url, sizeof(url), "%s://%s:%d",
-			srv->useSsl ? "smtps" : "smtp", srv->host, srv->port);
+	snprintf(url, sizeof(url), "%s://%s:%d", srv->useSsl ? "smtps" : "smtp",
+			srv->host, srv->port);
 	snprintf(fromAddr, sizeof(fromAddr), "<%s>", from);
 	snprintf(toAddr, sizeof(toAddr), "<%s>", to);
 
@@ -187,7 +189,8 @@ int	mailSmtpSend(const MailServer *srv, const char *from, const char *to,
 		if (errbuf && errcap > 0)
 		{
 			snprintf(errbuf, errcap, "%s",
-				curlErr[0] ? curlErr : curl_easy_strerror(res));
+					curlErr[0] ? curlErr :
+						     curl_easy_strerror(res));
 		}
 
 		return -1;
@@ -196,7 +199,7 @@ int	mailSmtpSend(const MailServer *srv, const char *from, const char *to,
 	return 0;
 }
 
-/*	*	*	POP3 poll	*	*	*	*	*/
+/* POP3 poll */
 
 typedef struct
 {
@@ -205,15 +208,15 @@ typedef struct
 	size_t cap;
 } DBuf;
 
-static size_t	writeCb(char *ptr, size_t size, size_t nmemb, void *p)
+static size_t writeCb(char *ptr, size_t size, size_t nmemb, void *p)
 {
 	DBuf  *b = (DBuf *) p;
 	size_t n = size * nmemb;
 
 	if (b->len + n + 1 > b->cap)
 	{
-		size_t	ncap = b->cap ? b->cap : 4096;
-		char   *np;
+		size_t ncap = b->cap ? b->cap : 4096;
+		char  *np;
 
 		while (ncap < b->len + n + 1)
 		{
@@ -236,7 +239,7 @@ static size_t	writeCb(char *ptr, size_t size, size_t nmemb, void *p)
 	return n;
 }
 
-static void	dbufReset(DBuf *b)
+static void dbufReset(DBuf *b)
 {
 	b->len = 0;
 	if (b->p)
@@ -245,20 +248,20 @@ static void	dbufReset(DBuf *b)
 	}
 }
 
-int	mailPop3Poll(const MailServer *srv, MailMsgCb cb, void *ctx,
-		char *errbuf, size_t errcap)
+int mailPop3Poll(const MailServer *srv, MailMsgCb cb, void *ctx, char *errbuf,
+		size_t errcap)
 {
-	CURL	   *curl;
-	CURLcode	res;
-	char		base[MAIL_MAX_HOST + 32];
-	char		url[MAIL_MAX_HOST + 64];
-	char		curlErr[CURL_ERROR_SIZE];
-	DBuf		buf;
-	char	       *line;
-	char	       *saveptr = NULL;
-	char	       *listing = NULL;
-	int		processed = 0;
-	int		rc = 0;
+	CURL	*curl;
+	CURLcode res;
+	char	 base[MAIL_MAX_HOST + 32];
+	char	 url[MAIL_MAX_HOST + 64];
+	char	 curlErr[CURL_ERROR_SIZE];
+	DBuf	 buf;
+	char	*line;
+	char	*saveptr = NULL;
+	char	*listing = NULL;
+	int	 processed = 0;
+	int	 rc = 0;
 
 	curl = curl_easy_init();
 	if (curl == NULL)
@@ -276,7 +279,7 @@ int	mailPop3Poll(const MailServer *srv, MailMsgCb cb, void *ctx,
 	curl_easy_setopt(curl, CURLOPT_ERRORBUFFER, curlErr);
 	applyTls(curl, srv);
 
-	/*	LIST: enumerate message numbers.			*/
+	/* LIST: enumerate message numbers. */
 
 	curl_easy_setopt(curl, CURLOPT_URL, base);
 	res = curl_easy_perform(curl);
@@ -285,7 +288,8 @@ int	mailPop3Poll(const MailServer *srv, MailMsgCb cb, void *ctx,
 		if (errbuf && errcap > 0)
 		{
 			snprintf(errbuf, errcap, "%s",
-				curlErr[0] ? curlErr : curl_easy_strerror(res));
+					curlErr[0] ? curlErr :
+						     curl_easy_strerror(res));
 		}
 
 		free(buf.p);
@@ -299,21 +303,21 @@ int	mailPop3Poll(const MailServer *srv, MailMsgCb cb, void *ctx,
 			line != NULL && rc == 0;
 			line = strtok_r(NULL, "\r\n", &saveptr))
 	{
-		char	*end;
-		long	n = strtol(line, &end, 10);
-		int	msgnum;
-		int	action;
+		char *end;
+		long  n = strtol(line, &end, 10);
+		int   msgnum;
+		int   action;
 
-		/*	A LIST line is "<number> <size>".		*/
-		if (end == line || (*end != ' ' && *end != '\0') || n <= 0
-				|| n > INT_MAX)
+		/* A LIST line is "<number> <size>". */
+		if (end == line || (*end != ' ' && *end != '\0') || n <= 0 ||
+				n > INT_MAX)
 		{
 			continue;
 		}
 
 		msgnum = (int) n;
 
-		/*	RETR message msgnum.				*/
+		/* RETR message msgnum. */
 
 		dbufReset(&buf);
 		snprintf(url, sizeof(url), "%s%d", base, msgnum);
@@ -322,7 +326,7 @@ int	mailPop3Poll(const MailServer *srv, MailMsgCb cb, void *ctx,
 		res = curl_easy_perform(curl);
 		if (res != CURLE_OK)
 		{
-			continue;	/*	skip this message	*/
+			continue; /* skip this message */
 		}
 
 		action = cb(ctx, buf.p ? buf.p : "", buf.len);
@@ -334,9 +338,9 @@ int	mailPop3Poll(const MailServer *srv, MailMsgCb cb, void *ctx,
 
 		processed++;
 
-		if (action > 0)	/*	delete				*/
+		if (action > 0) /* delete */
 		{
-			char	dele[32];
+			char dele[32];
 
 			snprintf(dele, sizeof(dele), "DELE %d", msgnum);
 			curl_easy_setopt(curl, CURLOPT_URL, base);

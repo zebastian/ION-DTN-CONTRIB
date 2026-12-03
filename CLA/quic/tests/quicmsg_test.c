@@ -1,7 +1,7 @@
 /*
-	quicmsg_test.c:	round-trip unit tests for the QUICCL codec.
-			Built and run via `make check`.
-									*/
+ * quicmsg_test.c: round-trip unit tests for the QUICCL codec.
+ * Built and run via `make check`.
+ */
 
 #include <assert.h>
 #include <string.h>
@@ -36,7 +36,7 @@ static void test_sess_init(void)
 	assert(memcmp(out.nodeId, nodeId, out.nodeIdLen) == 0);
 	assert(out.sessExtLen == 0);
 
-	/*	A truncated buffer must report "need more" (0).		*/
+	/* A truncated buffer must report "need more" (0). */
 	assert(quicMsgDecodeSessInit(buf, n - 1, &out) == 0);
 }
 
@@ -67,8 +67,10 @@ static void test_xfer_segment(void)
 	assert(out.bundleLength == 4096);
 	assert(out.serviceMode == QMSG_SVC_RELIABLE);
 
-	/*	Without START the 4-octet Transfer Extension Items Length
-	 *	field is omitted, so the header is 4 octets shorter.	*/
+	/*
+	 * Without START the 4-octet Transfer Extension Items Length
+	 * field is omitted, so the header is 4 octets shorter.
+	 */
 	in.flags = QMSG_FLAG_END;
 	assert(quicMsgEncodeXferSegmentHdr(buf, sizeof(buf), &in) == n - 4);
 }
@@ -100,8 +102,8 @@ static void test_small_messages(void)
 
 	n = quicMsgEncodeXferRefuse(buf, sizeof(buf), &refIn);
 	assert(n > 0 && quicMsgDecodeXferRefuse(buf, n, &refOut) == n);
-	assert(refOut.reason == QMSG_REFUSE_NO_RESOURCES
-			&& refOut.transferId == 42);
+	assert(refOut.reason == QMSG_REFUSE_NO_RESOURCES &&
+			refOut.transferId == 42);
 
 	n = quicMsgEncodeKeepalive(buf, sizeof(buf));
 	assert(n == 1 && quicMsgType(buf, n) == QMSG_KEEPALIVE);
@@ -121,8 +123,10 @@ static void test_wrong_type(void)
 {
 	QuicXferAck out;
 
-	/*	A complete message of the wrong type is malformed (-1), not
-	 *	"need more".						*/
+	/*
+	 * A complete message of the wrong type is malformed (-1), not
+	 * "need more".
+	 */
 	assert(quicMsgEncodeKeepalive(buf, sizeof(buf)) == 1);
 	assert(quicMsgDecodeXferAck(buf, 1, &out) == -1);
 }

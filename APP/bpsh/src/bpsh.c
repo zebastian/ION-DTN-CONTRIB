@@ -13,12 +13,15 @@
  * remote shell's working directory in the prompt.
  */
 
-#include "platform.h"		/*	First: ION's feature-test macros.	*/
+// clang-format off
+#include "platform.h" /* First: ION's feature-test macros. */
+// clang-format on
+
 #include <bp.h>
-#include <pthread.h>
-#include <unistd.h>
 #include <poll.h>
+#include <pthread.h>
 #include <termios.h>
+#include <unistd.h>
 #include "bpsh_proto.h"
 
 #define BPSH_LINE_BUFSIZE (8 * 1024)
@@ -27,29 +30,33 @@
 #define BPSH_CWD_MAX	  4096
 #define BPSH_HIST_MAX	  1000
 
-static BpSAP	       sap;
-static char	      *ownEid;
-static char	      *remoteEid;
-static char	      *authSecret;	/* shared secret sent in INIT, or NULL */
-static char	       currentCwd[BPSH_CWD_MAX]; /* shell cwd from CWD frames */
-static uvast	       sessionId;
-static uvast	       sendSeq = 0;
-static int	       running = 1;
+static BpSAP sap;
+static char *ownEid;
+static char *remoteEid;
+static char *authSecret;	       /* shared secret sent in INIT, or NULL */
+static char  currentCwd[BPSH_CWD_MAX]; /* shell cwd from CWD frames */
+static uvast sessionId;
+static uvast sendSeq = 0;
+static int   running = 1;
 
-/*	running is cleared by the signal handler, and by the main thread
- *	when the remote command has exited, while the stdin forwarder
- *	thread reads it - so every access is a relaxed atomic one.  The
- *	reader acts on a whole poll timeout rather than on the instant of
- *	the write, so ordering beyond atomicity buys nothing here.	*/
+/*
+ * running is cleared by the signal handler, and by the main thread
+ * when the remote command has exited, while the stdin forwarder
+ * thread reads it - so every access is a relaxed atomic one.  The
+ * reader acts on a whole poll timeout rather than on the instant of
+ * the write, so ordering beyond atomicity buys nothing here.
+ */
 
-#define BPSH_RUNNING()	__atomic_load_n(&running, __ATOMIC_RELAXED)
-#define BPSH_STOP()	__atomic_store_n(&running, 0, __ATOMIC_RELAXED)
+#define BPSH_RUNNING() __atomic_load_n(&running, __ATOMIC_RELAXED)
+#define BPSH_STOP()    __atomic_store_n(&running, 0, __ATOMIC_RELAXED)
 
 static pthread_mutex_t sendMutex = PTHREAD_MUTEX_INITIALIZER;
 
-/*	Frame received from the wire, decoded, and held until the
- *	session's next-expected seq matches.  Bytes are owned by the
- *	struct (frame.payload aliases into them).			*/
+/*
+ * Frame received from the wire, decoded, and held until the
+ * session's next-expected seq matches.  Bytes are owned by the
+ * struct (frame.payload aliases into them).
+ */
 typedef struct PendingFrame
 {
 	BpshFrame	     frame;
@@ -61,26 +68,30 @@ typedef struct PendingFrame
 static PendingFrame *pendingHead = NULL;
 static uvast	     nextRecvSeq = 0;
 
-/*	In-memory command history (oldest first), for up/down recall and
- *	the "history" builtin.						*/
-static char	   **history;
-static int	     historyCount;
-static int	     historyCap;
+/*
+ * In-memory command history (oldest first), for up/down recall and
+ * the "history" builtin.
+ */
+static char **history;
+static int    historyCount;
+static int    historyCap;
 
-/*	If the local ION node is torn down (e.g. its shared memory is
- *	removed) while bpsh is running, the next bp_send/SDR call faults
- *	on detached shared memory.  Convert that into a clean exit with a
- *	clear message rather than a bare "Segmentation fault".  Uses only
- *	async-signal-safe calls.					*/
+/*
+ * If the local ION node is torn down (e.g. its shared memory is
+ * removed) while bpsh is running, the next bp_send/SDR call faults
+ * on detached shared memory.  Convert that into a clean exit with a
+ * clear message rather than a bare "Segmentation fault".  Uses only
+ * async-signal-safe calls.
+ */
 static void handleFault(int signum)
 {
 	static const char msg[] = "\nbpsh: lost the local ION node "
-			"(memory fault); exiting.\n";
+				  "(memory fault); exiting.\n";
 
 	(void) signum;
 	if (write(STDERR_FILENO, msg, sizeof msg - 1) < 0)
 	{
-		/*	Nothing useful to do if even this fails.	*/
+		/* Nothing useful to do if even this fails. */
 	}
 
 	_exit(1);
@@ -96,9 +107,11 @@ static void handleQuit(int signum)
 	}
 }
 
-/*	Build a frame for our session and ship it.  The send mutex makes
- *	seq assignment atomic with the send so the REPL thread and the
- *	one-shot stdin forwarder can't interleave their outbound frames.	*/
+/*
+ * Build a frame for our session and ship it.  The send mutex makes
+ * seq assignment atomic with the send so the REPL thread and the
+ * one-shot stdin forwarder can't interleave their outbound frames.
+ */
 static int sendTyped(BpshMsgType type, unsigned char *payload, size_t len)
 {
 	BpshFrame out;
@@ -120,14 +133,16 @@ static int sendTyped(BpshMsgType type, unsigned char *payload, size_t len)
 
 static int sendInit(int wantStdin)
 {
-	unsigned char	stackBuf[256];
-	unsigned char  *buf = stackBuf;
-	size_t		secretLen = authSecret ? strlen(authSecret) : 0;
-	size_t		len;
-	int		rc;
+	unsigned char  stackBuf[256];
+	unsigned char *buf = stackBuf;
+	size_t	       secretLen = authSecret ? strlen(authSecret) : 0;
+	size_t	       len;
+	int	       rc;
 
-	/*	INIT payload: flags byte (bit0 = wantStdin) then the optional
-	 *	password.  Omit it entirely when neither is set.	*/
+	/*
+	 * INIT payload: flags byte (bit0 = wantStdin) then the optional
+	 * password.  Omit it entirely when neither is set.
+	 */
 	if (secretLen == 0 && !wantStdin)
 	{
 		return sendTyped(BpshMsgInit, NULL, 0);
@@ -193,9 +208,11 @@ static void freePending(PendingFrame *p)
 	MRELEASE(p);
 }
 
-/*	Receive one bundle (blocking), decode it, and return a heap
- *	PendingFrame whose .bytes buffer owns the raw bundle bytes.
- *	Returns NULL on interrupt or fatal error.			*/
+/*
+ * Receive one bundle (blocking), decode it, and return a heap
+ * PendingFrame whose .bytes buffer owns the raw bundle bytes.
+ * Returns NULL on interrupt or fatal error.
+ */
 static PendingFrame *recvOnePending(void)
 {
 	while (BPSH_RUNNING())
@@ -245,10 +262,12 @@ static PendingFrame *recvOnePending(void)
 	return NULL;
 }
 
-/*	Pull the next ordered frame for our session.  ERROR frames
- *	bypass ordering and are returned immediately.  Frames for other
- *	sessions are dropped.  Returns NULL on interrupt / shutdown.
- *	Caller must freePending() the result.				*/
+/*
+ * Pull the next ordered frame for our session.  ERROR frames
+ * bypass ordering and are returned immediately.  Frames for other
+ * sessions are dropped.  Returns NULL on interrupt / shutdown.
+ * Caller must freePending() the result.
+ */
 static PendingFrame *recvOrderedFrame(void)
 {
 	while (BPSH_RUNNING())
@@ -256,8 +275,8 @@ static PendingFrame *recvOrderedFrame(void)
 		PendingFrame  *p;
 		PendingFrame **link;
 
-		if (pendingHead != NULL
-				&& pendingHead->frame.seqNum == nextRecvSeq)
+		if (pendingHead != NULL &&
+				pendingHead->frame.seqNum == nextRecvSeq)
 		{
 			p = pendingHead;
 			pendingHead = p->next;
@@ -280,13 +299,13 @@ static PendingFrame *recvOrderedFrame(void)
 
 		if (p->frame.msgType == BpshMsgError)
 		{
-			/*	Out-of-band: deliver immediately.	*/
+			/* Out-of-band: deliver immediately. */
 			return p;
 		}
 
 		if (p->frame.seqNum < nextRecvSeq)
 		{
-			/*	Stale duplicate.			*/
+			/* Stale duplicate. */
 			freePending(p);
 			continue;
 		}
@@ -297,7 +316,7 @@ static PendingFrame *recvOrderedFrame(void)
 			return p;
 		}
 
-		/*	Future seq: insert into sorted pending list.	*/
+		/* Future seq: insert into sorted pending list. */
 		link = &pendingHead;
 		while (*link != NULL && (*link)->frame.seqNum < p->frame.seqNum)
 		{
@@ -306,7 +325,7 @@ static PendingFrame *recvOrderedFrame(void)
 
 		if (*link != NULL && (*link)->frame.seqNum == p->frame.seqNum)
 		{
-			/*	Already buffered.			*/
+			/* Already buffered. */
 			freePending(p);
 			continue;
 		}
@@ -318,7 +337,7 @@ static PendingFrame *recvOrderedFrame(void)
 	return NULL;
 }
 
-/*	Copy a CWD frame's payload into currentCwd, truncating safely.	*/
+/* Copy a CWD frame's payload into currentCwd, truncating safely. */
 static void storeCwd(const unsigned char *payload, size_t len)
 {
 	if (len >= sizeof currentCwd)
@@ -330,7 +349,7 @@ static void storeCwd(const unsigned char *payload, size_t len)
 	currentCwd[len] = '\0';
 }
 
-/*	Wait for INIT_ACK matching our sessionId.  Returns 0 on success.	*/
+/* Wait for INIT_ACK matching our sessionId.  Returns 0 on success. */
 static int awaitInitAck(void)
 {
 	while (BPSH_RUNNING())
@@ -370,8 +389,10 @@ static int awaitInitAck(void)
 	return -1;
 }
 
-/*	Consume frames in seq order, writing STDOUT / STDERR chunks to
- *	their respective streams as they arrive, until EXIT.		*/
+/*
+ * Consume frames in seq order, writing STDOUT / STDERR chunks to
+ * their respective streams as they arrive, until EXIT.
+ */
 static int awaitCommandResult(int *exitCode, BpshExitCause *cause)
 {
 	while (BPSH_RUNNING())
@@ -424,9 +445,11 @@ static int awaitCommandResult(int *exitCode, BpshExitCause *cause)
 	return -1;
 }
 
-/*	Decide whether to colour the prompt.  Honours NO_COLOR
- *	(https://no-color.org/) and skips when TERM is unset / "dumb".
- *	Stdout is checked because that's where the prompt is written.	*/
+/*
+ * Decide whether to colour the prompt.  Honours NO_COLOR
+ * (https://no-color.org/) and skips when TERM is unset / "dumb".
+ * Stdout is checked because that's where the prompt is written.
+ */
 static int wantColorPrompt(void)
 {
 	const char *term;
@@ -450,14 +473,15 @@ static int wantColorPrompt(void)
 	return 1;
 }
 
-/*	Append a command to the history, dropping the oldest entry past
- *	BPSH_HIST_MAX and skipping immediate duplicates.		*/
+/*
+ * Append a command to the history, dropping the oldest entry past
+ * BPSH_HIST_MAX and skipping immediate duplicates.
+ */
 static void historyAdd(const char *line)
 {
 	char *copy;
 
-	if (historyCount > 0
-			&& strcmp(history[historyCount - 1], line) == 0)
+	if (historyCount > 0 && strcmp(history[historyCount - 1], line) == 0)
 	{
 		return;
 	}
@@ -480,8 +504,8 @@ static void historyAdd(const char *line)
 
 	if (historyCount == historyCap)
 	{
-		int	newCap = historyCap == 0 ? 64 : historyCap * 2;
-		char  **bigger = MTAKE(newCap * sizeof(char *));
+		int    newCap = historyCap == 0 ? 64 : historyCap * 2;
+		char **bigger = MTAKE(newCap * sizeof(char *));
 
 		if (bigger == NULL)
 		{
@@ -491,8 +515,7 @@ static void historyAdd(const char *line)
 
 		if (history != NULL)
 		{
-			memcpy(bigger, history,
-					historyCount * sizeof(char *));
+			memcpy(bigger, history, historyCount * sizeof(char *));
 			MRELEASE(history);
 		}
 
@@ -503,7 +526,7 @@ static void historyAdd(const char *line)
 	history[historyCount++] = copy;
 }
 
-/*	Print the command history, numbered, like a shell's "history".	*/
+/* Print the command history, numbered, like a shell's "history". */
 static void historyPrint(void)
 {
 	int i;
@@ -516,8 +539,10 @@ static void historyPrint(void)
 	fflush(stdout);
 }
 
-/*	Give the history back: it is in ION's working memory, which
- *	outlives this process.						*/
+/*
+ * Give the history back: it is in ION's working memory, which
+ * outlives this process.
+ */
 static void historyFree(void)
 {
 	while (historyCount > 0)
@@ -534,7 +559,7 @@ static void historyFree(void)
 	historyCap = 0;
 }
 
-/*	Replace the edit buffer with src (cursor to end).		*/
+/* Replace the edit buffer with src (cursor to end). */
 static void loadLine(char *buf, size_t size, size_t *len, size_t *pos,
 		const char *src)
 {
@@ -551,12 +576,13 @@ static void loadLine(char *buf, size_t size, size_t *len, size_t *pos,
 	*pos = n;
 }
 
-/*	Repaint the prompt and current line, then park the cursor at the
- *	editing position.  The whole line is reprinted from column 0 so a
- *	coloured prompt and any post-cursor text stay correct; this assumes
- *	the line doesn't wrap, which is fine for typical command lengths.*/
-static void redrawLine(const char *prompt, const char *buf, size_t len,
-		size_t pos)
+/*
+ * Repaint the prompt and current line, then park the cursor at the
+ * editing position.  The whole line is reprinted from column 0 so a
+ * coloured prompt and any post-cursor text stay correct; this assumes
+ * the line doesn't wrap, which is fine for typical command lengths.
+ */
+static void redrawLine(const char *prompt, const char *buf, size_t len, size_t pos)
 {
 	printf("\r%s%.*s\033[K", prompt, (int) len, buf);
 	if (pos < len)
@@ -567,13 +593,15 @@ static void redrawLine(const char *prompt, const char *buf, size_t len,
 	fflush(stdout);
 }
 
-/*	Read one line from a TTY with minimal in-line editing: printable
- *	bytes insert at the cursor, Backspace deletes, Left/Right (and
- *	Home/End) move within the line, and arrow Up/Down -- plus any other
- *	escape sequence -- are swallowed rather than echoed as text.  The
- *	prompt is drawn here.  On Enter the line (without the newline) is
- *	stored in buf and 0 is returned; -1 is returned on end-of-input
- *	(Ctrl+D on an empty line) or interrupt (Ctrl+C).		*/
+/*
+ * Read one line from a TTY with minimal in-line editing: printable
+ * bytes insert at the cursor, Backspace deletes, Left/Right (and
+ * Home/End) move within the line, and arrow Up/Down -- plus any other
+ * escape sequence -- are swallowed rather than echoed as text.  The
+ * prompt is drawn here.  On Enter the line (without the newline) is
+ * stored in buf and 0 is returned; -1 is returned on end-of-input
+ * (Ctrl+D on an empty line) or interrupt (Ctrl+C).
+ */
 static int readLineRaw(char *buf, size_t size, const char *prompt)
 {
 	struct termios orig;
@@ -581,22 +609,24 @@ static int readLineRaw(char *buf, size_t size, const char *prompt)
 	size_t	       len = 0;
 	size_t	       pos = 0;
 	int	       ret = 0;
-	int	       hpos = historyCount;	/* == count means the new line	*/
-	char	       saved[BPSH_LINE_BUFSIZE];	/* in-progress line stash	*/
+	int	       hpos = historyCount; /* == count means the new line */
+	char	       saved[BPSH_LINE_BUFSIZE]; /* in-progress line stash */
 
 	saved[0] = '\0';
 
 	if (tcgetattr(STDIN_FILENO, &orig) < 0)
 	{
-		/*	Not a real TTY after all: fall back to fgets.	*/
+		/* Not a real TTY after all: fall back to fgets. */
 		printf("%s", prompt);
 		fflush(stdout);
 		return fgets(buf, (int) size, stdin) == NULL ? -1 : 0;
 	}
 
 	raw = orig;
-	/*	Character-at-a-time, no echo; keep ISIG so Ctrl+C still
-	 *	raises SIGINT and unwinds the session as before.	*/
+	/*
+	 * Character-at-a-time, no echo; keep ISIG so Ctrl+C still
+	 * raises SIGINT and unwinds the session as before.
+	 */
 	raw.c_lflag &= ~(ICANON | ECHO);
 	raw.c_cc[VMIN] = 1;
 	raw.c_cc[VTIME] = 0;
@@ -612,11 +642,11 @@ static int readLineRaw(char *buf, size_t size, const char *prompt)
 
 		if (n < 0)
 		{
-			ret = -1;	/*	EINTR (Ctrl+C) or error.	*/
+			ret = -1; /* EINTR (Ctrl+C) or error. */
 			break;
 		}
 
-		if (n == 0)		/*	stdin closed.			*/
+		if (n == 0) /* stdin closed. */
 		{
 			ret = (len == 0) ? -1 : 0;
 			break;
@@ -624,10 +654,10 @@ static int readLineRaw(char *buf, size_t size, const char *prompt)
 
 		if (c == '\r' || c == '\n')
 		{
-			break;		/*	Line complete.			*/
+			break; /* Line complete. */
 		}
 
-		if (c == 4)		/*	Ctrl+D.				*/
+		if (c == 4)    /* Ctrl+D. */
 		{
 			if (len == 0)
 			{
@@ -635,10 +665,10 @@ static int readLineRaw(char *buf, size_t size, const char *prompt)
 				break;
 			}
 
-			continue;	/*	Ignore mid-line.		*/
+			continue;	/* Ignore mid-line. */
 		}
 
-		if (c == 127 || c == 8)	/*	Backspace.			*/
+		if (c == 127 || c == 8) /* Backspace. */
 		{
 			if (pos > 0)
 			{
@@ -652,7 +682,7 @@ static int readLineRaw(char *buf, size_t size, const char *prompt)
 			continue;
 		}
 
-		if (c == 27)		/*	Escape sequence.		*/
+		if (c == 27) /* Escape sequence. */
 		{
 			unsigned char seq0;
 			unsigned char seq1;
@@ -664,7 +694,7 @@ static int readLineRaw(char *buf, size_t size, const char *prompt)
 
 			if (seq0 != '[' && seq0 != 'O')
 			{
-				continue;	/*	Bare ESC / Alt-<key>.	*/
+				continue; /* Bare ESC / Alt-<key>. */
 			}
 
 			if (read(STDIN_FILENO, &seq1, 1) != 1)
@@ -674,15 +704,17 @@ static int readLineRaw(char *buf, size_t size, const char *prompt)
 
 			if (seq1 >= '0' && seq1 <= '9')
 			{
-				/*	Extended seq (Del/Home/End/PgUp...):
-				 *	consume through the final '~'.		*/
+				/*
+				 * Extended seq (Del/Home/End/PgUp...):
+				 * consume through the final '~'.
+				 */
 				unsigned char t;
 				while (read(STDIN_FILENO, &t, 1) == 1 && t != '~')
 				{
 					;
 				}
 
-				if (seq1 == '3')			/* Delete */
+				if (seq1 == '3') /* Delete */
 				{
 					if (pos < len)
 					{
@@ -693,12 +725,12 @@ static int readLineRaw(char *buf, size_t size, const char *prompt)
 						redrawLine(prompt, buf, len, pos);
 					}
 				}
-				else if (seq1 == '1' || seq1 == '7')	/* Home	*/
+				else if (seq1 == '1' || seq1 == '7') /* Home */
 				{
 					pos = 0;
 					redrawLine(prompt, buf, len, pos);
 				}
-				else if (seq1 == '4' || seq1 == '8')	/* End	*/
+				else if (seq1 == '4' || seq1 == '8') /* End */
 				{
 					pos = len;
 					redrawLine(prompt, buf, len, pos);
@@ -709,7 +741,7 @@ static int readLineRaw(char *buf, size_t size, const char *prompt)
 
 			switch (seq1)
 			{
-			case 'C':		/*	Right arrow.		*/
+			case 'C': /* Right arrow. */
 				if (pos < len)
 				{
 					pos++;
@@ -718,7 +750,7 @@ static int readLineRaw(char *buf, size_t size, const char *prompt)
 
 				break;
 
-			case 'D':		/*	Left arrow.		*/
+			case 'D': /* Left arrow. */
 				if (pos > 0)
 				{
 					pos--;
@@ -727,23 +759,25 @@ static int readLineRaw(char *buf, size_t size, const char *prompt)
 
 				break;
 
-			case 'H':		/*	Home.			*/
+			case 'H': /* Home. */
 				pos = 0;
 				redrawLine(prompt, buf, len, pos);
 				break;
 
-			case 'F':		/*	End.			*/
+			case 'F': /* End. */
 				pos = len;
 				redrawLine(prompt, buf, len, pos);
 				break;
 
-			case 'A':		/*	Up: older history.	*/
+			case 'A': /* Up: older history. */
 				if (hpos > 0)
 				{
 					if (hpos == historyCount)
 					{
-						/*	Stash the in-progress
-						 *	line to restore later.	*/
+						/*
+						 * Stash the in-progress
+						 * line to restore later.
+						 */
 						memcpy(saved, buf, len);
 						saved[len] = '\0';
 					}
@@ -756,32 +790,32 @@ static int readLineRaw(char *buf, size_t size, const char *prompt)
 
 				break;
 
-			case 'B':		/*	Down: newer history.	*/
+			case 'B': /* Down: newer history. */
 				if (hpos < historyCount)
 				{
 					hpos++;
 					loadLine(buf, size, &len, &pos,
 							hpos == historyCount ?
-								saved :
-								history[hpos]);
+									saved :
+									history[hpos]);
 					redrawLine(prompt, buf, len, pos);
 				}
 
 				break;
 
-			default:		/*	Other CSI: ignore.	*/
+			default: /* Other CSI: ignore. */
 				break;
 			}
 
 			continue;
 		}
 
-		if (c < 32)		/*	Other control bytes: ignore.	*/
+		if (c < 32) /* Other control bytes: ignore. */
 		{
 			continue;
 		}
 
-		/*	Printable byte: insert at the cursor.			*/
+		/* Printable byte: insert at the cursor. */
 		if (len + 1 < size)
 		{
 			memmove(buf + pos + 1, buf + pos, len - pos);
@@ -800,17 +834,21 @@ static int readLineRaw(char *buf, size_t size, const char *prompt)
 	return BPSH_RUNNING() ? ret : -1;
 }
 
-/*	Compose the REPL prompt: bpsh#<local>@<remote>, with the shell's
- *	cwd appended ":<cwd>" once known -- the way a normal shell shows
- *	the working directory.  Coloured when the terminal supports it.	*/
+/*
+ * Compose the REPL prompt: bpsh#<local>@<remote>, with the shell's
+ * cwd appended ":<cwd>" once known -- the way a normal shell shows
+ * the working directory.  Coloured when the terminal supports it.
+ */
 static void buildPrompt(char *out, size_t size, int color)
 {
 	const char *cwd = currentCwd[0] != '\0' ? currentCwd : NULL;
 
 	if (color)
 	{
-		/*	bright-cyan "bpsh#", green local EID, default "@",
-		 *	bright-blue remote EID, yellow cwd.		*/
+		/*
+		 * bright-cyan "bpsh#", green local EID, default "@",
+		 * bright-blue remote EID, yellow cwd.
+		 */
 		if (cwd)
 		{
 			isprintf(out, (int) size,
@@ -853,8 +891,10 @@ static int repl(void)
 
 		if (isTty)
 		{
-			/*	Raw-mode editor: arrow keys navigate / are
-			 *	swallowed instead of being typed.		*/
+			/*
+			 * Raw-mode editor: arrow keys navigate / are
+			 * swallowed instead of being typed.
+			 */
 			if (readLineRaw(line, sizeof line, prompt) < 0)
 			{
 				break;
@@ -862,7 +902,7 @@ static int repl(void)
 		}
 		else if (fgets(line, sizeof(line), stdin) == NULL)
 		{
-			break;		/*	End of piped stdin.		*/
+			break; /* End of piped stdin. */
 		}
 
 		len = strlen(line);
@@ -879,8 +919,10 @@ static int repl(void)
 		line[len] = '\0';
 		historyAdd(line);
 
-		/*	"history" is a client-side builtin: list the locally
-		 *	kept command history instead of running it remotely.	*/
+		/*
+		 * "history" is a client-side builtin: list the locally
+		 * kept command history instead of running it remotely.
+		 */
 		if (strcmp(line, "history") == 0)
 		{
 			historyPrint();
@@ -920,9 +962,11 @@ static int repl(void)
 	return 0;
 }
 
-/*	Forward bpsh's own stdin to the remote command via STDIN_CHUNK
- *	bundles, then send STDIN_EOF.  Used only in one-shot mode (-c)
- *	when stdin is not a TTY.					*/
+/*
+ * Forward bpsh's own stdin to the remote command via STDIN_CHUNK
+ * bundles, then send STDIN_EOF.  Used only in one-shot mode (-c)
+ * when stdin is not a TTY.
+ */
 static void *stdinForwarder(void *arg)
 {
 	unsigned char buf[BPSH_STDIN_CHUNK];
@@ -932,18 +976,20 @@ static void *stdinForwarder(void *arg)
 	while (BPSH_RUNNING())
 	{
 		struct pollfd pfd;
-		ssize_t       n;
-		int           pr;
+		ssize_t	      n;
+		int	      pr;
 
-		/*	Poll with a short timeout rather than blocking in
-		 *	read(), so that when the remote command exits the
-		 *	main thread can clear `running` and we notice it and
-		 *	stop, instead of blocking until our stdin is closed.	*/
+		/*
+		 * Poll with a short timeout rather than blocking in
+		 * read(), so that when the remote command exits the
+		 * main thread can clear `running` and we notice it and
+		 * stop, instead of blocking until our stdin is closed.
+		 */
 		pfd.fd = STDIN_FILENO;
 		pfd.events = POLLIN;
 		pfd.revents = 0;
 		pr = poll(&pfd, 1, 200);
-		if (pr == 0)		/*	Timeout: re-check running.	*/
+		if (pr == 0) /* Timeout: re-check running. */
 		{
 			continue;
 		}
@@ -1028,9 +1074,8 @@ int main(int argc, char **argv)
 			authSecret = bpsh_load_secret(optarg);
 			if (authSecret == NULL)
 			{
-				fprintf(stderr,
-					"bpsh: can't read secret file '%s'\n",
-					optarg);
+				fprintf(stderr, "bpsh: can't read secret file '%s'\n",
+						optarg);
 				return 1;
 			}
 
@@ -1046,7 +1091,7 @@ int main(int argc, char **argv)
 		authSecret = getenv("BPSH_SECRET");
 	}
 
-	/*	Backward-compatible positional fallback.		*/
+	/* Backward-compatible positional fallback. */
 	if (ownEid == NULL && remoteEid == NULL && argc - optind >= 2)
 	{
 		ownEid = argv[optind];
@@ -1072,10 +1117,12 @@ int main(int argc, char **argv)
 		return 1;
 	}
 
-	/*	Register SIGINT without SA_RESTART so that fgets in the
-	 *	REPL returns EINTR on Ctrl+C and the loop exits cleanly.
-	 *	signal() on glibc keeps SA_RESTART set, which would
-	 *	silently swallow Ctrl+C at the prompt.			*/
+	/*
+	 * Register SIGINT without SA_RESTART so that fgets in the
+	 * REPL returns EINTR on Ctrl+C and the loop exits cleanly.
+	 * signal() on glibc keeps SA_RESTART set, which would
+	 * silently swallow Ctrl+C at the prompt.
+	 */
 	{
 		struct sigaction sa;
 
@@ -1085,9 +1132,11 @@ int main(int argc, char **argv)
 		sa.sa_flags = 0;
 		sigaction(SIGINT, &sa, NULL);
 
-		/*	Now that we're attached to ION, a memory fault is
-		 *	most likely the node being torn down underneath us;
-		 *	report it cleanly instead of dumping core.	*/
+		/*
+		 * Now that we're attached to ION, a memory fault is
+		 * most likely the node being torn down underneath us;
+		 * report it cleanly instead of dumping core.
+		 */
 		sa.sa_handler = handleFault;
 		sigaction(SIGSEGV, &sa, NULL);
 		sigaction(SIGBUS, &sa, NULL);
@@ -1096,7 +1145,7 @@ int main(int argc, char **argv)
 	srand((unsigned int) (getpid() ^ time(NULL)));
 	sessionId = ((uvast) rand() << 32) | (uvast) rand();
 
-	/*	One-shot with non-TTY stdin = stdin forwarding mode.	*/
+	/* One-shot with non-TTY stdin = stdin forwarding mode. */
 	wantStdin = (cmd != NULL && !isatty(STDIN_FILENO));
 
 	if (sendInit(wantStdin) < 0)
@@ -1117,8 +1166,10 @@ int main(int argc, char **argv)
 
 	if (cmd != NULL)
 	{
-		/*	One-shot: send REQ, optionally start stdin
-		 *	forwarder, await result, exit with rc.		*/
+		/*
+		 * One-shot: send REQ, optionally start stdin
+		 * forwarder, await result, exit with rc.
+		 */
 		char *cmdCopy = MTAKE(strlen(cmd) + 1);
 
 		if (cmdCopy == NULL)
@@ -1141,8 +1192,8 @@ int main(int argc, char **argv)
 
 		if (wantStdin)
 		{
-			if (pthread_begin(&forwarder, NULL, stdinForwarder, NULL)
-					!= 0)
+			if (pthread_begin(&forwarder, NULL, stdinForwarder,
+					    NULL) != 0)
 			{
 				fprintf(stderr, "bpsh: stdin forwarder thread failed\n");
 				exitCode = 1;
@@ -1159,9 +1210,11 @@ int main(int argc, char **argv)
 
 		if (forwarderStarted)
 		{
-			/*	The remote command has exited; stop forwarding
-			 *	stdin so we don't block waiting for our stdin
-			 *	to be closed.				*/
+			/*
+			 * The remote command has exited; stop forwarding
+			 * stdin so we don't block waiting for our stdin
+			 * to be closed.
+			 */
 			BPSH_STOP();
 			pthread_join(forwarder, NULL);
 		}

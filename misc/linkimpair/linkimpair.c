@@ -1,30 +1,30 @@
 /*
- *	linkimpair.c - NFQUEUE link impairment daemon for ION-DTN benchmarks.
+ * linkimpair.c - NFQUEUE link impairment daemon for ION-DTN benchmarks.
  *
- *	Holds packets that iptables has queued to NFQUEUE and releases them
- *	one one-way delay later, dropping a configurable share of them on the
- *	way.  That turns a loopback (or any) link into one with the round-trip
- *	time and loss rate a deployment would actually see, which is what a
- *	convergence layer's retransmission, flow control and congestion
- *	control behaviour depends on.
+ * Holds packets that iptables has queued to NFQUEUE and releases them
+ * one one-way delay later, dropping a configurable share of them on the
+ * way.  That turns a loopback (or any) link into one with the round-trip
+ * time and loss rate a deployment would actually see, which is what a
+ * convergence layer's retransmission, flow control and congestion
+ * control behaviour depends on.
  *
- *	The delay is one-way: impairing both directions of a link (the usual
- *	iptables rule pair) makes the round-trip time twice -d.
+ * The delay is one-way: impairing both directions of a link (the usual
+ * iptables rule pair) makes the round-trip time twice -d.
  *
- *	Packets are released in the order they arrived, so jitter spreads
- *	arrival times without reordering; a reordering link is a different
- *	experiment and is deliberately not simulated here.
+ * Packets are released in the order they arrived, so jitter spreads
+ * arrival times without reordering; a reordering link is a different
+ * experiment and is deliberately not simulated here.
  *
- *	Modelled on owlt_delay.c from the ION-DTN simulator, which delays per
- *	destination to model light time; this one impairs whatever the queue
- *	is fed and adds loss, for benchmarking rather than for simulation.
+ * Modelled on owlt_delay.c from the ION-DTN simulator, which delays per
+ * destination to model light time; this one impairs whatever the queue
+ * is fed and adds loss, for benchmarking rather than for simulation.
  *
- *	Needs CAP_NET_ADMIN (run as root), and an iptables rule feeding the
- *	queue; see impair-link.
+ * Needs CAP_NET_ADMIN (run as root), and an iptables rule feeding the
+ * queue; see impair-link.
  *
- *	Usage:
- *	  linkimpair [-q queue] [-d delay_ms] [-j jitter_ms] [-l loss_pct]
- *		     [-s seed] [-v]
+ * Usage:
+ *   linkimpair [-q queue] [-d delay_ms] [-j jitter_ms] [-l loss_pct]
+ *              [-s seed] [-v]
  */
 
 #include <arpa/inet.h>
@@ -40,11 +40,12 @@
 #include <time.h>
 #include <unistd.h>
 
-#define PKT_BUF_SIZE  (64 * 1024)
+#define PKT_BUF_SIZE   (64 * 1024)
 #define NL_RCVBUF_SIZE (4 * 1024 * 1024)
 
-/*	One packet held until its delivery deadline.			*/
-struct pending {
+/* One packet held until its delivery deadline. */
+struct pending
+{
 	uint32_t	id;
 	struct timespec due;
 	struct pending *next;
@@ -78,7 +79,8 @@ static void nowMonotonic(struct timespec *ts)
 
 static int isDue(const struct timespec *due, const struct timespec *now)
 {
-	if (due->tv_sec != now->tv_sec) {
+	if (due->tv_sec != now->tv_sec)
+	{
 		return due->tv_sec < now->tv_sec;
 	}
 
@@ -89,35 +91,40 @@ static void addMillis(struct timespec *ts, long ms)
 {
 	ts->tv_sec += ms / 1000;
 	ts->tv_nsec += (ms % 1000) * 1000000L;
-	if (ts->tv_nsec >= 1000000000L) {
+	if (ts->tv_nsec >= 1000000000L)
+	{
 		ts->tv_sec += 1;
 		ts->tv_nsec -= 1000000000L;
 	}
 }
 
-/*	Milliseconds until the head of the queue is due, for the poll timeout;
- *	-1 (wait indefinitely) when nothing is held.			*/
+/*
+ * Milliseconds until the head of the queue is due, for the poll timeout;
+ * -1 (wait indefinitely) when nothing is held.
+ */
 static int msUntilDue(void)
 {
 	struct timespec now;
 	long		ms;
 
-	if (head == NULL) {
+	if (head == NULL)
+	{
 		return -1;
 	}
 
 	nowMonotonic(&now);
-	ms = (head->due.tv_sec - now.tv_sec) * 1000
-			+ (head->due.tv_nsec - now.tv_nsec) / 1000000L;
+	ms = (head->due.tv_sec - now.tv_sec) * 1000 +
+			(head->due.tv_nsec - now.tv_nsec) / 1000000L;
 	return ms > 0 ? (int) ms : 0;
 }
 
-/*	The delay this packet serves: -d, plus a uniform 0..-j of jitter.  */
+/* The delay this packet serves: -d, plus a uniform 0..-j of jitter. */
 static long packetDelay(void)
 {
 	long ms = delayMs;
 
-	if (jitterMs > 0) {
+	if (jitterMs > 0)
+	{
 		ms += random() % (jitterMs + 1);
 	}
 
@@ -136,27 +143,33 @@ static int queueCb(struct nfq_q_handle *q, struct nfgenmsg *nfmsg,
 	(void) data;
 
 	ph = nfq_get_msg_packet_hdr(nfa);
-	if (ph == NULL) {
+	if (ph == NULL)
+	{
 		return 0;
 	}
 
 	id = ntohl(ph->packet_id);
 
-	if (lossPct > 0 && (random() % 100) < lossPct) {
+	if (lossPct > 0 && (random() % 100) < lossPct)
+	{
 		nDropped++;
 		return nfq_set_verdict(q, id, NF_DROP, 0, NULL);
 	}
 
 	ms = packetDelay();
-	if (ms <= 0) {
+	if (ms <= 0)
+	{
 		nPassed++;
 		return nfq_set_verdict(q, id, NF_ACCEPT, 0, NULL);
 	}
 
 	pkt = malloc(sizeof(struct pending));
-	if (pkt == NULL) {
-		/*	Cannot hold it: pass it rather than lose it to an
-		 *	allocation failure, and say so.			*/
+	if (pkt == NULL)
+	{
+		/*
+		 * Cannot hold it: pass it rather than lose it to an
+		 * allocation failure, and say so.
+		 */
 
 		nPassed++;
 		fprintf(stderr, "linkimpair: out of memory, packet passed\n");
@@ -168,28 +181,33 @@ static int queueCb(struct nfq_q_handle *q, struct nfgenmsg *nfmsg,
 	nowMonotonic(&pkt->due);
 	addMillis(&pkt->due, ms);
 
-	if (tail != NULL) {
+	if (tail != NULL)
+	{
 		tail->next = pkt;
-	} else {
+	}
+	else
+	{
 		head = pkt;
 	}
 
 	tail = pkt;
 	nDelayed++;
-	return 0; /* Verdict comes later, when it falls due.		*/
+	return 0; /* Verdict comes later, when it falls due. */
 }
 
-/*	Release every packet whose deadline has passed, oldest first.	*/
+/* Release every packet whose deadline has passed, oldest first. */
 static void releaseDue(void)
 {
 	struct timespec now;
 
 	nowMonotonic(&now);
-	while (head != NULL && isDue(&head->due, &now)) {
+	while (head != NULL && isDue(&head->due, &now))
+	{
 		struct pending *pkt = head;
 
 		head = pkt->next;
-		if (head == NULL) {
+		if (head == NULL)
+		{
 			tail = NULL;
 		}
 
@@ -198,11 +216,14 @@ static void releaseDue(void)
 	}
 }
 
-/*	Every queued packet must be given a verdict, or the kernel holds it
- *	until the queue overflows, so release what is left on the way out. */
+/*
+ * Every queued packet must be given a verdict, or the kernel holds it
+ * until the queue overflows, so release what is left on the way out.
+ */
 static void releaseAll(void)
 {
-	while (head != NULL) {
+	while (head != NULL)
+	{
 		struct pending *pkt = head;
 
 		head = pkt->next;
@@ -235,26 +256,41 @@ int main(int argc, char **argv)
 	int		   i;
 	char		   buf[PKT_BUF_SIZE] __attribute__((aligned));
 
-	for (i = 1; i < argc; i++) {
-		if (strcmp(argv[i], "-q") == 0 && i + 1 < argc) {
+	for (i = 1; i < argc; i++)
+	{
+		if (strcmp(argv[i], "-q") == 0 && i + 1 < argc)
+		{
 			queueNum = atoi(argv[++i]);
-		} else if (strcmp(argv[i], "-d") == 0 && i + 1 < argc) {
+		}
+		else if (strcmp(argv[i], "-d") == 0 && i + 1 < argc)
+		{
 			delayMs = atol(argv[++i]);
-		} else if (strcmp(argv[i], "-j") == 0 && i + 1 < argc) {
+		}
+		else if (strcmp(argv[i], "-j") == 0 && i + 1 < argc)
+		{
 			jitterMs = atol(argv[++i]);
-		} else if (strcmp(argv[i], "-l") == 0 && i + 1 < argc) {
+		}
+		else if (strcmp(argv[i], "-l") == 0 && i + 1 < argc)
+		{
 			lossPct = atol(argv[++i]);
-		} else if (strcmp(argv[i], "-s") == 0 && i + 1 < argc) {
+		}
+		else if (strcmp(argv[i], "-s") == 0 && i + 1 < argc)
+		{
 			seed = (unsigned int) atoi(argv[++i]);
-		} else if (strcmp(argv[i], "-v") == 0) {
+		}
+		else if (strcmp(argv[i], "-v") == 0)
+		{
 			verbose = 1;
-		} else {
+		}
+		else
+		{
 			usage();
 			return 1;
 		}
 	}
 
-	if (delayMs < 0 || jitterMs < 0 || lossPct < 0 || lossPct > 100) {
+	if (delayMs < 0 || jitterMs < 0 || lossPct < 0 || lossPct > 100)
+	{
 		usage();
 		return 1;
 	}
@@ -264,22 +300,27 @@ int main(int argc, char **argv)
 	signal(SIGINT, sigHandler);
 
 	h = nfq_open();
-	if (h == NULL) {
+	if (h == NULL)
+	{
 		perror("linkimpair: nfq_open (needs CAP_NET_ADMIN)");
 		return 1;
 	}
 
 	qh = nfq_create_queue(h, queueNum, &queueCb, NULL);
-	if (qh == NULL) {
+	if (qh == NULL)
+	{
 		perror("linkimpair: nfq_create_queue");
 		nfq_close(h);
 		return 1;
 	}
 
-	/*	The packet itself is never inspected, only held, so ask the
-	 *	kernel for the metadata alone.				*/
+	/*
+	 * The packet itself is never inspected, only held, so ask the
+	 * kernel for the metadata alone.
+	 */
 
-	if (nfq_set_mode(qh, NFQNL_COPY_META, 0) < 0) {
+	if (nfq_set_mode(qh, NFQNL_COPY_META, 0) < 0)
+	{
 		perror("linkimpair: nfq_set_mode");
 		nfq_destroy_queue(qh);
 		nfq_close(h);
@@ -295,7 +336,8 @@ int main(int argc, char **argv)
 			queueNum, delayMs, jitterMs, lossPct);
 
 	fd = nfq_fd(h);
-	while (running) {
+	while (running)
+	{
 		struct pollfd pfd;
 		int	      rv;
 
@@ -303,27 +345,38 @@ int main(int argc, char **argv)
 		pfd.events = POLLIN;
 		pfd.revents = 0;
 
-		/*	Sleep no longer than the next packet is due, so it
-		 *	leaves on time.					*/
+		/*
+		 * Sleep no longer than the next packet is due, so it
+		 * leaves on time.
+		 */
 
 		rv = poll(&pfd, 1, msUntilDue());
-		if (rv < 0 && errno != EINTR) {
+		if (rv < 0 && errno != EINTR)
+		{
 			perror("linkimpair: poll");
 			break;
 		}
 
-		if (rv > 0 && (pfd.revents & POLLIN)) {
+		if (rv > 0 && (pfd.revents & POLLIN))
+		{
 			int n = recv(fd, buf, sizeof(buf), 0);
 
-			if (n >= 0) {
+			if (n >= 0)
+			{
 				nfq_handle_packet(h, buf, n);
-			} else if (errno == ENOBUFS) {
-				/*	The kernel outran us; packets were
-				 *	lost, which for a loss test merely
-				 *	adds to the loss.		*/
+			}
+			else if (errno == ENOBUFS)
+			{
+				/*
+				 * The kernel outran us; packets were
+				 * lost, which for a loss test merely
+				 * adds to the loss.
+				 */
 
 				fprintf(stderr, "linkimpair: ENOBUFS\n");
-			} else if (errno != EINTR) {
+			}
+			else if (errno != EINTR)
+			{
 				perror("linkimpair: recv");
 				break;
 			}
@@ -334,7 +387,8 @@ int main(int argc, char **argv)
 
 	releaseAll();
 
-	if (verbose) {
+	if (verbose)
+	{
 		fprintf(stderr,
 				"linkimpair: passed %llu, delayed %llu, "
 				"dropped %llu\n",

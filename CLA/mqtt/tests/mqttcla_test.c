@@ -1,43 +1,47 @@
-/*	mqttcla_test.c:	tests of the MQTT CLA's command-line and duct
- *			name handling (src/mqttcla.h).			*/
-
-#include "mqttcla.h"
+/*
+ * mqttcla_test.c: tests of the MQTT CLA's command-line and duct
+ * name handling (src/mqttcla.h).
+ */
 
 #include <stdio.h>
 #include <string.h>
+#include "mqttcla.h"
 
-static int	failures;
+static int failures;
 
-#define CHECK(cond, msg)                                                  \
-	do {                                                              \
-		if (!(cond)) {                                            \
-			printf("FAIL: %s\n", msg);                        \
-			failures++;                                       \
-		}                                                         \
+#define CHECK(cond, msg)                           \
+	do                                         \
+	{                                          \
+		if (!(cond))                       \
+		{                                  \
+			printf("FAIL: %s\n", msg); \
+			failures++;                \
+		}                                  \
 	} while (0)
 
-#define ARGC(a)	((int) (sizeof(a) / sizeof((a)[0])))
+#define ARGC(a) ((int) (sizeof(a) / sizeof((a)[0])))
 
-/*	bpadmin starts a daemon as "<the duct's command> <duct name>",
- *	so the options come first and the duct name last.		*/
+/*
+ * bpadmin starts a daemon as "<the duct's command> <duct name>",
+ * so the options come first and the duct name last.
+ */
 
-static void	testArgs(void)
+static void testArgs(void)
 {
-	MqttClaConfig	cfg;
-	char		*ductOnly[] = { "mqttcli", "broker:1883/node1" };
-	char		*all[] = { "mqttcli", "-u", "user", "-p", "secret",
-				"-c", "ca.crt", "-C", "certs", "-k", "node1.pem",
-				"-K", "keypass", "broker:8883/node1" };
-	char		*tlsOnly[] = { "mqttclo", "-t", "broker:8883/node2" };
-	char		*noValue[] = { "mqttcli", "-c", "broker:8883/node1" };
-	char		*unknown[] = { "mqttcli", "-x", "broker:1883/node1" };
-	char		*ductFirst[] = { "mqttcli", "broker:1883/node1", "-u",
-				"user" };
+	MqttClaConfig cfg;
+	char	     *ductOnly[] = { "mqttcli", "broker:1883/node1" };
+	char *all[] = { "mqttcli", "-u", "user", "-p", "secret", "-c", "ca.crt",
+		"-C", "certs", "-k", "node1.pem", "-K", "keypass",
+		"broker:8883/node1" };
+	char *tlsOnly[] = { "mqttclo", "-t", "broker:8883/node2" };
+	char *noValue[] = { "mqttcli", "-c", "broker:8883/node1" };
+	char *unknown[] = { "mqttcli", "-x", "broker:1883/node1" };
+	char *ductFirst[] = { "mqttcli", "broker:1883/node1", "-u", "user" };
 
 	CHECK(parseMqttArgs(ARGC(ductOnly), ductOnly, &cfg) == 0,
 			"duct name alone");
-	CHECK(cfg.useTls == 0 && cfg.username[0] == '\0'
-			&& cfg.caFile[0] == '\0', "duct name alone: no options");
+	CHECK(cfg.useTls == 0 && cfg.username[0] == '\0' && cfg.caFile[0] == '\0',
+			"duct name alone: no options");
 
 	CHECK(parseMqttArgs(ARGC(all), all, &cfg) == 0,
 			"every option, then the duct name");
@@ -49,27 +53,28 @@ static void	testArgs(void)
 	CHECK(strcmp(cfg.keyPassword, "keypass") == 0, "-K");
 	CHECK(cfg.useTls == 1, "-c, -C and -k imply TLS");
 
-	CHECK(parseMqttArgs(ARGC(tlsOnly), tlsOnly, &cfg) == 0
-			&& cfg.useTls == 1, "-t");
+	CHECK(parseMqttArgs(ARGC(tlsOnly), tlsOnly, &cfg) == 0 && cfg.useTls == 1,
+			"-t");
 
-	/*	The duct name is never taken for an option's value.	*/
+	/* The duct name is never taken for an option's value. */
 
-	CHECK(parseMqttArgs(ARGC(noValue), noValue, &cfg) < 0
-			&& cfg.caFile[0] == '\0', "-c without its value");
-	CHECK(parseMqttArgs(ARGC(unknown), unknown, &cfg) < 0,
-			"unknown option");
+	CHECK(parseMqttArgs(ARGC(noValue), noValue, &cfg) < 0 &&
+					cfg.caFile[0] == '\0',
+			"-c without its value");
+	CHECK(parseMqttArgs(ARGC(unknown), unknown, &cfg) < 0, "unknown option");
 	CHECK(parseMqttArgs(ARGC(ductFirst), ductFirst, &cfg) < 0,
 			"duct name before the options");
 }
 
-static void	testDuctName(void)
+static void testDuctName(void)
 {
-	char	host[MQTT_MAX_HOST_LEN];
-	char	suffix[MQTT_MAX_TOPIC_LEN];
-	int	port = 0;
+	char host[MQTT_MAX_HOST_LEN];
+	char suffix[MQTT_MAX_TOPIC_LEN];
+	int  port = 0;
 
 	CHECK(parseMqttDuctName("broker.example.org:8883/node1", host, &port,
-			suffix) == 0, "duct name");
+			      suffix) == 0,
+			"duct name");
 	CHECK(strcmp(host, "broker.example.org") == 0, "duct name: host");
 	CHECK(port == 8883, "duct name: port");
 	CHECK(strcmp(suffix, "node1") == 0, "duct name: suffix");
@@ -84,23 +89,23 @@ static void	testDuctName(void)
 			"duct name with empty suffix");
 	CHECK(parseMqttDuctName("broker:0/node1", host, &port, suffix) < 0,
 			"port 0");
-	CHECK(parseMqttDuctName("broker:65536/node1", host, &port, suffix)
-			< 0, "port above 65535");
+	CHECK(parseMqttDuctName("broker:65536/node1", host, &port, suffix) < 0,
+			"port above 65535");
 }
 
-static void	testConnection(void)
+static void testConnection(void)
 {
-	char			topic[24];
-	char			uri[64];
-	MqttClaConfig		cfg;
+	char			  topic[24];
+	char			  uri[64];
+	MqttClaConfig		  cfg;
 	MQTTClient_connectOptions conn = MQTTClient_connectOptions_initializer;
-	MQTTClient_SSLOptions	ssl = MQTTClient_SSLOptions_initializer;
-	char			*tls[] = { "mqttclo", "-u", "node1", "-c",
-					"ca.crt", "-k", "node1.pem",
-					"broker:8883/node2" };
+	MQTTClient_SSLOptions	  ssl = MQTTClient_SSLOptions_initializer;
+	char *tls[] = { "mqttclo", "-u", "node1", "-c", "ca.crt", "-k",
+		"node1.pem", "broker:8883/node2" };
 
-	CHECK(buildMqttTopic("node1", topic, sizeof topic) == 0
-			&& strcmp(topic, "ion/bundles/node1") == 0, "topic");
+	CHECK(buildMqttTopic("node1", topic, sizeof topic) == 0 &&
+					strcmp(topic, "ion/bundles/node1") == 0,
+			"topic");
 	CHECK(buildMqttTopic("a-suffix-too-long", topic, sizeof topic) < 0,
 			"topic longer than its buffer");
 
@@ -122,7 +127,7 @@ static void	testConnection(void)
 	CHECK(ssl.enableServerCertAuth == 1, "broker certificate checked");
 }
 
-int	main(void)
+int main(void)
 {
 	testArgs();
 	testDuctName();

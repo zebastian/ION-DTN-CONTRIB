@@ -1,71 +1,76 @@
-/*	quotaclo.c:	quota convergence-layer output daemon.  Shapes the
-			bundles bpclm queues on its outduct by the rules
-			quotaadmin keeps, and moves those that pass,
-			unchanged, onto the target duct named on its
-			command line (see doc/design.md).		*/
+/*
+ * quotaclo.c: quota convergence-layer output daemon.  Shapes the
+ * bundles bpclm queues on its outduct by the rules
+ * quotaadmin keeps, and moves those that pass,
+ * unchanged, onto the target duct named on its
+ * command line (see doc/design.md).
+ */
 
-#include "platform.h"		/*	First: ION's feature-test macros.	*/
-#include "quotacl.h"
+// clang-format off
+#include "platform.h" /* First: ION's feature-test macros. */
+// clang-format on
 
 #include <pthread.h>
 #include <stdio.h>
+#include "quotacl.h"
 
 typedef struct
 {
-	QuotaRule	rule;
-	QuotaPattern	src;
-	QuotaPattern	dst;
-	QuotaPattern	prev;
-	QuotaBucket	buckets[QUOTA_MAX_QUOTAS];
-	QuotaCounters	counters;	/*	held: as of the last pass	*/
-	uint64_t	passHeldBytes;	/*	counted during a pass	*/
-	uint64_t	passHeld;
-	uint64_t	stallSinceMs;	/*	0 = not stalling	*/
+	QuotaRule     rule;
+	QuotaPattern  src;
+	QuotaPattern  dst;
+	QuotaPattern  prev;
+	QuotaBucket   buckets[QUOTA_MAX_QUOTAS];
+	QuotaCounters counters;	     /* held: as of the last pass */
+	uint64_t      passHeldBytes; /* counted during a pass */
+	uint64_t      passHeld;
+	uint64_t      stallSinceMs;  /* 0 = not stalling */
 } RuleState;
 
-/*	Bucket levels and counters read from the state file at start,
- *	applied to the rules as they are first loaded.		*/
+/*
+ * Bucket levels and counters read from the state file at start,
+ * applied to the rules as they are first loaded.
+ */
 typedef struct
 {
-	QuotaStateLine	*lines;
+	QuotaStateLine *lines;
 	int		count;
-	uint64_t	downMs;		/*	since the file was written	*/
+	uint64_t	downMs; /* since the file was written */
 } SavedState;
 
 typedef struct
 {
-	char		*ductName;
-	VOutduct	*vduct;
-	VOutduct	*target;
-	char		targetExpr[MAX_CL_PROTOCOL_NAME_LEN
-				+ MAX_CL_DUCT_NAME_LEN + 2];
+	char	 *ductName;
+	VOutduct *vduct;
+	VOutduct *target;
+	char targetExpr[MAX_CL_PROTOCOL_NAME_LEN + MAX_CL_DUCT_NAME_LEN + 2];
 
-	RuleState	*rules;
-	int		ruleCount;
-	int		rulesLoaded;
-	unsigned int	loadedChange;
-	unsigned int	infoServed;
-	int		noDbNoted;
-	SavedState	saved;
+	RuleState   *rules;
+	int	     ruleCount;
+	int	     rulesLoaded;
+	unsigned int loadedChange;
+	unsigned int infoServed;
+	int	     noDbNoted;
+	SavedState   saved;
 
-	uint64_t	nextSnapshotMs;
+	uint64_t nextSnapshotMs;
 
-	/*	The ticker gives the duct semaphore at wakeAtMs.	*/
+	/* The ticker gives the duct semaphore at wakeAtMs. */
 
-	pthread_mutex_t	mtx;
+	pthread_mutex_t mtx;
 	pthread_cond_t	cv;
 	uint64_t	wakeAtMs;
 	int		shutdown;
 
-	uint64_t	passed;
-	uint64_t	unmatched;
-	uint64_t	dropped;
-	uint64_t	reforwarded;
+	uint64_t passed;
+	uint64_t unmatched;
+	uint64_t dropped;
+	uint64_t reforwarded;
 } CloState;
 
-static sm_SemId		quotacloSemaphore(sm_SemId *semid)
+static sm_SemId quotacloSemaphore(sm_SemId *semid)
 {
-	static sm_SemId	semaphore = -1;
+	static sm_SemId semaphore = -1;
 
 	if (semid)
 	{
@@ -75,23 +80,23 @@ static sm_SemId		quotacloSemaphore(sm_SemId *semid)
 	return semaphore;
 }
 
-static void	shutDownClo(int signum)
+static void shutDownClo(int signum)
 {
 	(void) signum;
 
 	sm_SemEnd(quotacloSemaphore(NULL));
 }
 
-/*	*	*	State file	*	*	*	*	*/
+/* State file */
 
-static void	loadSavedState(CloState *st)
+static void loadSavedState(CloState *st)
 {
-	char		path[MAXPATHLEN];
-	char		line[1100];
-	FILE		*f;
-	QuotaStateLine	parsed;
-	int		cap = 0;
-	time_t		now = time(NULL);
+	char	       path[MAXPATHLEN];
+	char	       line[1100];
+	FILE	      *f;
+	QuotaStateLine parsed;
+	int	       cap = 0;
+	time_t	       now = time(NULL);
 
 	quotaclStatePath(st->ductName, path, sizeof path);
 	f = fopen(path, "r");
@@ -115,15 +120,17 @@ static void	loadSavedState(CloState *st)
 			if (strcmp(parsed.name, st->ductName) != 0)
 			{
 				writeMemoNote("[?] quotaclo: state file is for \
-another duct, ignored", path);
+another duct, ignored",
+						path);
 				st->saved.count = 0;
 				break;
 			}
 
 			st->infoServed = parsed.infoServed;
-			st->saved.downMs = (parsed.unixTime > 0
-					&& now > parsed.unixTime)
-				? (uint64_t) (now - parsed.unixTime) * 1000 : 0;
+			st->saved.downMs = (parsed.unixTime > 0 &&
+							   now > parsed.unixTime) ?
+					(uint64_t) (now - parsed.unixTime) * 1000 :
+					0;
 			continue;
 		}
 
@@ -134,7 +141,7 @@ another duct, ignored", path);
 
 		if (st->saved.count == cap)
 		{
-			QuotaStateLine	*bigger;
+			QuotaStateLine *bigger;
 
 			cap = cap ? cap * 2 : 16;
 			bigger = realloc(st->saved.lines,
@@ -153,12 +160,12 @@ another duct, ignored", path);
 	fclose(f);
 }
 
-/*	Applies what the state file holds for this rule, once.	*/
-static void	applySavedState(CloState *st, RuleState *rs, uint64_t nowMs)
+/* Applies what the state file holds for this rule, once. */
+static void applySavedState(CloState *st, RuleState *rs, uint64_t nowMs)
 {
 	int		i;
 	int		q;
-	QuotaStateLine	*line;
+	QuotaStateLine *line;
 
 	for (i = 0; i < st->saved.count; i++)
 	{
@@ -182,12 +189,15 @@ static void	applySavedState(CloState *st, RuleState *rs, uint64_t nowMs)
 			continue;
 		}
 
-		/*	The level as saved, then what accrued while
-		 *	quotaclo was down.				*/
+		/*
+		 * The level as saved, then what accrued while
+		 * quotaclo was down.
+		 */
 
 		rs->buckets[q].level = line->level;
-		rs->buckets[q].frac = line->frac < rs->buckets[q].periodMs
-				? line->frac : 0;
+		rs->buckets[q].frac = line->frac < rs->buckets[q].periodMs ?
+				line->frac :
+				0;
 		rs->buckets[q].stampMs = 0;
 		quotaBucketRefill(&rs->buckets[q], st->saved.downMs);
 		rs->buckets[q].stampMs = nowMs;
@@ -198,17 +208,17 @@ static void	applySavedState(CloState *st, RuleState *rs, uint64_t nowMs)
 	}
 }
 
-/*	Writes the state file to a temporary name and renames it.	*/
-static void	writeState(CloState *st)
+/* Writes the state file to a temporary name and renames it. */
+static void writeState(CloState *st)
 {
-	char		path[MAXPATHLEN];
-	char		tmp[MAXPATHLEN + 8];
-	char		line[1100];
-	FILE		*f;
-	QuotaStateLine	out;
-	int		i;
-	int		q;
-	int		ok = 1;
+	char	       path[MAXPATHLEN];
+	char	       tmp[MAXPATHLEN + 8];
+	char	       line[1100];
+	FILE	      *f;
+	QuotaStateLine out;
+	int	       i;
+	int	       q;
+	int	       ok = 1;
 
 	quotaclStatePath(st->ductName, path, sizeof path);
 	isprintf(tmp, sizeof tmp, "%s.tmp", path);
@@ -224,15 +234,15 @@ static void	writeState(CloState *st)
 	istrcpy(out.name, st->ductName, sizeof out.name);
 	out.unixTime = (int64_t) time(NULL);
 	out.infoServed = st->infoServed;
-	if (quotaFormatStateLine(&out, line, sizeof line) < 0
-	|| fputs(line, f) == EOF)
+	if (quotaFormatStateLine(&out, line, sizeof line) < 0 ||
+			fputs(line, f) == EOF)
 	{
 		ok = 0;
 	}
 
 	for (i = 0; ok && i < st->ruleCount; i++)
 	{
-		RuleState	*rs = &st->rules[i];
+		RuleState *rs = &st->rules[i];
 
 		for (q = 0; ok && q < rs->rule.quotaCount; q++)
 		{
@@ -243,8 +253,8 @@ static void	writeState(CloState *st)
 			out.periodS = rs->rule.quotas[q].periodS;
 			out.level = rs->buckets[q].level;
 			out.frac = rs->buckets[q].frac;
-			if (quotaFormatStateLine(&out, line, sizeof line) < 0
-			|| fputs(line, f) == EOF)
+			if (quotaFormatStateLine(&out, line, sizeof line) < 0 ||
+					fputs(line, f) == EOF)
 			{
 				ok = 0;
 			}
@@ -256,12 +266,13 @@ static void	writeState(CloState *st)
 		out.counters = rs->counters;
 		if (rs->stallSinceMs)
 		{
-			out.counters.stalledMs += quotaclNowMs()
-					- rs->stallSinceMs;
+			out.counters.stalledMs +=
+					quotaclNowMs() - rs->stallSinceMs;
 		}
 
-		if (ok && (quotaFormatStateLine(&out, line, sizeof line) < 0
-				|| fputs(line, f) == EOF))
+		if (ok &&
+				(quotaFormatStateLine(&out, line, sizeof line) < 0 ||
+						fputs(line, f) == EOF))
 		{
 			ok = 0;
 		}
@@ -279,16 +290,16 @@ static void	writeState(CloState *st)
 	}
 }
 
-/*	*	*	Rules	*	*	*	*	*	*/
+/* Rules */
 
-static int	compileRule(RuleState *rs)
+static int compileRule(RuleState *rs)
 {
-	const QuotaRule	*r = &rs->rule;
+	const QuotaRule *r = &rs->rule;
 
-	if ((r->src[0] && quotaPatternParse(r->src, &rs->src) < 0)
-	|| (r->dst[0] && quotaPatternParse(r->dst, &rs->dst) < 0)
-	|| (r->prev[0] && quotaPatternParse(r->prev, &rs->prev) < 0)
-	|| r->quotaCount < 0 || r->quotaCount > QUOTA_MAX_QUOTAS)
+	if ((r->src[0] && quotaPatternParse(r->src, &rs->src) < 0) ||
+			(r->dst[0] && quotaPatternParse(r->dst, &rs->dst) < 0) ||
+			(r->prev[0] && quotaPatternParse(r->prev, &rs->prev) < 0) ||
+			r->quotaCount < 0 || r->quotaCount > QUOTA_MAX_QUOTAS)
 	{
 		return -1;
 	}
@@ -296,22 +307,23 @@ static int	compileRule(RuleState *rs)
 	return 0;
 }
 
-/*	Builds the rules of this duct from the SDR, keeping the bucket
- *	levels and counters of rules that carry over.  Called inside
- *	a transaction.						*/
-static int	reloadRules(CloState *st, QuotaClDb *db, uint64_t nowMs)
+/*
+ * Builds the rules of this duct from the SDR, keeping the bucket
+ * levels and counters of rules that carry over.  Called inside
+ * a transaction.
+ */
+static int reloadRules(CloState *st, QuotaClDb *db, uint64_t nowMs)
 {
-	Sdr		sdr = getIonsdr();
-	Object		elt;
-	RuleState	*fresh;
-	int		count = 0;
-	int		cap;
-	int		i;
-	int		q;
+	Sdr	   sdr = getIonsdr();
+	Object	   elt;
+	RuleState *fresh;
+	int	   count = 0;
+	int	   cap;
+	int	   i;
+	int	   q;
 
 	cap = (int) sdr_list_length(sdr, db->rules);
-	fresh = (RuleState *) calloc(cap > 0 ? (size_t) cap : 1,
-			sizeof *fresh);
+	fresh = (RuleState *) calloc(cap > 0 ? (size_t) cap : 1, sizeof *fresh);
 	if (fresh == NULL)
 	{
 		putErrmsg("quotaclo can't allocate rules.", itoa(cap));
@@ -321,8 +333,8 @@ static int	reloadRules(CloState *st, QuotaClDb *db, uint64_t nowMs)
 	for (elt = sdr_list_first(sdr, db->rules); elt && count < cap;
 			elt = sdr_list_next(sdr, elt))
 	{
-		RuleState	*rs = &fresh[count];
-		RuleState	*old = NULL;
+		RuleState *rs = &fresh[count];
+		RuleState *old = NULL;
 
 		sdr_read(sdr, (char *) &rs->rule, sdr_list_data(sdr, elt),
 				sizeof(QuotaRule));
@@ -351,8 +363,8 @@ static int	reloadRules(CloState *st, QuotaClDb *db, uint64_t nowMs)
 
 		for (q = 0; q < rs->rule.quotaCount; q++)
 		{
-			const QuotaSpec	*spec = &rs->rule.quotas[q];
-			int		oq = -1;
+			const QuotaSpec *spec = &rs->rule.quotas[q];
+			int		 oq = -1;
 
 			if (old && old->rule.serial == rs->rule.serial)
 			{
@@ -364,12 +376,13 @@ static int	reloadRules(CloState *st, QuotaClDb *db, uint64_t nowMs)
 			{
 				rs->buckets[q] = old->buckets[oq];
 				quotaBucketResize(&rs->buckets[q], spec->count,
-					(uint64_t) spec->periodS * 1000);
+						(uint64_t) spec->periodS * 1000);
 			}
 			else
 			{
 				quotaBucketInit(&rs->buckets[q], spec->count,
-					(uint64_t) spec->periodS * 1000, nowMs);
+						(uint64_t) spec->periodS * 1000,
+						nowMs);
 			}
 		}
 
@@ -399,7 +412,7 @@ static int	reloadRules(CloState *st, QuotaClDb *db, uint64_t nowMs)
 	}
 
 	{
-		char	memoBuf[256];
+		char memoBuf[256];
 
 		isprintf(memoBuf, sizeof memoBuf,
 				"[i] quotaclo: %d rule(s) for duct '%s'.",
@@ -410,12 +423,12 @@ static int	reloadRules(CloState *st, QuotaClDb *db, uint64_t nowMs)
 	return 0;
 }
 
-/*	Reads the rules root; 0 if quotaadmin never initialized it.	*/
-static Object	findDb(QuotaClDb *db)
+/* Reads the rules root; 0 if quotaadmin never initialized it. */
+static Object findDb(QuotaClDb *db)
 {
-	Sdr	sdr = getIonsdr();
-	Object	dbObj;
-	int	type;
+	Sdr    sdr = getIonsdr();
+	Object dbObj;
+	int    type;
 
 	dbObj = sdr_find(sdr, QUOTACL_DB_NAME, &type);
 	if (dbObj == 0)
@@ -432,21 +445,21 @@ static Object	findDb(QuotaClDb *db)
 	return dbObj;
 }
 
-/*	*	*	Matching	*	*	*	*	*/
+/* Matching */
 
-/*	The EIDs of one bundle, read only when some rule needs them.	*/
+/* The EIDs of one bundle, read only when some rule needs them. */
 typedef struct
 {
-	Bundle	*bundle;
-	char	*src;
-	char	*dst;
-	char	*prev;
+	Bundle *bundle;
+	char   *src;
+	char   *dst;
+	char   *prev;
 	int	haveSrc;
 	int	haveDst;
 	int	havePrev;
 } BundleEids;
 
-static const char	*eidOf(BundleEids *e, char field)
+static const char *eidOf(BundleEids *e, char field)
 {
 	switch (field)
 	{
@@ -471,10 +484,10 @@ static const char	*eidOf(BundleEids *e, char field)
 	default:
 		if (!e->havePrev)
 		{
-			/*	A bundle produced here has no sender.	*/
+			/* A bundle produced here has no sender. */
 
-			if (e->bundle->clDossier.senderEid.schemeCodeNbr
-					!= unknown)
+			if (e->bundle->clDossier.senderEid.schemeCodeNbr !=
+					unknown)
 			{
 				readEid(&e->bundle->clDossier.senderEid,
 						&e->prev);
@@ -487,7 +500,7 @@ static const char	*eidOf(BundleEids *e, char field)
 	}
 }
 
-static void	releaseEids(BundleEids *e)
+static void releaseEids(BundleEids *e)
 {
 	if (e->src)
 	{
@@ -505,7 +518,7 @@ static void	releaseEids(BundleEids *e)
 	}
 }
 
-static int	ruleMatches(const RuleState *rs, BundleEids *e)
+static int ruleMatches(const RuleState *rs, BundleEids *e)
 {
 	if (rs->rule.src[0] && !quotaPatternMatch(&rs->src, eidOf(e, 's')))
 	{
@@ -525,12 +538,12 @@ static int	ruleMatches(const RuleState *rs, BundleEids *e)
 	return 1;
 }
 
-static uint64_t	amountOf(const QuotaSpec *spec, uint64_t bytes)
+static uint64_t amountOf(const QuotaSpec *spec, uint64_t bytes)
 {
 	return spec->kind == QuotaBundles ? 1 : bytes;
 }
 
-/*	*	*	The pass	*	*	*	*	*/
+/* The pass */
 
 typedef enum
 {
@@ -540,24 +553,27 @@ typedef enum
 	Stalled
 } Disposition;
 
-/*	Moves a bundle from this duct's buffer to the target's, as
- *	bpclm does when it hands a bundle to a duct.		*/
-static void	handOff(Sdr sdr, Object elt, Object bundleObj, Bundle *bundle,
-			Object targetBuffer)
+/*
+ * Moves a bundle from this duct's buffer to the target's, as
+ * bpclm does when it hands a bundle to a duct.
+ */
+static void handOff(Sdr sdr, Object elt, Object bundleObj, Bundle *bundle,
+		Object targetBuffer)
 {
 	sdr_list_delete(sdr, elt, NULL, NULL);
-	bundle->ductXmitElt = sdr_list_insert_last(sdr, targetBuffer,
-			bundleObj);
+	bundle->ductXmitElt = sdr_list_insert_last(sdr, targetBuffer, bundleObj);
 	sdr_write(sdr, bundleObj, (char *) bundle, sizeof(Bundle));
 }
 
-/*	Applies the overflow action of the rule that holds a bundle
- *	beyond its bound.						*/
-static int	overflow(CloState *st, RuleState *blocker, Object elt,
-			Object bundleObj, Bundle *bundle, uint64_t bytes,
-			uint64_t nowMs, Disposition *result)
+/*
+ * Applies the overflow action of the rule that holds a bundle
+ * beyond its bound.
+ */
+static int overflow(CloState *st, RuleState *blocker, Object elt,
+		Object bundleObj, Bundle *bundle, uint64_t bytes,
+		uint64_t nowMs, Disposition *result)
 {
-	Sdr	sdr = getIonsdr();
+	Sdr sdr = getIonsdr();
 
 	switch (blocker->rule.action)
 	{
@@ -599,33 +615,35 @@ static int	overflow(CloState *st, RuleState *blocker, Object elt,
 	}
 }
 
-/*	Decides one bundle.  *waitMs is lowered to when a held bundle
- *	could pass.							*/
-static int	decide(CloState *st, Object elt, Object bundleObj,
-			Bundle *bundle, Object targetBuffer, uint64_t nowMs,
-			uint64_t *waitMs, Disposition *result)
+/*
+ * Decides one bundle.  *waitMs is lowered to when a held bundle
+ * could pass.
+ */
+static int decide(CloState *st, Object elt, Object bundleObj, Bundle *bundle,
+		Object targetBuffer, uint64_t nowMs, uint64_t *waitMs,
+		Disposition *result)
 {
-	Sdr		sdr = getIonsdr();
-	BundleEids	eids;
-	RuleState	*blocker = NULL;
-	uint64_t	bytes;
-	uint64_t	wait = 0;
-	int		matched = 0;
-	int		i;
-	int		q;
-	int		rc = 0;
+	Sdr	   sdr = getIonsdr();
+	BundleEids eids;
+	RuleState *blocker = NULL;
+	uint64_t   bytes;
+	uint64_t   wait = 0;
+	int	   matched = 0;
+	int	   i;
+	int	   q;
+	int	   rc = 0;
 
-	bytes = bundle->payload.length > 0 ? (uint64_t) bundle->payload.length
-			: 0;
+	bytes = bundle->payload.length > 0 ? (uint64_t) bundle->payload.length :
+					     0;
 	memset(&eids, 0, sizeof eids);
 	eids.bundle = bundle;
 	*result = Kept;
 
-	/*	Every quota of every matching rule must have room.	*/
+	/* Every quota of every matching rule must have room. */
 
 	for (i = 0; i < st->ruleCount; i++)
 	{
-		RuleState	*rs = &st->rules[i];
+		RuleState *rs = &st->rules[i];
 
 		if (!ruleMatches(rs, &eids))
 		{
@@ -635,9 +653,8 @@ static int	decide(CloState *st, Object elt, Object bundleObj,
 		matched = 1;
 		for (q = 0; q < rs->rule.quotaCount; q++)
 		{
-			uint64_t	amount = amountOf(&rs->rule.quotas[q],
-						bytes);
-			uint64_t	w;
+			uint64_t amount = amountOf(&rs->rule.quotas[q], bytes);
+			uint64_t w;
 
 			quotaBucketRefill(&rs->buckets[q], nowMs);
 			if (quotaBucketFits(&rs->buckets[q], amount))
@@ -662,7 +679,7 @@ static int	decide(CloState *st, Object elt, Object bundleObj,
 	{
 		for (i = 0; matched && i < st->ruleCount; i++)
 		{
-			RuleState	*rs = &st->rules[i];
+			RuleState *rs = &st->rules[i];
 
 			if (!ruleMatches(rs, &eids))
 			{
@@ -672,15 +689,16 @@ static int	decide(CloState *st, Object elt, Object bundleObj,
 			for (q = 0; q < rs->rule.quotaCount; q++)
 			{
 				quotaBucketCharge(&rs->buckets[q],
-					amountOf(&rs->rule.quotas[q], bytes));
+						amountOf(&rs->rule.quotas[q],
+								bytes));
 			}
 
 			rs->counters.passed++;
 			rs->counters.passedBytes += bytes;
 			if (rs->stallSinceMs)
 			{
-				rs->counters.stalledMs += nowMs
-						- rs->stallSinceMs;
+				rs->counters.stalledMs +=
+						nowMs - rs->stallSinceMs;
 				rs->stallSinceMs = 0;
 			}
 		}
@@ -700,13 +718,13 @@ static int	decide(CloState *st, Object elt, Object bundleObj,
 		return 0;
 	}
 
-	/*	Held, and counted against the first rule that blocks it.	*/
+	/* Held, and counted against the first rule that blocks it. */
 
-	if (blocker->rule.hasHold
-	&& blocker->passHeldBytes + bytes > blocker->rule.holdBytes)
+	if (blocker->rule.hasHold &&
+			blocker->passHeldBytes + bytes > blocker->rule.holdBytes)
 	{
-		rc = overflow(st, blocker, elt, bundleObj, bundle, bytes,
-				nowMs, result);
+		rc = overflow(st, blocker, elt, bundleObj, bundle, bytes, nowMs,
+				result);
 	}
 
 	if (rc == 0 && *result != Removed)
@@ -723,24 +741,26 @@ static int	decide(CloState *st, Object elt, Object bundleObj,
 	return rc;
 }
 
-/*	One walk over this duct's buffer.  Returns how long until a
- *	held bundle could pass (UINT64_MAX if none is held), or -1 on
- *	failure through *failed.					*/
-static uint64_t	runPass(CloState *st, int *failed, int *infoDue)
+/*
+ * One walk over this duct's buffer.  Returns how long until a
+ * held bundle could pass (UINT64_MAX if none is held), or -1 on
+ * failure through *failed.
+ */
+static uint64_t runPass(CloState *st, int *failed, int *infoDue)
 {
-	Sdr		sdr = getIonsdr();
-	QuotaClDb	db;
-	Outduct		own;
-	Outduct		target;
-	Object		dbObj;
-	Object		elt;
-	Object		nextElt;
-	Object		bundleObj;
-	Bundle		bundle;
-	uint64_t	nowMs = quotaclNowMs();
-	uint64_t	waitMs = UINT64_MAX;
-	int		moved = 0;
-	int		i;
+	Sdr	  sdr = getIonsdr();
+	QuotaClDb db;
+	Outduct	  own;
+	Outduct	  target;
+	Object	  dbObj;
+	Object	  elt;
+	Object	  nextElt;
+	Object	  bundleObj;
+	Bundle	  bundle;
+	uint64_t  nowMs = quotaclNowMs();
+	uint64_t  waitMs = UINT64_MAX;
+	int	  moved = 0;
+	int	  i;
 
 	*failed = 0;
 	*infoDue = 0;
@@ -760,7 +780,7 @@ initialized); every bundle passes.");
 			st->noDbNoted = 1;
 		}
 
-		/*	Saved state waits for the rules to appear.	*/
+		/* Saved state waits for the rules to appear. */
 
 		free(st->rules);
 		st->rules = NULL;
@@ -792,13 +812,14 @@ initialized); every bundle passes.");
 		st->rules[i].passHeldBytes = 0;
 	}
 
-	sdr_read(sdr, (char *) &own, sdr_list_data(sdr,
-			st->vduct->outductElt), sizeof(Outduct));
-	sdr_read(sdr, (char *) &target, sdr_list_data(sdr,
-			st->target->outductElt), sizeof(Outduct));
+	sdr_read(sdr, (char *) &own, sdr_list_data(sdr, st->vduct->outductElt),
+			sizeof(Outduct));
+	sdr_read(sdr, (char *) &target,
+			sdr_list_data(sdr, st->target->outductElt),
+			sizeof(Outduct));
 	for (elt = sdr_list_first(sdr, own.xmitBuffer); elt; elt = nextElt)
 	{
-		Disposition	result;
+		Disposition result;
 
 		nextElt = sdr_list_next(sdr, elt);
 		bundleObj = sdr_list_data(sdr, elt);
@@ -816,7 +837,7 @@ duct entry, skipped.");
 		}
 
 		if (decide(st, elt, bundleObj, &bundle, target.xmitBuffer,
-				nowMs, &waitMs, &result) < 0)
+				    nowMs, &waitMs, &result) < 0)
 		{
 			sdr_cancel_xn(sdr);
 			*failed = 1;
@@ -830,7 +851,7 @@ duct entry, skipped.");
 
 		if (result == Stalled)
 		{
-			break;		/*	Nothing more leaves.	*/
+			break; /* Nothing more leaves. */
 		}
 	}
 
@@ -856,9 +877,9 @@ duct entry, skipped.");
 	return waitMs;
 }
 
-/*	*	*	Ticker	*	*	*	*	*	*/
+/* Ticker */
 
-static void	setWake(CloState *st, uint64_t atMs)
+static void setWake(CloState *st, uint64_t atMs)
 {
 	pthread_mutex_lock(&st->mtx);
 	st->wakeAtMs = atMs;
@@ -866,12 +887,14 @@ static void	setWake(CloState *st, uint64_t atMs)
 	pthread_mutex_unlock(&st->mtx);
 }
 
-/*	Gives the duct semaphore when a held bundle could pass or the
- *	state file is due.						*/
-static void	*tickerThread(void *arg)
+/*
+ * Gives the duct semaphore when a held bundle could pass or the
+ * state file is due.
+ */
+static void *tickerThread(void *arg)
 {
-	CloState	*st = (CloState *) arg;
-	struct timespec	ts;
+	CloState       *st = (CloState *) arg;
+	struct timespec ts;
 	uint64_t	nowMs;
 	uint64_t	atMs;
 
@@ -888,8 +911,10 @@ static void	*tickerThread(void *arg)
 			continue;
 		}
 
-		/*	Re-check at least once a second, in case the
-		 *	semaphore was ended under us.		*/
+		/*
+		 * Re-check at least once a second, in case the
+		 * semaphore was ended under us.
+		 */
 
 		atMs = st->wakeAtMs;
 		if (atMs > nowMs + 1000)
@@ -917,23 +942,24 @@ static void	*tickerThread(void *arg)
 	return NULL;
 }
 
-/*	*	*	Start-up checks	*	*	*	*	*/
+/* Start-up checks */
 
-static int	findTarget(CloState *st, const char *expr)
+static int findTarget(CloState *st, const char *expr)
 {
-	Sdr		sdr = getIonsdr();
-	char		protocol[MAX_CL_PROTOCOL_NAME_LEN + 1];
-	char		cloCmd[SDRSTRING_BUFSZ];
-	const char	*slash = strchr(expr, '/');
-	const char	*name;
-	PsmAddress	elt;
-	Outduct		own;
-	Outduct		target;
-	size_t		len;
+	Sdr	    sdr = getIonsdr();
+	char	    protocol[MAX_CL_PROTOCOL_NAME_LEN + 1];
+	char	    cloCmd[SDRSTRING_BUFSZ];
+	const char *slash = strchr(expr, '/');
+	const char *name;
+	PsmAddress  elt;
+	Outduct	    own;
+	Outduct	    target;
+	size_t	    len;
 
-	if (slash == NULL || slash == expr || slash[1] == '\0'
-	|| (len = (size_t) (slash - expr)) > MAX_CL_PROTOCOL_NAME_LEN
-	|| strlen(slash + 1) > MAX_CL_DUCT_NAME_LEN)
+	if (slash == NULL || slash == expr || slash[1] == '\0' ||
+			(len = (size_t) (slash - expr)) >
+					MAX_CL_PROTOCOL_NAME_LEN ||
+			strlen(slash + 1) > MAX_CL_DUCT_NAME_LEN)
 	{
 		putErrmsg("quotaclo: target must be <protocol>/<duct>.", expr);
 		return -1;
@@ -957,10 +983,11 @@ static int	findTarget(CloState *st, const char *expr)
 	}
 
 	CHKERR(sdr_begin_xn(sdr));
-	sdr_read(sdr, (char *) &own, sdr_list_data(sdr,
-			st->vduct->outductElt), sizeof(Outduct));
-	sdr_read(sdr, (char *) &target, sdr_list_data(sdr,
-			st->target->outductElt), sizeof(Outduct));
+	sdr_read(sdr, (char *) &own, sdr_list_data(sdr, st->vduct->outductElt),
+			sizeof(Outduct));
+	sdr_read(sdr, (char *) &target,
+			sdr_list_data(sdr, st->target->outductElt),
+			sizeof(Outduct));
 	cloCmd[0] = '\0';
 	if (own.cloCmd)
 	{
@@ -969,60 +996,68 @@ static int	findTarget(CloState *st, const char *expr)
 
 	sdr_exit_xn(sdr);
 
-	/*	bpclm could hand bundles to a planned target directly,
-	 *	past the shaper.					*/
+	/*
+	 * bpclm could hand bundles to a planned target directly,
+	 * past the shaper.
+	 */
 
 	if (target.planDuctListElt != 0)
 	{
 		putErrmsg("quotaclo: target duct is attached to a plan; \
-detach it, or bundles bypass the quota.", expr);
+detach it, or bundles bypass the quota.",
+				expr);
 		return -1;
 	}
 
-	/*	bpclm fragments against this duct's limit, not the
-	 *	target's, so this duct takes the target's when it has
-	 *	none or a larger one.  updateOutduct replaces the CLO
-	 *	command too: it gets back the one it has.		*/
+	/*
+	 * bpclm fragments against this duct's limit, not the
+	 * target's, so this duct takes the target's when it has
+	 * none or a larger one.  updateOutduct replaces the CLO
+	 * command too: it gets back the one it has.
+	 */
 
-	if (target.maxPayloadLen > 0
-	&& (own.maxPayloadLen == 0 || own.maxPayloadLen > target.maxPayloadLen))
+	if (target.maxPayloadLen > 0 &&
+			(own.maxPayloadLen == 0 ||
+					own.maxPayloadLen > target.maxPayloadLen))
 	{
 		if (updateOutduct(QUOTACL_PROTOCOL, st->ductName, cloCmd,
-				target.maxPayloadLen) <= 0)
+				    target.maxPayloadLen) <= 0)
 		{
 			putErrmsg("quotaclo can't take the target's max \
-payload length.", itoa((int) target.maxPayloadLen));
+payload length.",
+					itoa((int) target.maxPayloadLen));
 			return -1;
 		}
 
 		writeMemoNote("[i] quotaclo: max payload length set to the \
-target's", itoa((int) target.maxPayloadLen));
+target's",
+				itoa((int) target.maxPayloadLen));
 	}
 
 	return 0;
 }
 
-/*	*	*	Main thread	*	*	*	*	*/
+/* Main thread */
 
-#if defined (ION_LWT)
-int	quotaclo(saddr a1, saddr a2, saddr a3, saddr a4, saddr a5,
-		saddr a6, saddr a7, saddr a8, saddr a9, saddr a10)
+#if defined(ION_LWT)
+int quotaclo(saddr a1, saddr a2, saddr a3, saddr a4, saddr a5, saddr a6,
+		saddr a7, saddr a8, saddr a9, saddr a10)
 {
-	char	*targetExpr = (char *) a1;
-	char	*ductName = (char *) a2;
+	char *targetExpr = (char *) a1;
+	char *ductName = (char *) a2;
 #else
-int	main(int argc, char *argv[])
+int main(int argc, char *argv[])
 {
-	char	*targetExpr = (argc > 2 ? argv[1] : NULL);
-	char	*ductName = (argc > 2 ? argv[argc - 1] : NULL);
+	char *targetExpr = (argc > 2 ? argv[1] : NULL);
+	char *ductName = (argc > 2 ? argv[argc - 1] : NULL);
 #endif
-	PsmAddress		vductElt;
-	CloState		st;
-	pthread_condattr_t	cattr;
-	pthread_t		ticker;
-	uint64_t		waitMs;
-	int			failed;
-	int			infoDue;
+	PsmAddress	   vductElt;
+	CloState	   st;
+	pthread_condattr_t cattr;
+	pthread_t	   ticker;
+	uint64_t	   waitMs;
+	int		   failed;
+	int		   infoDue;
 
 	if (ductName == NULL || targetExpr == NULL || targetExpr[0] == '-')
 	{
@@ -1079,17 +1114,18 @@ int	main(int argc, char *argv[])
 	}
 
 	{
-		char	memoBuf[512];
+		char memoBuf[512];
 
 		isprintf(memoBuf, sizeof memoBuf,
 				"[i] quotaclo is running, duct '%s', target \
-'%s'.", ductName, st.targetExpr);
+'%s'.",
+				ductName, st.targetExpr);
 		writeMemo(memoBuf);
 	}
 
 	while (!(sm_SemEnded(st.vduct->semaphore)))
 	{
-		uint64_t	nowMs;
+		uint64_t nowMs;
 
 		waitMs = runPass(&st, &failed, &infoDue);
 		if (failed)
@@ -1105,8 +1141,10 @@ int	main(int argc, char *argv[])
 			st.nextSnapshotMs = nowMs + QUOTACL_SNAPSHOT_S * 1000;
 		}
 
-		/*	A held bundle is looked at again when it could
-		 *	pass, the state file when it is due.		*/
+		/*
+		 * A held bundle is looked at again when it could
+		 * pass, the state file when it is due.
+		 */
 
 		if (waitMs != UINT64_MAX && waitMs < st.nextSnapshotMs - nowMs)
 		{
@@ -1133,15 +1171,15 @@ int	main(int argc, char *argv[])
 	writeState(&st);
 
 	{
-		char	memoBuf[512];
+		char memoBuf[512];
 
 		isprintf(memoBuf, sizeof memoBuf,
-			"[i] quotaclo stats: %llu passed, %llu unmatched, \
+				"[i] quotaclo stats: %llu passed, %llu unmatched, \
 %llu dropped, %llu reforwarded.",
-			(unsigned long long) st.passed,
-			(unsigned long long) st.unmatched,
-			(unsigned long long) st.dropped,
-			(unsigned long long) st.reforwarded);
+				(unsigned long long) st.passed,
+				(unsigned long long) st.unmatched,
+				(unsigned long long) st.dropped,
+				(unsigned long long) st.reforwarded);
 		writeMemo(memoBuf);
 	}
 

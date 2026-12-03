@@ -1,11 +1,9 @@
-/*
-	quicmsg.c:	QUICCL wire-message codec (see quicmsg.h).
-									*/
+/* quicmsg.c: QUICCL wire-message codec (see quicmsg.h). */
 
 #include "quicmsg.h"
 #include <string.h>
 
-/*	*	*	Big-endian writer	*	*	*	*/
+/* Big-endian writer */
 
 typedef struct
 {
@@ -67,14 +65,14 @@ static void wBytes(Writer *w, const uint8_t *p, size_t n)
 	}
 }
 
-/*	*	*	Big-endian reader	*	*	*	*/
+/* Big-endian reader */
 
 typedef struct
 {
 	const uint8_t *buf;
 	size_t	       len;
 	size_t	       off;
-	int	       ok; /* 0 once an underflow occurs (need more).	*/
+	int	       ok; /* 0 once an underflow occurs (need more). */
 } Reader;
 
 static void rInit(Reader *r, const uint8_t *buf, size_t len)
@@ -117,8 +115,10 @@ static uint64_t rU64(Reader *r)
 	return (hi << 32) | rU32(r);
 }
 
-/*	Reference len octets at the current offset without copying.
- *	Returns NULL (and marks underflow) if fewer than len remain.	*/
+/*
+ * Reference len octets at the current offset without copying.
+ * Returns NULL (and marks underflow) if fewer than len remain.
+ */
 static const uint8_t *rBytes(Reader *r, size_t len)
 {
 	const uint8_t *p;
@@ -134,14 +134,14 @@ static const uint8_t *rBytes(Reader *r, size_t len)
 	return p;
 }
 
-/*	*	*	Common	*	*	*	*	*	*/
+/* Common */
 
 int quicMsgType(const uint8_t *buf, size_t len)
 {
 	return len == 0 ? -1 : buf[0];
 }
 
-/*	*	*	SESS_INIT	*	*	*	*	*/
+/* SESS_INIT */
 
 int quicMsgEncodeSessInit(uint8_t *buf, size_t cap, const QuicSessInit *m)
 {
@@ -181,13 +181,13 @@ int quicMsgDecodeSessInit(const uint8_t *buf, size_t len, QuicSessInit *m)
 	m->sessExt = rBytes(&r, m->sessExtLen);
 	if (!r.ok)
 	{
-		return 0; /* Need more octets.			*/
+		return 0; /* Need more octets. */
 	}
 
 	return (int) r.off;
 }
 
-/*	*	*	XFER_SEGMENT (header only)	*	*	*/
+/* XFER_SEGMENT (header only) */
 
 int quicMsgEncodeXferSegmentHdr(uint8_t *buf, size_t cap,
 		const QuicXferSegment *m)
@@ -245,7 +245,7 @@ int quicMsgDecodeXferSegmentHdr(const uint8_t *buf, size_t len,
 	return (int) r.off;
 }
 
-/*	*	*	XFER_ACK	*	*	*	*	*/
+/* XFER_ACK */
 
 int quicMsgEncodeXferAck(uint8_t *buf, size_t cap, const QuicXferAck *m)
 {
@@ -278,7 +278,7 @@ int quicMsgDecodeXferAck(const uint8_t *buf, size_t len, QuicXferAck *m)
 	return r.ok ? (int) r.off : 0;
 }
 
-/*	*	*	XFER_REFUSE	*	*	*	*	*/
+/* XFER_REFUSE */
 
 int quicMsgEncodeXferRefuse(uint8_t *buf, size_t cap, const QuicXferRefuse *m)
 {
@@ -307,7 +307,7 @@ int quicMsgDecodeXferRefuse(const uint8_t *buf, size_t len, QuicXferRefuse *m)
 	return r.ok ? (int) r.off : 0;
 }
 
-/*	*	*	KEEPALIVE	*	*	*	*	*/
+/* KEEPALIVE */
 
 int quicMsgEncodeKeepalive(uint8_t *buf, size_t cap)
 {
@@ -318,7 +318,7 @@ int quicMsgEncodeKeepalive(uint8_t *buf, size_t cap)
 	return w.ok ? (int) w.len : -1;
 }
 
-/*	*	*	SESS_TERM	*	*	*	*	*/
+/* SESS_TERM */
 
 int quicMsgEncodeSessTerm(uint8_t *buf, size_t cap, const QuicSessTerm *m)
 {
@@ -351,7 +351,7 @@ int quicMsgDecodeSessTerm(const uint8_t *buf, size_t len, QuicSessTerm *m)
 	return r.ok ? (int) r.off : 0;
 }
 
-/*	*	*	MSG_REJECT	*	*	*	*	*/
+/* MSG_REJECT */
 
 int quicMsgEncodeMsgReject(uint8_t *buf, size_t cap, const QuicMsgReject *m)
 {

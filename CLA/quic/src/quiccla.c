@@ -1,18 +1,23 @@
 /*
-	quiccla.c:	BP QUIC convergence-layer daemon (draft-caini-dtn-quiccl).
+ * quiccla.c: BP QUIC convergence-layer daemon (draft-caini-dtn-quiccl).
+ *
+ * Accepts inbound connections and injects the bundles they
+ * carry into ION, and opens connections for the egress
+ * plans that cite quic outducts and drains those outducts,
+ * transmitting over the session to that node (reusing an
+ * existing session to the node when one exists).
+ */
+// clang-format off
+#include "platform.h" /* First: ION's feature-test macros. */
+// clang-format on
 
-			Accepts inbound connections and injects the bundles they
-			carry into ION, and opens connections for the egress
-			plans that cite quic outducts and drains those outducts,
-			transmitting over the session to that node (reusing an
-			existing session to the node when one exists).
-									*/
-#include "platform.h"		/*	First: ION's feature-test macros.	*/
-#include "quicsession.h"
 #include <errno.h>
+#include "quicsession.h"
 
-/*	Receive-side state: the acquisition work area and attendant into which
- *	every inbound bundle (on any connection) is injected.		*/
+/*
+ * Receive-side state: the acquisition work area and attendant into which
+ * every inbound bundle (on any connection) is injected.
+ */
 
 typedef struct
 {
@@ -20,9 +25,11 @@ typedef struct
 	ReqAttendant attendant;
 } ReceiverParms;
 
-/*	One egress neighbour: a node reachable via a quic outduct.  A sender
- *	thread drains the outduct and transmits over the session to nodeNbr,
- *	opening one to host:port if none exists yet.			*/
+/*
+ * One egress neighbour: a node reachable via a quic outduct.  A sender
+ * thread drains the outduct and transmits over the session to nodeNbr,
+ * opening one to host:port if none exists yet.
+ */
 
 typedef struct QuicNeighbor
 {
@@ -51,22 +58,23 @@ static void interruptThread(int signum)
 	ionKillMainThread("quiccla");
 }
 
-/*	Inject one reassembled bundle into ION.  bpContinueAcq is given the
- *	attendant so that, when ZCO reception space is exhausted, it blocks
- *	until space frees rather than dropping the bundle; that stalls the
- *	engine's I/O thread and so backpressures the QUIC sender.  Runs on
- *	the engine I/O thread.  Returns 0 on success, -1 to fail the
- *	connection.							*/
+/*
+ * Inject one reassembled bundle into ION.  bpContinueAcq is given the
+ * attendant so that, when ZCO reception space is exhausted, it blocks
+ * until space frees rather than dropping the bundle; that stalls the
+ * engine's I/O thread and so backpressures the QUIC sender.  Runs on
+ * the engine I/O thread.  Returns 0 on success, -1 to fail the
+ * connection.
+ */
 
 static int acquireBundle(void *user, unsigned char *bundle, int len)
 {
 	ReceiverParms *rx = user;
 
-	if (bpBeginAcq(rx->work, 0, NULL) < 0
-			|| bpContinueAcq(rx->work, (char *) bundle, len,
-					   &rx->attendant, 0)
-					< 0
-			|| bpEndAcq(rx->work) < 0)
+	if (bpBeginAcq(rx->work, 0, NULL) < 0 ||
+			bpContinueAcq(rx->work, (char *) bundle, len,
+					&rx->attendant, 0) < 0 ||
+			bpEndAcq(rx->work) < 0)
 	{
 		putErrmsg("quiccla: can't acquire bundle.", NULL);
 		return -1;
@@ -75,8 +83,10 @@ static int acquireBundle(void *user, unsigned char *bundle, int len)
 	return 0;
 }
 
-/*	Parse the node number from an "ipn:<node>[.<service>]" EID.  Returns
- *	0 (an invalid node) when the EID is not an ipn EID.		*/
+/*
+ * Parse the node number from an "ipn:<node>[.<service>]" EID.  Returns
+ * 0 (an invalid node) when the EID is not an ipn EID.
+ */
 
 static uvast nodeNbrFromEid(const char *eid)
 {
@@ -96,23 +106,28 @@ static uvast nodeNbrFromEid(const char *eid)
 	return node;
 }
 
-/*	Wait seconds before the next bundle, or less if the outduct is
- *	stopped meanwhile: a stop joins the sender, and bpStop kills a CLA
- *	that has not ended 5 s after it was asked to.			*/
+/*
+ * Wait seconds before the next bundle, or less if the outduct is
+ * stopped meanwhile: a stop joins the sender, and bpStop kills a CLA
+ * that has not ended 5 s after it was asked to.
+ */
 
 static void pauseSender(QuicNeighbor *nb, int seconds)
 {
-	int	tenths;
+	int tenths;
 
-	for (tenths = 10 * seconds; tenths > 0
-			&& !sm_SemEnded(nb->vduct->semaphore); tenths--)
+	for (tenths = 10 * seconds;
+			tenths > 0 && !sm_SemEnded(nb->vduct->semaphore);
+			tenths--)
 	{
 		microsnooze(100000);
 	}
 }
 
-/*	Drain one quic outduct, transmitting each bundle over the session to
- *	the neighbour (opening one on demand, or reusing an accepted one).	*/
+/*
+ * Drain one quic outduct, transmitting each bundle over the session to
+ * the neighbour (opening one on demand, or reusing an accepted one).
+ */
 
 static void *senderThread(void *parm)
 {
@@ -134,8 +149,10 @@ static void *senderThread(void *parm)
 		return NULL;
 	}
 
-	/*	Adopt the outduct: mark it serviced by this thread and make
-	 *	sure its semaphore is live so bpDequeue can be woken.		*/
+	/*
+	 * Adopt the outduct: mark it serviced by this thread and make
+	 * sure its semaphore is live so bpDequeue can be woken.
+	 */
 
 	nb->vduct->hasThread = 1;
 	nb->vduct->cloThread = pthread_self();
@@ -149,12 +166,12 @@ static void *senderThread(void *parm)
 			break;
 		}
 
-		if (bundleZco == 0) /*	Outduct closed.	*/
+		if (bundleZco == 0) /* Outduct closed. */
 		{
 			break;
 		}
 
-		if (bundleZco == 1) /*	Corrupt bundle.	*/
+		if (bundleZco == 1) /* Corrupt bundle. */
 		{
 			continue;
 		}
@@ -187,24 +204,27 @@ static void *senderThread(void *parm)
 		}
 
 		if (quicEngineSendTo(Engine, nb->nodeNbr, nb->host, nb->port,
-				    buffer, bytesToSend, ancillaryData.ordinal)
-				< 0)
+				    buffer, bytesToSend,
+				    ancillaryData.ordinal) < 0)
 		{
-			/*	No session took the bundle, so it goes back
-			 *	to BP, which offers it again at once.  What
-			 *	stopped it - a peer that can't be reached, a
-			 *	reconnection backoff with seconds to run - has
-			 *	not gone away a microsecond later, and without
-			 *	a pause here the two of us spin: dequeue,
-			 *	fail, requeue, dequeue, hundreds of times a
-			 *	second.  So wait, a little longer after each
-			 *	successive failure, and say so once rather
-			 *	than each time round the loop.		*/
+			/*
+			 * No session took the bundle, so it goes back
+			 * to BP, which offers it again at once.  What
+			 * stopped it - a peer that can't be reached, a
+			 * reconnection backoff with seconds to run - has
+			 * not gone away a microsecond later, and without
+			 * a pause here the two of us spin: dequeue,
+			 * fail, requeue, dequeue, hundreds of times a
+			 * second.  So wait, a little longer after each
+			 * successive failure, and say so once rather
+			 * than each time round the loop.
+			 */
 
 			if (refusals == 0)
 			{
 				writeMemoNote("[?] quiccla: send failed, will"
-					      " retry", nb->outductName);
+					      " retry",
+						nb->outductName);
 			}
 
 			if (bpHandleXmitFailure(bundleZco) < 0)
@@ -213,8 +233,10 @@ static void *senderThread(void *parm)
 			}
 
 			refusals++;
-			pauseSender(nb, refusals < QUIC_RETRY_MAX_SEC
-					? refusals : QUIC_RETRY_MAX_SEC);
+			pauseSender(nb,
+					refusals < QUIC_RETRY_MAX_SEC ?
+							refusals :
+							QUIC_RETRY_MAX_SEC);
 			continue;
 		}
 
@@ -233,9 +255,11 @@ static void *senderThread(void *parm)
 	return NULL;
 }
 
-/*	Add a sender for a quic outduct if one is not already running.	Called
- *	on the (single) rescan thread, so no lock is needed to insert; the
- *	NeighborsMutex only guards traversal from the shutdown path.	*/
+/*
+ * Add a sender for a quic outduct if one is not already running.  Called
+ * on the (single) rescan thread, so no lock is needed to insert; the
+ * NeighborsMutex only guards traversal from the shutdown path.
+ */
 
 static int ensureNeighbor(uvast nodeNbr, const char *outductName, VOutduct *vduct)
 {
@@ -247,7 +271,7 @@ static int ensureNeighbor(uvast nodeNbr, const char *outductName, VOutduct *vduc
 	{
 		if (strcmp(nb->outductName, outductName) == 0)
 		{
-			return 0; /* Already have a sender.		*/
+			return 0; /* Already have a sender. */
 		}
 	}
 
@@ -287,7 +311,7 @@ static int ensureNeighbor(uvast nodeNbr, const char *outductName, VOutduct *vduc
 	return 0;
 }
 
-/*	Scan egress plans for quic outducts and make sure each has a sender.	*/
+/* Scan egress plans for quic outducts and make sure each has a sender. */
 
 static int scanPlans(void)
 {
@@ -315,7 +339,7 @@ static int scanPlans(void)
 	if (protocolElt == 0)
 	{
 		sdr_exit_xn(sdr);
-		return 0; /* No quic protocol configured yet.		*/
+		return 0; /* No quic protocol configured yet. */
 	}
 
 	protocolObj = sdr_list_data(sdr, protocolElt);
@@ -326,7 +350,7 @@ static int scanPlans(void)
 		nodeNbr = nodeNbrFromEid(vplan->neighborEid);
 		if (nodeNbr == 0)
 		{
-			continue; /* Not an ipn neighbour.		*/
+			continue; /* Not an ipn neighbour. */
 		}
 
 		planObj = sdr_list_data(sdr, vplan->planElt);
@@ -337,10 +361,10 @@ static int scanPlans(void)
 			outductElt = sdr_list_data(sdr, ductElt);
 			GET_OBJ_POINTER(sdr, Outduct, outduct,
 					sdr_list_data(sdr, outductElt));
-			if (outduct->protocol != protocolObj
-					|| outduct->name[0] == '#')
+			if (outduct->protocol != protocolObj ||
+					outduct->name[0] == '#')
 			{
-				continue; /* Not a plannable quic duct.	*/
+				continue; /* Not a plannable quic duct. */
 			}
 
 			istrcpy(outductName, outduct->name, sizeof(outductName));
@@ -431,8 +455,10 @@ int main(int argc, char *argv[])
 		return -1;
 	}
 
-	/*	Set up the shared acquisition area and attendant into which
-	 *	every inbound bundle is injected.			*/
+	/*
+	 * Set up the shared acquisition area and attendant into which
+	 * every inbound bundle is injected.
+	 */
 
 	memset((char *) &Rx, 0, sizeof(Rx));
 	Rx.work = bpGetAcqArea(vduct);
@@ -470,8 +496,10 @@ int main(int argc, char *argv[])
 		writeMemo(txt);
 	}
 
-	/*	Discover quic outducts and keep discovering them (plans may be
-	 *	added after start-up), spawning a sender per neighbour.	*/
+	/*
+	 * Discover quic outducts and keep discovering them (plans may be
+	 * added after start-up), spawning a sender per neighbour.
+	 */
 
 	while (Running)
 	{
@@ -484,7 +512,7 @@ int main(int argc, char *argv[])
 		snooze(2);
 	}
 
-	/*	Shut down: stop the senders, then the engine.		*/
+	/* Shut down: stop the senders, then the engine. */
 
 	Running = 0;
 	pthread_mutex_lock(&NeighborsMutex);
@@ -498,8 +526,10 @@ int main(int argc, char *argv[])
 
 	pthread_mutex_unlock(&NeighborsMutex);
 
-	/*	A sender may be waiting for the handshake with a peer that
-	 *	does not answer, or for a session that is coming up.	*/
+	/*
+	 * A sender may be waiting for the handshake with a peer that
+	 * does not answer, or for a session that is coming up.
+	 */
 
 	quicEngineReleaseSenders(Engine);
 	for (nb = Neighbors; nb != NULL; nb = nb->next)

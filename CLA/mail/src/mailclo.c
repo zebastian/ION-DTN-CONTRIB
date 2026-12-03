@@ -1,16 +1,21 @@
-/*	mailclo.c:	BP mail (SMTP) convergence-layer output daemon.
-			Sends each outbound bundle to a peer mailbox; an
-			optional digest interval batches several bundles
-			into a single message.				*/
+/*
+ * mailclo.c: BP mail (SMTP) convergence-layer output daemon.
+ * Sends each outbound bundle to a peer mailbox; an
+ * optional digest interval batches several bundles
+ * into a single message.
+ */
 
-#include "platform.h"		/*	First: ION's feature-test macros.	*/
-#include "mailcurl.h"
+// clang-format off
+#include "platform.h" /* First: ION's feature-test macros. */
+// clang-format on
+
 #include <time.h>
 #include "contribnum.h"
+#include "mailcurl.h"
 
-static sm_SemId		mailcloSemaphore(sm_SemId *semid)
+static sm_SemId mailcloSemaphore(sm_SemId *semid)
 {
-	static sm_SemId	semaphore = -1;
+	static sm_SemId semaphore = -1;
 
 	if (semid)
 	{
@@ -20,33 +25,33 @@ static sm_SemId		mailcloSemaphore(sm_SemId *semid)
 	return semaphore;
 }
 
-static void	shutDownClo(int signum)
+static void shutDownClo(int signum)
 {
 	(void) signum;
 
 	sm_SemEnd(mailcloSemaphore(NULL));
 }
 
-/*	*	*	Argument parsing	*	*	*	*/
+/* Argument parsing */
 
-static int	parseCloArgs(int argc, char *argv[], MailCloConfig *cfg)
+static int parseCloArgs(int argc, char *argv[], MailCloConfig *cfg)
 {
-	int	i;
+	int i;
 
 	memset(cfg, 0, sizeof(MailCloConfig));
 	cfg->server.verifyPeer = 1;
 	cfg->encoding = MAIL_ENC_ATTACH;
 	cfg->maxBundles = MAIL_DEFAULT_DIGEST_MAX;
 
-	/*	argv[argc - 1] is the duct name appended by ION.	*/
+	/* argv[argc - 1] is the duct name appended by ION. */
 	for (i = 1; i < argc - 1; i++)
 	{
 		if (strcmp(argv[i], "-S") == 0 && i + 1 < argc)
 		{
 			if (mailParseServerSpec(argv[++i], cfg->server.host,
-					&cfg->server.port,
-					cfg->server.username,
-					cfg->server.password) < 0)
+					    &cfg->server.port,
+					    cfg->server.username,
+					    cfg->server.password) < 0)
 			{
 				return -1;
 			}
@@ -90,7 +95,7 @@ static int	parseCloArgs(int argc, char *argv[], MailCloConfig *cfg)
 		else if (strcmp(argv[i], "-d") == 0 && i + 1 < argc)
 		{
 			if (contribParseInt(argv[++i], INT_MIN, INT_MAX,
-					&cfg->digestSecs) < 0)
+					    &cfg->digestSecs) < 0)
 			{
 				putErrmsg("mailclo: bad -d interval.", argv[i]);
 				return -1;
@@ -99,16 +104,17 @@ static int	parseCloArgs(int argc, char *argv[], MailCloConfig *cfg)
 		else if (strcmp(argv[i], "-m") == 0 && i + 1 < argc)
 		{
 			if (contribParseInt(argv[++i], INT_MIN, INT_MAX,
-					&cfg->maxBundles) < 0)
+					    &cfg->maxBundles) < 0)
 			{
-				putErrmsg("mailclo: bad -m bundle count.", argv[i]);
+				putErrmsg("mailclo: bad -m bundle count.",
+						argv[i]);
 				return -1;
 			}
 		}
 		else if (strcmp(argv[i], "-M") == 0 && i + 1 < argc)
 		{
 			if (contribParseLong(argv[++i], LONG_MIN, LONG_MAX,
-					&cfg->maxBytes) < 0)
+					    &cfg->maxBytes) < 0)
 			{
 				putErrmsg("mailclo: bad -M byte count.", argv[i]);
 				return -1;
@@ -129,8 +135,9 @@ static int	parseCloArgs(int argc, char *argv[], MailCloConfig *cfg)
 
 	if (cfg->server.port == 0)
 	{
-		cfg->server.port = cfg->server.useSsl ? 465
-				: (cfg->server.useTls ? 587 : 25);
+		cfg->server.port = cfg->server.useSsl ?
+				465 :
+				(cfg->server.useTls ? 587 : 25);
 	}
 
 	if (cfg->maxBundles <= 0)
@@ -141,43 +148,45 @@ static int	parseCloArgs(int argc, char *argv[], MailCloConfig *cfg)
 	return 0;
 }
 
-/*	*	*	Batching state	*	*	*	*	*/
+/* Batching state */
 
 typedef struct pend
 {
-	Object		 zco;
-	unsigned char	*bytes;
-	size_t		 len;
-	struct pend	*next;
+	Object	       zco;
+	unsigned char *bytes;
+	size_t	       len;
+	struct pend   *next;
 } Pend;
 
 typedef struct
 {
-	MailCloConfig	*cfg;
-	const char	*recipient;
-	Pend		*head;
-	Pend		*tail;
-	int		 count;
-	long		 bytes;
-	time_t		 firstAt;
-	int		 shutdown;
-	pthread_mutex_t	 mtx;
-	pthread_cond_t	 cv;
+	MailCloConfig  *cfg;
+	const char     *recipient;
+	Pend	       *head;
+	Pend	       *tail;
+	int		count;
+	long		bytes;
+	time_t		firstAt;
+	int		shutdown;
+	pthread_mutex_t mtx;
+	pthread_cond_t	cv;
 } CloState;
 
-/*	Send a batch of bundles as one message and settle each with ION.
- *	The caller retains ownership of the buffers.			*/
-static void	sendAndAck(MailCloConfig *cfg, const char *recipient,
-		Object *zcos, MailBundle *arr, int n)
+/*
+ * Send a batch of bundles as one message and settle each with ION.
+ * The caller retains ownership of the buffers.
+ */
+static void sendAndAck(MailCloConfig *cfg, const char *recipient, Object *zcos,
+		MailBundle *arr, int n)
 {
-	char	*msg = NULL;
-	size_t	 msgLen = 0;
-	char	 err[256];
-	int	 sent;
-	int	 i;
+	char  *msg = NULL;
+	size_t msgLen = 0;
+	char   err[256];
+	int    sent;
+	int    i;
 
-	if (mailBuildMessage(cfg->sender, recipient, NULL, cfg->encoding,
-			arr, n, &msg, &msgLen) < 0)
+	if (mailBuildMessage(cfg->sender, recipient, NULL, cfg->encoding, arr,
+			    n, &msg, &msgLen) < 0)
 	{
 		writeMemo("[?] mailclo: can't build message; requeuing.");
 		sent = -1;
@@ -185,11 +194,11 @@ static void	sendAndAck(MailCloConfig *cfg, const char *recipient,
 	else
 	{
 		err[0] = '\0';
-		sent = mailSmtpSend(&cfg->server, cfg->sender, recipient,
-				msg, msgLen, err, sizeof(err));
+		sent = mailSmtpSend(&cfg->server, cfg->sender, recipient, msg,
+				msgLen, err, sizeof(err));
 		if (sent < 0)
 		{
-			char	memoBuf[512];
+			char memoBuf[512];
 
 			isprintf(memoBuf, sizeof(memoBuf),
 					"[?] mailclo: SMTP send failed: %s", err);
@@ -218,13 +227,13 @@ static void	sendAndAck(MailCloConfig *cfg, const char *recipient,
 	}
 }
 
-static void	flushPending(CloState *st, Pend *batch, int n)
+static void flushPending(CloState *st, Pend *batch, int n)
 {
-	Object		*zcos = MTAKE(n * sizeof(Object));
-	MailBundle	*arr = MTAKE(n * sizeof(MailBundle));
-	Pend		*p;
-	Pend		*next;
-	int		 i = 0;
+	Object	   *zcos = MTAKE(n * sizeof(Object));
+	MailBundle *arr = MTAKE(n * sizeof(MailBundle));
+	Pend	   *p;
+	Pend	   *next;
+	int	    i = 0;
 
 	if (zcos == NULL || arr == NULL)
 	{
@@ -261,9 +270,9 @@ static void	flushPending(CloState *st, Pend *batch, int n)
 	}
 }
 
-static void	*flushThread(void *parm)
+static void *flushThread(void *parm)
 {
-	CloState	*st = (CloState *) parm;
+	CloState *st = (CloState *) parm;
 
 	pthread_mutex_lock(&st->mtx);
 	while (1)
@@ -280,15 +289,15 @@ static void	*flushThread(void *parm)
 
 		if (st->count > 0)
 		{
-			time_t	now = time(NULL);
-			time_t	deadline = st->firstAt + st->cfg->digestSecs;
-			int	capHit = st->count >= st->cfg->maxBundles
-				|| (st->cfg->maxBytes > 0
-					&& st->bytes >= st->cfg->maxBytes);
+			time_t now = time(NULL);
+			time_t deadline = st->firstAt + st->cfg->digestSecs;
+			int    capHit = st->count >= st->cfg->maxBundles ||
+					(st->cfg->maxBytes > 0 &&
+							st->bytes >= st->cfg->maxBytes);
 
 			if (!st->shutdown && !capHit && now < deadline)
 			{
-				struct timespec	ts;
+				struct timespec ts;
 
 				ts.tv_sec = deadline;
 				ts.tv_nsec = 0;
@@ -297,8 +306,8 @@ static void	*flushThread(void *parm)
 			}
 
 			{
-				Pend	*batch = st->head;
-				int	 n = st->count;
+				Pend *batch = st->head;
+				int   n = st->count;
 
 				st->head = st->tail = NULL;
 				st->count = 0;
@@ -315,13 +324,13 @@ static void	*flushThread(void *parm)
 	return NULL;
 }
 
-/*	Read a dequeued bundle's bytes into a fresh buffer.		*/
-static unsigned char	*extractBundle(Sdr sdr, Object bundleZco, size_t *len)
+/* Read a dequeued bundle's bytes into a fresh buffer. */
+static unsigned char *extractBundle(Sdr sdr, Object bundleZco, size_t *len)
 {
-	unsigned int	bundleLength;
-	unsigned char  *buf;
-	ZcoReader	reader;
-	int		bytesToSend;
+	unsigned int   bundleLength;
+	unsigned char *buf;
+	ZcoReader      reader;
+	int	       bytesToSend;
 
 	CHKNULL(sdr_begin_xn(sdr));
 	bundleLength = zco_length(sdr, bundleZco);
@@ -355,41 +364,41 @@ static unsigned char	*extractBundle(Sdr sdr, Object bundleZco, size_t *len)
 	return buf;
 }
 
-/*	*	*	Main thread	*	*	*	*	*/
+/* Main thread */
 
-#if defined (ION_LWT)
-int	mailclo(saddr a1, saddr a2, saddr a3, saddr a4, saddr a5,
-		saddr a6, saddr a7, saddr a8, saddr a9, saddr a10)
+#if defined(ION_LWT)
+int mailclo(saddr a1, saddr a2, saddr a3, saddr a4, saddr a5, saddr a6,
+		saddr a7, saddr a8, saddr a9, saddr a10)
 {
-	char	*ductName = (char *) a1;
-	int	largc = 2;
-	char	*largv[2];
+	char *ductName = (char *) a1;
+	int   largc = 2;
+	char *largv[2];
 
 	largv[0] = "mailclo";
 	largv[1] = ductName;
 #else
-int	main(int argc, char *argv[])
+int main(int argc, char *argv[])
 {
-	char	*ductName = (argc > 1 ? argv[argc - 1] : NULL);
-	int	largc = argc;
-	char	**largv = argv;
+	char  *ductName = (argc > 1 ? argv[argc - 1] : NULL);
+	int    largc = argc;
+	char **largv = argv;
 #endif
-	VOutduct	*vduct;
-	PsmAddress	 vductElt;
-	Sdr		 sdr;
-	Object		 bundleZco;
-	BpAncillaryData	 ancillaryData;
-	MailCloConfig	 cfg;
-	CloState	 st;
-	pthread_t	 flusher;
-	int		 haveFlusher = 0;
+	VOutduct       *vduct;
+	PsmAddress	vductElt;
+	Sdr		sdr;
+	Object		bundleZco;
+	BpAncillaryData ancillaryData;
+	MailCloConfig	cfg;
+	CloState	st;
+	pthread_t	flusher;
+	int		haveFlusher = 0;
 
 	if (ductName == NULL)
 	{
 		PUTS("Usage: mailclo -S [user:pass@]host[:port] -f sender "
-			"[-u user] [-p pass] [-s] [-t] [-C cafile] [-n] "
-			"[-e attach|b64|raw] [-d secs] [-m maxbundles] "
-			"[-M maxbytes] <recipient>");
+		     "[-u user] [-p pass] [-s] [-t] [-C cafile] [-n] "
+		     "[-e attach|b64|raw] [-d secs] [-m maxbundles] "
+		     "[-M maxbytes] <recipient>");
 		return 0;
 	}
 
@@ -448,20 +457,20 @@ int	main(int argc, char *argv[])
 	}
 
 	{
-		char	memoBuf[1024];
+		char memoBuf[1024];
 
 		isprintf(memoBuf, sizeof(memoBuf),
-			"[i] mailclo is running, duct '%s', server '%s:%d', "
-			"encoding '%s', digest %ds.", ductName, cfg.server.host,
-			cfg.server.port, mailEncodingName(cfg.encoding),
-			cfg.digestSecs);
+				"[i] mailclo is running, duct '%s', server '%s:%d', "
+				"encoding '%s', digest %ds.",
+				ductName, cfg.server.host, cfg.server.port,
+				mailEncodingName(cfg.encoding), cfg.digestSecs);
 		writeMemo(memoBuf);
 	}
 
 	while (!(sm_SemEnded(vduct->semaphore)))
 	{
-		unsigned char	*bytes;
-		size_t		 len;
+		unsigned char *bytes;
+		size_t	       len;
 
 		if (bpDequeue(vduct, &bundleZco, &ancillaryData, -1) < 0)
 		{
@@ -469,14 +478,14 @@ int	main(int argc, char *argv[])
 			break;
 		}
 
-		if (bundleZco == 0)		/*	Outduct closed.	*/
+		if (bundleZco == 0) /* Outduct closed. */
 		{
 			writeMemo("[i] mailclo outduct closed.");
 			sm_SemEnd(mailcloSemaphore(NULL));
 			continue;
 		}
 
-		if (bundleZco == 1)	/*	Got a corrupt bundle.	*/
+		if (bundleZco == 1) /* Got a corrupt bundle. */
 		{
 			continue;
 		}
@@ -495,8 +504,8 @@ int	main(int argc, char *argv[])
 
 		if (cfg.digestSecs <= 0)
 		{
-			Object		zcos[1];
-			MailBundle	arr[1];
+			Object	   zcos[1];
+			MailBundle arr[1];
 
 			zcos[0] = bundleZco;
 			arr[0].bytes = bytes;
@@ -507,7 +516,7 @@ int	main(int argc, char *argv[])
 		}
 		else
 		{
-			Pend	*p = malloc(sizeof(Pend));
+			Pend *p = malloc(sizeof(Pend));
 
 			if (p == NULL)
 			{

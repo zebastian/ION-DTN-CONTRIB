@@ -1,32 +1,36 @@
-/*	dmxrecv.c:	test receiver for bpdemux's integration test.  Opens
-			an endpoint and prints one line per bundle:
+/*
+ * dmxrecv.c: test receiver for bpdemux's integration test.  Opens
+ * an endpoint and prints one line per bundle:
+ *
+ * src=<source EID> len=<payload bytes> text=<payload>
+ *
+ * until <count> bundles have come or <seconds> pass
+ * without one.  Exit 0 if all came, 1 if not.
+ */
 
-			  src=<source EID> len=<payload bytes> text=<payload>
-
-			until <count> bundles have come or <seconds> pass
-			without one.  Exit 0 if all came, 1 if not.	*/
-
-#include "platform.h"		/*	First: ION's feature-test macros.	*/
-#include "bp.h"
+// clang-format off
+#include "platform.h" /* First: ION's feature-test macros. */
+// clang-format on
 
 #include <stdio.h>
 #include <stdlib.h>
+#include "bp.h"
 
-#define	MAX_TEXT	64
+#define MAX_TEXT 64
 
-int	main(int argc, char **argv)
+int main(int argc, char **argv)
 {
-	BpSAP		sap;
-	BpDelivery	dlv;
-	ZcoReader	reader;
-	Sdr		sdr;
-	char		text[MAX_TEXT + 1];
-	vast		len;
-	int		got;
-	int		want;
-	int		seconds;
-	int		n = 0;
-	int		i;
+	BpSAP	   sap;
+	BpDelivery dlv;
+	ZcoReader  reader;
+	Sdr	   sdr;
+	char	   text[MAX_TEXT + 1];
+	vast	   len;
+	int	   got;
+	int	   want;
+	int	   seconds;
+	int	   n = 0;
+	int	   i;
 
 	if (argc != 4)
 	{

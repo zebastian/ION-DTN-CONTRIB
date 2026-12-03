@@ -1,41 +1,43 @@
-/*	quotarules.c:	rules, EID patterns, token buckets and the state
-			file format of the quota CLA (see quotarules.h).
-			Plain C, no ION.				*/
+/*
+ * quotarules.c: rules, EID patterns, token buckets and the state
+ * file format of the quota CLA (see quotarules.h).
+ * Plain C, no ION.
+ */
 
-#define _POSIX_C_SOURCE 200809L	/*	strdup and friends.	*/
+#define _POSIX_C_SOURCE 200809L /* strdup and friends. */
 
 #include "quotarules.h"
-
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-/*	*	*	Arithmetic	*	*	*	*	*/
+/* Arithmetic */
 
-/*	Token arithmetic multiplies counts of up to 10^12 by spans of
- *	up to 2^55 ms, which overflows 64 bits.  These do the 128-bit
- *	steps portably: no __int128 on 32-bit targets.		*/
+/*
+ * Token arithmetic multiplies counts of up to 10^12 by spans of
+ * up to 2^55 ms, which overflows 64 bits.  These do the 128-bit
+ * steps portably: no __int128 on 32-bit targets.
+ */
 
-static void	mul64(uint64_t a, uint64_t b, uint64_t *hi, uint64_t *lo)
+static void mul64(uint64_t a, uint64_t b, uint64_t *hi, uint64_t *lo)
 {
-	uint64_t	aLo = a & 0xffffffffU;
-	uint64_t	aHi = a >> 32;
-	uint64_t	bLo = b & 0xffffffffU;
-	uint64_t	bHi = b >> 32;
-	uint64_t	ll = aLo * bLo;
-	uint64_t	lh = aLo * bHi;
-	uint64_t	hl = aHi * bLo;
-	uint64_t	hh = aHi * bHi;
-	uint64_t	mid = (ll >> 32) + (lh & 0xffffffffU)
-				+ (hl & 0xffffffffU);
+	uint64_t aLo = a & 0xffffffffU;
+	uint64_t aHi = a >> 32;
+	uint64_t bLo = b & 0xffffffffU;
+	uint64_t bHi = b >> 32;
+	uint64_t ll = aLo * bLo;
+	uint64_t lh = aLo * bHi;
+	uint64_t hl = aHi * bLo;
+	uint64_t hh = aHi * bHi;
+	uint64_t mid = (ll >> 32) + (lh & 0xffffffffU) + (hl & 0xffffffffU);
 
 	*lo = (mid << 32) | (ll & 0xffffffffU);
 	*hi = hh + (lh >> 32) + (hl >> 32) + (mid >> 32);
 }
 
-static void	add128(uint64_t *hi, uint64_t *lo, uint64_t v)
+static void add128(uint64_t *hi, uint64_t *lo, uint64_t v)
 {
-	uint64_t	sum = *lo + v;
+	uint64_t sum = *lo + v;
 
 	if (sum < *lo)
 	{
@@ -45,7 +47,7 @@ static void	add128(uint64_t *hi, uint64_t *lo, uint64_t v)
 	*lo = sum;
 }
 
-static void	sub128(uint64_t *hi, uint64_t *lo, uint64_t v)
+static void sub128(uint64_t *hi, uint64_t *lo, uint64_t v)
 {
 	if (*lo < v)
 	{
@@ -55,13 +57,15 @@ static void	sub128(uint64_t *hi, uint64_t *lo, uint64_t v)
 	*lo -= v;
 }
 
-/*	(hi:lo) / d, saturating at UINT64_MAX when the quotient does not
- *	fit; the remainder goes to *rem (undefined when saturated).	*/
-static uint64_t	div128(uint64_t hi, uint64_t lo, uint64_t d, uint64_t *rem)
+/*
+ * (hi:lo) / d, saturating at UINT64_MAX when the quotient does not
+ * fit; the remainder goes to *rem (undefined when saturated).
+ */
+static uint64_t div128(uint64_t hi, uint64_t lo, uint64_t d, uint64_t *rem)
 {
-	uint64_t	r = hi;
-	uint64_t	q = 0;
-	int		i;
+	uint64_t r = hi;
+	uint64_t q = 0;
+	int	 i;
 
 	if (hi >= d)
 	{
@@ -71,7 +75,7 @@ static uint64_t	div128(uint64_t hi, uint64_t lo, uint64_t d, uint64_t *rem)
 
 	for (i = 63; i >= 0; i--)
 	{
-		uint64_t	carry = r >> 63;
+		uint64_t carry = r >> 63;
 
 		r = (r << 1) | ((lo >> i) & 1U);
 		q <<= 1;
@@ -86,15 +90,17 @@ static uint64_t	div128(uint64_t hi, uint64_t lo, uint64_t d, uint64_t *rem)
 	return q;
 }
 
-/*	*	*	Numbers	*	*	*	*	*	*/
+/* Numbers */
 
-/*	Leading decimal digits of text, at least one; the rest is left
- *	in *end.  -1 on overflow of limit.				*/
-static int	parseDigits(const char *text, uint64_t limit, uint64_t *value,
-			const char **end)
+/*
+ * Leading decimal digits of text, at least one; the rest is left
+ * in *end.  -1 on overflow of limit.
+ */
+static int parseDigits(const char *text, uint64_t limit, uint64_t *value,
+		const char **end)
 {
-	uint64_t	v = 0;
-	const char	*cursor = text;
+	uint64_t    v = 0;
+	const char *cursor = text;
 
 	if (*cursor < '0' || *cursor > '9')
 	{
@@ -103,7 +109,7 @@ static int	parseDigits(const char *text, uint64_t limit, uint64_t *value,
 
 	while (*cursor >= '0' && *cursor <= '9')
 	{
-		uint64_t	digit = (uint64_t) (*cursor - '0');
+		uint64_t digit = (uint64_t) (*cursor - '0');
 
 		if (v > (limit - digit) / 10)
 		{
@@ -119,11 +125,11 @@ static int	parseDigits(const char *text, uint64_t limit, uint64_t *value,
 	return 0;
 }
 
-int	quotaParseCount(const char *text, uint64_t *value)
+int quotaParseCount(const char *text, uint64_t *value)
 {
-	uint64_t	v;
-	uint64_t	scale = 1;
-	const char	*end;
+	uint64_t    v;
+	uint64_t    scale = 1;
+	const char *end;
 
 	if (text == NULL || parseDigits(text, QUOTA_MAX_COUNT, &v, &end) < 0)
 	{
@@ -163,11 +169,11 @@ int	quotaParseCount(const char *text, uint64_t *value)
 	return 0;
 }
 
-int	quotaParsePeriod(const char *text, uint32_t *seconds)
+int quotaParsePeriod(const char *text, uint32_t *seconds)
 {
-	uint64_t	v;
-	uint64_t	scale = 1;
-	const char	*end;
+	uint64_t    v;
+	uint64_t    scale = 1;
+	const char *end;
 
 	if (text == NULL || parseDigits(text, QUOTA_MAX_PERIOD_S, &v, &end) < 0)
 	{
@@ -211,11 +217,11 @@ int	quotaParsePeriod(const char *text, uint32_t *seconds)
 	return 0;
 }
 
-int	quotaParseRate(const char *text, uint64_t *count, uint32_t *seconds)
+int quotaParseRate(const char *text, uint64_t *count, uint32_t *seconds)
 {
-	char		buf[64];
-	const char	*slash;
-	size_t		len;
+	char	    buf[64];
+	const char *slash;
+	size_t	    len;
 
 	if (text == NULL || (slash = strchr(text, '/')) == NULL)
 	{
@@ -230,8 +236,8 @@ int	quotaParseRate(const char *text, uint64_t *count, uint32_t *seconds)
 
 	memcpy(buf, text, len);
 	buf[len] = '\0';
-	if (quotaParseCount(buf, count) < 0 || *count == 0
-	|| quotaParsePeriod(slash + 1, seconds) < 0)
+	if (quotaParseCount(buf, count) < 0 || *count == 0 ||
+			quotaParsePeriod(slash + 1, seconds) < 0)
 	{
 		return -1;
 	}
@@ -239,7 +245,7 @@ int	quotaParseRate(const char *text, uint64_t *count, uint32_t *seconds)
 	return 0;
 }
 
-void	quotaFormatCount(uint64_t value, char *buf, size_t size)
+void quotaFormatCount(uint64_t value, char *buf, size_t size)
 {
 	if (value != 0 && value % 1000000000U == 0)
 	{
@@ -262,7 +268,7 @@ void	quotaFormatCount(uint64_t value, char *buf, size_t size)
 	}
 }
 
-void	quotaFormatPeriod(uint32_t seconds, char *buf, size_t size)
+void quotaFormatPeriod(uint32_t seconds, char *buf, size_t size)
 {
 	if (seconds != 0 && seconds % 86400U == 0)
 	{
@@ -282,7 +288,7 @@ void	quotaFormatPeriod(uint32_t seconds, char *buf, size_t size)
 	}
 }
 
-int	quotaParseKind(const char *text, QuotaKind *kind)
+int quotaParseKind(const char *text, QuotaKind *kind)
 {
 	if (text != NULL && strcmp(text, "bytes") == 0)
 	{
@@ -299,12 +305,12 @@ int	quotaParseKind(const char *text, QuotaKind *kind)
 	return -1;
 }
 
-const char	*quotaKindName(QuotaKind kind)
+const char *quotaKindName(QuotaKind kind)
 {
 	return kind == QuotaBundles ? "bundles" : "bytes";
 }
 
-int	quotaParseAction(const char *text, QuotaAction *action)
+int quotaParseAction(const char *text, QuotaAction *action)
 {
 	if (text == NULL)
 	{
@@ -331,7 +337,7 @@ int	quotaParseAction(const char *text, QuotaAction *action)
 	return 0;
 }
 
-const char	*quotaActionName(QuotaAction action)
+const char *quotaActionName(QuotaAction action)
 {
 	switch (action)
 	{
@@ -346,13 +352,13 @@ const char	*quotaActionName(QuotaAction action)
 	}
 }
 
-/*	*	*	EID patterns	*	*	*	*	*/
+/* EID patterns */
 
-/*	A node or service number: digits only, at most 64 bits.	*/
-static int	parseNumber(const char *text, size_t len, uint64_t *value)
+/* A node or service number: digits only, at most 64 bits. */
+static int parseNumber(const char *text, size_t len, uint64_t *value)
 {
-	char		buf[24];
-	const char	*end;
+	char	    buf[24];
+	const char *end;
 
 	if (len == 0 || len >= sizeof buf)
 	{
@@ -369,12 +375,12 @@ static int	parseNumber(const char *text, size_t len, uint64_t *value)
 	return 0;
 }
 
-static int	parseIpnPattern(const char *ssp, QuotaPattern *pattern)
+static int parseIpnPattern(const char *ssp, QuotaPattern *pattern)
 {
-	const char	*dot = strchr(ssp, '.');
-	const char	*dash;
-	const char	*service;
-	size_t		nodeLen;
+	const char *dot = strchr(ssp, '.');
+	const char *dash;
+	const char *service;
+	size_t	    nodeLen;
 
 	if (dot == NULL)
 	{
@@ -400,10 +406,11 @@ static int	parseIpnPattern(const char *ssp, QuotaPattern *pattern)
 			pattern->nodeHi = pattern->nodeLo;
 		}
 		else if (parseNumber(ssp, (size_t) (dash - ssp),
-				&pattern->nodeLo) < 0
-		|| parseNumber(dash + 1, nodeLen - (size_t) (dash - ssp) - 1,
-				&pattern->nodeHi) < 0
-		|| pattern->nodeLo > pattern->nodeHi)
+					 &pattern->nodeLo) < 0 ||
+				parseNumber(dash + 1,
+						nodeLen - (size_t) (dash - ssp) - 1,
+						&pattern->nodeHi) < 0 ||
+				pattern->nodeLo > pattern->nodeHi)
 		{
 			return -1;
 		}
@@ -422,11 +429,11 @@ static int	parseIpnPattern(const char *ssp, QuotaPattern *pattern)
 	return 0;
 }
 
-int	quotaPatternParse(const char *text, QuotaPattern *pattern)
+int quotaPatternParse(const char *text, QuotaPattern *pattern)
 {
-	size_t		len;
-	size_t		i;
-	const char	*star;
+	size_t	    len;
+	size_t	    i;
+	const char *star;
 
 	if (text == NULL || pattern == NULL)
 	{
@@ -442,7 +449,7 @@ int	quotaPatternParse(const char *text, QuotaPattern *pattern)
 
 	for (i = 0; i < len; i++)
 	{
-		unsigned char	c = (unsigned char) text[i];
+		unsigned char c = (unsigned char) text[i];
 
 		if (c <= ' ' || c >= 0x7f)
 		{
@@ -463,8 +470,10 @@ int	quotaPatternParse(const char *text, QuotaPattern *pattern)
 		return parseIpnPattern(text + 4, pattern);
 	}
 
-	/*	Otherwise '*' may only end the pattern, so nobody writes
-	 *	a glob that quietly means something else.		*/
+	/*
+	 * Otherwise '*' may only end the pattern, so nobody writes
+	 * a glob that quietly means something else.
+	 */
 
 	star = strchr(text, '*');
 	if (star == NULL)
@@ -484,13 +493,15 @@ int	quotaPatternParse(const char *text, QuotaPattern *pattern)
 	return 0;
 }
 
-/*	Splits "ipn:N.S" or "ipn:A.N.S" into numbers; returns how many
- *	elements it found (2 or 3), or -1 if the EID is not ipn.	*/
-static int	splitIpnEid(const char *eid, uint64_t elements[3])
+/*
+ * Splits "ipn:N.S" or "ipn:A.N.S" into numbers; returns how many
+ * elements it found (2 or 3), or -1 if the EID is not ipn.
+ */
+static int splitIpnEid(const char *eid, uint64_t elements[3])
 {
-	const char	*cursor;
-	const char	*end;
-	int		n = 0;
+	const char *cursor;
+	const char *end;
+	int	    n = 0;
 
 	if (strncmp(eid, "ipn:", 4) != 0)
 	{
@@ -500,8 +511,9 @@ static int	splitIpnEid(const char *eid, uint64_t elements[3])
 	cursor = eid + 4;
 	for (;;)
 	{
-		if (n == 3 || parseDigits(cursor, UINT64_MAX, &elements[n],
-				&end) < 0)
+		if (n == 3 ||
+				parseDigits(cursor, UINT64_MAX, &elements[n],
+						&end) < 0)
 		{
 			return -1;
 		}
@@ -523,10 +535,10 @@ static int	splitIpnEid(const char *eid, uint64_t elements[3])
 	return n >= 2 ? n : -1;
 }
 
-int	quotaPatternMatch(const QuotaPattern *pattern, const char *eid)
+int quotaPatternMatch(const QuotaPattern *pattern, const char *eid)
 {
-	uint64_t	elements[3];
-	int		n;
+	uint64_t elements[3];
+	int	 n;
 
 	if (pattern == NULL || eid == NULL)
 	{
@@ -556,8 +568,9 @@ int	quotaPatternMatch(const QuotaPattern *pattern, const char *eid)
 			return pattern->anyNode && pattern->anyService;
 		}
 
-		if (!pattern->anyNode && (elements[0] < pattern->nodeLo
-				|| elements[0] > pattern->nodeHi))
+		if (!pattern->anyNode &&
+				(elements[0] < pattern->nodeLo ||
+						elements[0] > pattern->nodeHi))
 		{
 			return 0;
 		}
@@ -568,14 +581,14 @@ int	quotaPatternMatch(const QuotaPattern *pattern, const char *eid)
 	return 0;
 }
 
-/*	*	*	Rules	*	*	*	*	*	*/
+/* Rules */
 
-static int	printableWord(const char *word, size_t max);
+static int printableWord(const char *word, size_t max);
 
-int	quotaValidName(const char *name)
+int quotaValidName(const char *name)
 {
-	size_t	len;
-	size_t	i;
+	size_t len;
+	size_t i;
 
 	if (name == NULL)
 	{
@@ -590,11 +603,11 @@ int	quotaValidName(const char *name)
 
 	for (i = 0; i < len; i++)
 	{
-		char	c = name[i];
+		char c = name[i];
 
-		if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
-				|| (c >= '0' && c <= '9') || c == '_'
-				|| c == '-' || c == '.'))
+		if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+				    (c >= '0' && c <= '9') || c == '_' ||
+				    c == '-' || c == '.'))
 		{
 			return 0;
 		}
@@ -603,9 +616,9 @@ int	quotaValidName(const char *name)
 	return 1;
 }
 
-static int	setPattern(char *field, const char *text, const char **why)
+static int setPattern(char *field, const char *text, const char **why)
 {
-	QuotaPattern	pattern;
+	QuotaPattern pattern;
 
 	if (field[0] != '\0')
 	{
@@ -619,16 +632,15 @@ static int	setPattern(char *field, const char *text, const char **why)
 		return -1;
 	}
 
-	strcpy(field, text);		/*	Length checked by parse.	*/
+	strcpy(field, text); /* Length checked by parse. */
 	return 0;
 }
 
-int	quotaParseRule(int argc, char **argv, QuotaRule *rule,
-		const char **why)
+int quotaParseRule(int argc, char **argv, QuotaRule *rule, const char **why)
 {
-	QuotaRule	r;
-	const char	*duct;
-	int		i;
+	QuotaRule   r;
+	const char *duct;
+	int	    i;
 
 	*why = NULL;
 	if (argc < 2)
@@ -669,9 +681,9 @@ int	quotaParseRule(int argc, char **argv, QuotaRule *rule,
 	strcpy(r.duct, duct);
 	for (i = 2; i < argc; i++)
 	{
-		const char	*key = argv[i];
-		const char	*value = (i + 1 < argc) ? argv[i + 1] : NULL;
-		char		*field = NULL;
+		const char *key = argv[i];
+		const char *value = (i + 1 < argc) ? argv[i + 1] : NULL;
+		char	   *field = NULL;
 
 		if (value == NULL)
 		{
@@ -727,14 +739,14 @@ int	quotaParseRule(int argc, char **argv, QuotaRule *rule,
 	return 0;
 }
 
-int	quotaFindSpec(const QuotaRule *rule, QuotaKind kind, uint32_t periodS)
+int quotaFindSpec(const QuotaRule *rule, QuotaKind kind, uint32_t periodS)
 {
-	int	i;
+	int i;
 
 	for (i = 0; i < rule->quotaCount && i < QUOTA_MAX_QUOTAS; i++)
 	{
-		if (rule->quotas[i].kind == kind
-		&& rule->quotas[i].periodS == periodS)
+		if (rule->quotas[i].kind == kind &&
+				rule->quotas[i].periodS == periodS)
 		{
 			return i;
 		}
@@ -743,10 +755,10 @@ int	quotaFindSpec(const QuotaRule *rule, QuotaKind kind, uint32_t periodS)
 	return -1;
 }
 
-void	quotaFormatRule(const QuotaRule *rule, char *buf, size_t size)
+void quotaFormatRule(const QuotaRule *rule, char *buf, size_t size)
 {
-	char	hold[32];
-	size_t	len;
+	char   hold[32];
+	size_t len;
 
 	snprintf(buf, size, "%s quota/%s", rule->name, rule->duct);
 	if (rule->src[0])
@@ -776,18 +788,20 @@ void	quotaFormatRule(const QuotaRule *rule, char *buf, size_t size)
 	}
 }
 
-/*	*	*	Token buckets	*	*	*	*	*/
+/* Token buckets */
 
-/*	Bound on the debt and on a single charge, far from overflow.	*/
-#define	BUCKET_FLOOR	(INT64_MIN / 4)
-#define	CHARGE_MAX	((uint64_t) (INT64_MAX / 4))
+/* Bound on the debt and on a single charge, far from overflow. */
+#define BUCKET_FLOOR (INT64_MIN / 4)
+#define CHARGE_MAX   ((uint64_t) (INT64_MAX / 4))
 
-/*	Refill accrues at most 2^20 periods at once, so that what it
- *	adds, count * 2^20, stays inside int64.			*/
-#define	MAX_ACCRUAL	(1U << 20)
+/*
+ * Refill accrues at most 2^20 periods at once, so that what it
+ * adds, count * 2^20, stays inside int64.
+ */
+#define MAX_ACCRUAL  (1U << 20)
 
-void	quotaBucketInit(QuotaBucket *bucket, uint64_t count,
-		uint64_t periodMs, uint64_t nowMs)
+void quotaBucketInit(QuotaBucket *bucket, uint64_t count, uint64_t periodMs,
+		uint64_t nowMs)
 {
 	bucket->count = count > 0 ? count : 1;
 	bucket->periodMs = periodMs > 0 ? periodMs : 1;
@@ -796,17 +810,17 @@ void	quotaBucketInit(QuotaBucket *bucket, uint64_t count,
 	bucket->stampMs = nowMs;
 }
 
-static int	bucketFull(const QuotaBucket *bucket)
+static int bucketFull(const QuotaBucket *bucket)
 {
 	return bucket->level >= (int64_t) bucket->count;
 }
 
-void	quotaBucketRefill(QuotaBucket *bucket, uint64_t nowMs)
+void quotaBucketRefill(QuotaBucket *bucket, uint64_t nowMs)
 {
-	uint64_t	elapsed;
-	uint64_t	hi;
-	uint64_t	lo;
-	uint64_t	add;
+	uint64_t elapsed;
+	uint64_t hi;
+	uint64_t lo;
+	uint64_t add;
 
 	if (nowMs <= bucket->stampMs)
 	{
@@ -839,7 +853,7 @@ void	quotaBucketRefill(QuotaBucket *bucket, uint64_t nowMs)
 	}
 }
 
-int	quotaBucketFits(const QuotaBucket *bucket, uint64_t amount)
+int quotaBucketFits(const QuotaBucket *bucket, uint64_t amount)
 {
 	if (amount > bucket->count)
 	{
@@ -849,7 +863,7 @@ int	quotaBucketFits(const QuotaBucket *bucket, uint64_t amount)
 	return bucket->level >= (int64_t) amount;
 }
 
-void	quotaBucketCharge(QuotaBucket *bucket, uint64_t amount)
+void quotaBucketCharge(QuotaBucket *bucket, uint64_t amount)
 {
 	if (amount > CHARGE_MAX)
 	{
@@ -864,21 +878,23 @@ void	quotaBucketCharge(QuotaBucket *bucket, uint64_t amount)
 	}
 }
 
-uint64_t	quotaBucketWaitMs(const QuotaBucket *bucket, uint64_t amount)
+uint64_t quotaBucketWaitMs(const QuotaBucket *bucket, uint64_t amount)
 {
-	uint64_t	target = amount > bucket->count ? bucket->count : amount;
-	uint64_t	need;
-	uint64_t	hi;
-	uint64_t	lo;
-	uint64_t	rem;
+	uint64_t target = amount > bucket->count ? bucket->count : amount;
+	uint64_t need;
+	uint64_t hi;
+	uint64_t lo;
+	uint64_t rem;
 
 	if (bucket->level >= (int64_t) target)
 	{
 		return 0;
 	}
 
-	/*	Tokens short, in units of 1/periodMs, less the fraction
-	 *	already accrued; then ceil(that / count) ms.		*/
+	/*
+	 * Tokens short, in units of 1/periodMs, less the fraction
+	 * already accrued; then ceil(that / count) ms.
+	 */
 
 	need = (uint64_t) ((int64_t) target - bucket->level);
 	mul64(need, bucket->periodMs, &hi, &lo);
@@ -887,12 +903,11 @@ uint64_t	quotaBucketWaitMs(const QuotaBucket *bucket, uint64_t amount)
 	return div128(hi, lo, bucket->count, &rem);
 }
 
-void	quotaBucketResize(QuotaBucket *bucket, uint64_t count,
-		uint64_t periodMs)
+void quotaBucketResize(QuotaBucket *bucket, uint64_t count, uint64_t periodMs)
 {
-	uint64_t	hi;
-	uint64_t	lo;
-	uint64_t	rem;
+	uint64_t hi;
+	uint64_t lo;
+	uint64_t rem;
 
 	if (count == 0)
 	{
@@ -924,14 +939,14 @@ void	quotaBucketResize(QuotaBucket *bucket, uint64_t count,
 	}
 }
 
-/*	*	*	State file	*	*	*	*	*/
+/* State file */
 
-#define	STATE_LINE_MAX	1024
-#define	STATE_MAX_TOKENS	12
+#define STATE_LINE_MAX	 1024
+#define STATE_MAX_TOKENS 12
 
-static int	parseU64(const char *text, uint64_t *value)
+static int parseU64(const char *text, uint64_t *value)
 {
-	const char	*end;
+	const char *end;
 
 	if (parseDigits(text, UINT64_MAX, value, &end) < 0 || *end != '\0')
 	{
@@ -941,20 +956,21 @@ static int	parseU64(const char *text, uint64_t *value)
 	return 0;
 }
 
-static int	parseI64(const char *text, int64_t *value)
+static int parseI64(const char *text, int64_t *value)
 {
-	uint64_t	magnitude;
+	uint64_t magnitude;
 
 	if (text[0] == '-')
 	{
-		if (parseU64(text + 1, &magnitude) < 0
-		|| magnitude > (uint64_t) INT64_MAX + 1U)
+		if (parseU64(text + 1, &magnitude) < 0 ||
+				magnitude > (uint64_t) INT64_MAX + 1U)
 		{
 			return -1;
 		}
 
-		*value = magnitude == (uint64_t) INT64_MAX + 1U ? INT64_MIN
-				: -(int64_t) magnitude;
+		*value = magnitude == (uint64_t) INT64_MAX + 1U ?
+				INT64_MIN :
+				-(int64_t) magnitude;
 		return 0;
 	}
 
@@ -967,11 +983,11 @@ static int	parseI64(const char *text, int64_t *value)
 	return 0;
 }
 
-/*	1 to max visible ASCII characters, as duct names in the file.	*/
-static int	printableWord(const char *word, size_t max)
+/* 1 to max visible ASCII characters, as duct names in the file. */
+static int printableWord(const char *word, size_t max)
 {
-	size_t	len = strlen(word);
-	size_t	i;
+	size_t len = strlen(word);
+	size_t i;
 
 	if (len == 0 || len > max)
 	{
@@ -980,7 +996,7 @@ static int	printableWord(const char *word, size_t max)
 
 	for (i = 0; i < len; i++)
 	{
-		unsigned char	c = (unsigned char) word[i];
+		unsigned char c = (unsigned char) word[i];
 
 		if (c <= ' ' || c >= 0x7f)
 		{
@@ -991,17 +1007,17 @@ static int	printableWord(const char *word, size_t max)
 	return 1;
 }
 
-int	quotaParseStateLine(const char *line, QuotaStateLine *out)
+int quotaParseStateLine(const char *line, QuotaStateLine *out)
 {
-	char		buf[STATE_LINE_MAX];
-	char		*tokens[STATE_MAX_TOKENS + 1];
-	char		*save = NULL;
-	char		*token;
-	int		n = 0;
-	size_t		len;
-	uint64_t	u;
-	uint64_t	*counters[8];
-	int		i;
+	char	  buf[STATE_LINE_MAX];
+	char	 *tokens[STATE_MAX_TOKENS + 1];
+	char	 *save = NULL;
+	char	 *token;
+	int	  n = 0;
+	size_t	  len;
+	uint64_t  u;
+	uint64_t *counters[8];
+	int	  i;
 
 	memset(out, 0, sizeof *out);
 	out->type = QuotaLineOther;
@@ -1013,8 +1029,8 @@ int	quotaParseStateLine(const char *line, QuotaStateLine *out)
 	len = strlen(line);
 	if (len >= sizeof buf)
 	{
-		return (line[0] == 'b' || line[0] == 'c' || line[0] == 'q')
-				? -1 : 0;
+		return (line[0] == 'b' || line[0] == 'c' || line[0] == 'q') ? -1 :
+									      0;
 	}
 
 	memcpy(buf, line, len + 1);
@@ -1037,10 +1053,10 @@ int	quotaParseStateLine(const char *line, QuotaStateLine *out)
 	if (strcmp(tokens[0], "quota-state") == 0)
 	{
 		out->type = QuotaLineHeader;
-		if (n != 5 || strcmp(tokens[1], "1") != 0
-		|| !printableWord(tokens[2], QUOTA_DUCT_LEN)
-		|| parseI64(tokens[3], &out->unixTime) < 0
-		|| parseU64(tokens[4], &u) < 0 || u > UINT32_MAX)
+		if (n != 5 || strcmp(tokens[1], "1") != 0 ||
+				!printableWord(tokens[2], QUOTA_DUCT_LEN) ||
+				parseI64(tokens[3], &out->unixTime) < 0 ||
+				parseU64(tokens[4], &u) < 0 || u > UINT32_MAX)
 		{
 			return -1;
 		}
@@ -1053,12 +1069,12 @@ int	quotaParseStateLine(const char *line, QuotaStateLine *out)
 	if (strcmp(tokens[0], "b") == 0)
 	{
 		out->type = QuotaLineBucket;
-		if (n != 6 || !quotaValidName(tokens[1])
-		|| quotaParseKind(tokens[2], &out->kind) < 0
-		|| parseU64(tokens[3], &u) < 0 || u == 0
-		|| u > QUOTA_MAX_PERIOD_S
-		|| parseI64(tokens[4], &out->level) < 0
-		|| parseU64(tokens[5], &out->frac) < 0)
+		if (n != 6 || !quotaValidName(tokens[1]) ||
+				quotaParseKind(tokens[2], &out->kind) < 0 ||
+				parseU64(tokens[3], &u) < 0 || u == 0 ||
+				u > QUOTA_MAX_PERIOD_S ||
+				parseI64(tokens[4], &out->level) < 0 ||
+				parseU64(tokens[5], &out->frac) < 0)
 		{
 			return -1;
 		}
@@ -1099,10 +1115,10 @@ int	quotaParseStateLine(const char *line, QuotaStateLine *out)
 	return 0;
 }
 
-int	quotaFormatStateLine(const QuotaStateLine *line, char *buf, size_t size)
+int quotaFormatStateLine(const QuotaStateLine *line, char *buf, size_t size)
 {
-	const QuotaCounters	*c = &line->counters;
-	int			n;
+	const QuotaCounters *c = &line->counters;
+	int		     n;
 
 	switch (line->type)
 	{
@@ -1123,8 +1139,7 @@ int	quotaFormatStateLine(const QuotaStateLine *line, char *buf, size_t size)
 	case QuotaLineCounters:
 		n = snprintf(buf, size,
 				"c %s %llu %llu %llu %llu %llu %llu %llu %llu\n",
-				line->name,
-				(unsigned long long) c->passed,
+				line->name, (unsigned long long) c->passed,
 				(unsigned long long) c->passedBytes,
 				(unsigned long long) c->held,
 				(unsigned long long) c->heldBytes,

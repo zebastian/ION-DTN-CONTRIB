@@ -1,21 +1,23 @@
 /*
-	tcpv4session.c:	TCPCLv4 (RFC 9174) session engine.
+ * tcpv4session.c: TCPCLv4 (RFC 9174) session engine.
+ *
+ * The engine proper: the listening socket that accepts
+ * inbound TCP connections, the on-demand outbound ones
+ * and their reconnection backoff, the list of live
+ * sessions, and the two engine threads.
+ *
+ * Each session gets a receiver thread that runs the
+ * negotiation (tcpv4negotiate.c) and then the message
+ * loop (tcpv4rx.c); the clock thread drives keepalives,
+ * timeouts and idle session termination.  Bundle
+ * transmission (tcpv4tx.c) is done by the caller's
+ * sender threads.
+ */
 
-			The engine proper: the listening socket that accepts
-			inbound TCP connections, the on-demand outbound ones
-			and their reconnection backoff, the list of live
-			sessions, and the two engine threads.
+// clang-format off
+#include "platform.h" /* First: ION's feature-test macros. */
+// clang-format on
 
-			Each session gets a receiver thread that runs the
-			negotiation (tcpv4negotiate.c) and then the message
-			loop (tcpv4rx.c); the clock thread drives keepalives,
-			timeouts and idle session termination.  Bundle
-			transmission (tcpv4tx.c) is done by the caller's
-			sender threads.
-								*/
-
-#include "platform.h"		/*	First: ION's feature-test macros.	*/
-#include "tcpv4sessint.h"
 #include <errno.h>
 #include <netdb.h>
 #include <poll.h>
@@ -24,15 +26,18 @@
 #include <sys/socket.h>
 #include <sys/types.h>
 #include "ioncompat.h"
+#include "tcpv4sessint.h"
 
-/*	*	*	Session lifecycle	*	*	*	*/
+/* Session lifecycle */
 
 static void freeConn(Tcpv4Conn *conn)
 {
-	/*	Every bundle still queued or outstanding is reported as a
-	 *	failed transmission, so that BP requeues it.  By now the
-	 *	session's own threads have been joined and no sender still
-	 *	holds it, so nothing else can touch the lists.		*/
+	/*
+	 * Every bundle still queued or outstanding is reported as a
+	 * failed transmission, so that BP requeues it.  By now the
+	 * session's own threads have been joined and no sender still
+	 * holds it, so nothing else can touch the lists.
+	 */
 
 	tcpv4TxDrain(conn);
 
@@ -89,12 +94,14 @@ static void freeConn(Tcpv4Conn *conn)
 	MRELEASE(conn);
 }
 
-/*	Say so when a second established session to the same node appears.
- *	Two nodes that dial each other at the same time get two sessions,
- *	which RFC 9174 neither forbids nor resolves; sender selection
- *	settles on one of them (see findConn) and the other falls idle, but
- *	an operator who is paying for the second connection should be able
- *	to see that it is there.					*/
+/*
+ * Say so when a second established session to the same node appears.
+ * Two nodes that dial each other at the same time get two sessions,
+ * which RFC 9174 neither forbids nor resolves; sender selection
+ * settles on one of them (see findConn) and the other falls idle, but
+ * an operator who is paying for the second connection should be able
+ * to see that it is there.
+ */
 
 static void noteDuplicateSession(Tcpv4Conn *conn)
 {
@@ -110,8 +117,8 @@ static void noteDuplicateSession(Tcpv4Conn *conn)
 	pthread_mutex_lock(&e->mutex);
 	for (other = e->conns; other != NULL; other = other->next)
 	{
-		if (other == conn || other->failed || other->receiverDone
-				|| other->state != TCS_ESTABLISHED)
+		if (other == conn || other->failed || other->receiverDone ||
+				other->state != TCS_ESTABLISHED)
 		{
 			continue;
 		}
@@ -138,9 +145,11 @@ static void *receiverThread(void *parm)
 	Tcpv4Engine *e = conn->owner;
 	int	     established = (tcpv4Establish(conn) == 0);
 
-	/*	RFC 9174 4.1: the reconnection backoff advances on anything
-	 *	that kept a session from being established, and resets only
-	 *	on one that was.					*/
+	/*
+	 * RFC 9174 4.1: the reconnection backoff advances on anything
+	 * that kept a session from being established, and resets only
+	 * on one that was.
+	 */
 
 	tcpv4DialOutcome(conn, established);
 
@@ -156,14 +165,15 @@ static void *receiverThread(void *parm)
 		}
 		else
 		{
-			/*	The transmit and delivery threads live
-			 *	exactly as long as the message loop, and are
-			 *	started and joined here so that both are gone
-			 *	before the session is declared finished.	*/
+			/*
+			 * The transmit and delivery threads live
+			 * exactly as long as the message loop, and are
+			 * started and joined here so that both are gone
+			 * before the session is declared finished.
+			 */
 
 			if (pthread_begin(&conn->xmit, NULL, tcpv4XmitThread,
-					    conn)
-					== 0)
+					    conn) == 0)
 			{
 				conn->hasXmit = 1;
 			}
@@ -174,9 +184,8 @@ static void *receiverThread(void *parm)
 						conn->peerName);
 			}
 
-			if (pthread_begin(&conn->dlv, NULL,
-					    tcpv4DeliveryThread, conn)
-					== 0)
+			if (pthread_begin(&conn->dlv, NULL, tcpv4DeliveryThread,
+					    conn) == 0)
 			{
 				conn->hasDlv = 1;
 			}
@@ -189,13 +198,14 @@ static void *receiverThread(void *parm)
 
 			if (conn->hasXmit && conn->hasDlv)
 			{
-				conn->cleanClose
-						= (tcpv4MessageLoop(conn) == 0);
+				conn->cleanClose = (tcpv4MessageLoop(conn) == 0);
 			}
 
-			/*	Shut the socket down before joining, so that
-			 *	a transmit thread blocked in a write to a
-			 *	peer that has stopped reading comes back.	*/
+			/*
+			 * Shut the socket down before joining, so that
+			 * a transmit thread blocked in a write to a
+			 * peer that has stopped reading comes back.
+			 */
 
 			tcpv4ConnFail(conn);
 			tcpv4TxStop(conn);
@@ -217,9 +227,11 @@ static void *receiverThread(void *parm)
 		}
 	}
 
-	/*	The TLS session is torn down in freeConn, once this thread
-	 *	has been joined: until then another thread may still be
-	 *	writing a SESS_TERM through it.				*/
+	/*
+	 * The TLS session is torn down in freeConn, once this thread
+	 * has been joined: until then another thread may still be
+	 * writing a SESS_TERM through it.
+	 */
 
 	tcpv4ConnFail(conn);
 	writeMemoNote("[i] tcpv4cla session ended with", conn->peerName);
@@ -232,9 +244,11 @@ static void *receiverThread(void *parm)
 	return NULL;
 }
 
-/*	Create a session around an already-connected socket and start its
- *	receiver thread.  On success the engine owns the socket.  Called
- *	with e->mutex NOT held.						*/
+/*
+ * Create a session around an already-connected socket and start its
+ * receiver thread.  On success the engine owns the socket.  Called
+ * with e->mutex NOT held.
+ */
 
 static Tcpv4Conn *startConn(Tcpv4Engine *e, int sock, int activeRole,
 		const char *nodeId, const char *peerName, const char *peerAddr,
@@ -257,8 +271,10 @@ static Tcpv4Conn *startConn(Tcpv4Engine *e, int sock, int activeRole,
 	conn->busy = busy;
 	conn->segmentMtu = TCPV4_DEFAULT_SEGMENT_MRU;
 
-	/*	Placeholders until the peer's SESS_INIT gives us its own
-	 *	MRUs; nothing is transmitted before that.		*/
+	/*
+	 * Placeholders until the peer's SESS_INIT gives us its own
+	 * MRUs; nothing is transmitted before that.
+	 */
 
 	conn->transferMtu = TCPV4_DEFAULT_TRANSFER_MRU;
 	istrcpy(conn->peerName, peerName, sizeof(conn->peerName));
@@ -269,10 +285,12 @@ static Tcpv4Conn *startConn(Tcpv4Engine *e, int sock, int activeRole,
 
 	if (nodeId != NULL)
 	{
-		/*	We dialled this one, so the node it is meant to
-		 *	reach comes from the egress plan rather than from
-		 *	the wire; until SESS_INIT says otherwise, that is
-		 *	also the node it may carry bundles to.		*/
+		/*
+		 * We dialled this one, so the node it is meant to
+		 * reach comes from the egress plan rather than from
+		 * the wire; until SESS_INIT says otherwise, that is
+		 * also the node it may carry bundles to.
+		 */
 
 		istrcpy(conn->dialNodeId, nodeId, sizeof(conn->dialNodeId));
 		istrcpy(conn->routeNodeId, nodeId, sizeof(conn->routeNodeId));
@@ -289,10 +307,12 @@ static Tcpv4Conn *startConn(Tcpv4Engine *e, int sock, int activeRole,
 	pthread_cond_init(&conn->dlvCond, NULL);
 	conn->hasDlvCond = 1;
 
-	/*	Listing the session, starting its receiver and noting that
-	 *	it has one all happen under e->mutex: a receiver that ends
-	 *	at once could otherwise let reapConns free the session, and
-	 *	skip joining the thread, before hasReceiver is set.	*/
+	/*
+	 * Listing the session, starting its receiver and noting that
+	 * it has one all happen under e->mutex: a receiver that ends
+	 * at once could otherwise let reapConns free the session, and
+	 * skip joining the thread, before hasReceiver is set.
+	 */
 
 	pthread_mutex_lock(&e->mutex);
 	conn->next = e->conns;
@@ -301,7 +321,7 @@ static Tcpv4Conn *startConn(Tcpv4Engine *e, int sock, int activeRole,
 	if (pthread_begin(&conn->receiver, NULL, receiverThread, conn))
 	{
 		putSysErrmsg("tcpv4cla can't start receiver thread", peerName);
-		conn->sock = -1; /* Caller closes the socket.		*/
+		conn->sock = -1; /* Caller closes the socket. */
 		conn->failed = 1;
 		conn->receiverDone = 1;
 		pthread_mutex_unlock(&e->mutex);
@@ -313,9 +333,11 @@ static Tcpv4Conn *startConn(Tcpv4Engine *e, int sock, int activeRole,
 	return conn;
 }
 
-/*	Join and free every session whose receiver thread has exited and
- *	that no sender still holds.  Only the clock thread calls this, so
- *	no other thread ever removes a session from the list.		*/
+/*
+ * Join and free every session whose receiver thread has exited and
+ * that no sender still holds.  Only the clock thread calls this, so
+ * no other thread ever removes a session from the list.
+ */
 
 static void reapConns(Tcpv4Engine *e)
 {
@@ -355,10 +377,12 @@ static void reapConns(Tcpv4Engine *e)
 	}
 }
 
-/*	*	*	Accept thread	*	*	*	*	*/
+/* Accept thread */
 
-/*	How many sessions with this peer address are part way through
- *	negotiation.  Called with e->mutex held.			*/
+/*
+ * How many sessions with this peer address are part way through
+ * negotiation.  Called with e->mutex held.
+ */
 
 static int countNegotiating(Tcpv4Engine *e, const char *peerHost)
 {
@@ -372,8 +396,8 @@ static int countNegotiating(Tcpv4Engine *e, const char *peerHost)
 
 	for (conn = e->conns; conn != NULL; conn = conn->next)
 	{
-		if (conn->failed || conn->receiverDone
-				|| conn->state != TCS_NEGOTIATING)
+		if (conn->failed || conn->receiverDone ||
+				conn->state != TCS_NEGOTIATING)
 		{
 			continue;
 		}
@@ -407,7 +431,7 @@ static void *acceptThread(void *parm)
 		pfd.revents = 0;
 		if (poll(&pfd, 1, TCPV4_ACCEPT_POLL_MS) <= 0)
 		{
-			continue; /* Timeout, or interrupted; re-check.	*/
+			continue; /* Timeout, or interrupted; re-check. */
 		}
 
 		peerLen = sizeof peerAddr;
@@ -440,10 +464,8 @@ static void *acceptThread(void *parm)
 			char serv[NI_MAXSERV];
 
 			if (getnameinfo((struct sockaddr *) &peerAddr, peerLen,
-					    host, sizeof host, serv,
-					    sizeof serv,
-					    NI_NUMERICHOST | NI_NUMERICSERV)
-					== 0)
+					    host, sizeof host, serv, sizeof serv,
+					    NI_NUMERICHOST | NI_NUMERICSERV) == 0)
 			{
 				isprintf(peerName, sizeof(peerName), "%s:%s",
 						host, serv);
@@ -457,41 +479,47 @@ static void *acceptThread(void *parm)
 			}
 		}
 
-		/*	RFC 9174 7.10 (denial of service): negotiation is the
-		 *	phase an unauthenticated peer can drive, and it can
-		 *	be made to last the whole contact timeout, so it is
-		 *	rationed per peer address rather than only globally -
-		 *	otherwise one address holds every session slot on the
-		 *	node and no other peer can get in.  Established
-		 *	sessions are not rationed this way, so a legitimate
-		 *	peer reconnecting is unaffected.		*/
+		/*
+		 * RFC 9174 7.10 (denial of service): negotiation is the
+		 * phase an unauthenticated peer can drive, and it can
+		 * be made to last the whole contact timeout, so it is
+		 * rationed per peer address rather than only globally -
+		 * otherwise one address holds every session slot on the
+		 * node and no other peer can get in.  Established
+		 * sessions are not rationed this way, so a legitimate
+		 * peer reconnecting is unaffected.
+		 */
 
 		pthread_mutex_lock(&e->mutex);
 		negotiating = countNegotiating(e, peerHost);
 		connCount = e->connCount;
 		pthread_mutex_unlock(&e->mutex);
 
-		if (peerHost[0] != '\0'
-				&& negotiating >= TCPV4_MAX_PEER_NEGOTIATING)
+		if (peerHost[0] != '\0' &&
+				negotiating >= TCPV4_MAX_PEER_NEGOTIATING)
 		{
 			writeMemoNote("[?] tcpv4cla refusing a connection,"
 				      " too many sessions being negotiated"
-				      " with", peerName);
+				      " with",
+					peerName);
 			closesocket(newSock);
 			continue;
 		}
 
-		/*	Past the session limit the connection is still worth
-		 *	a SESS_TERM "Busy" (RFC 9174 6.1), which tells the
-		 *	peer to come back rather than leaving it to read a
-		 *	bare close as a network fault.  That courtesy costs a
-		 *	handshake, so only a bounded few get it.	*/
+		/*
+		 * Past the session limit the connection is still worth
+		 * a SESS_TERM "Busy" (RFC 9174 6.1), which tells the
+		 * peer to come back rather than leaving it to read a
+		 * bare close as a network fault.  That courtesy costs a
+		 * handshake, so only a bounded few get it.
+		 */
 
 		busy = (connCount >= e->maxSessions);
 		if (connCount >= e->maxSessions + TCPV4_BUSY_SLACK)
 		{
 			writeMemoNote("[?] tcpv4cla refusing a connection,"
-				      " session limit reached:", peerName);
+				      " session limit reached:",
+					peerName);
 			closesocket(newSock);
 			continue;
 		}
@@ -505,8 +533,8 @@ static void *acceptThread(void *parm)
 
 		tcpv4TuneSocket(&e->cfg, newSock);
 
-		if (startConn(e, newSock, 0, NULL, peerName, peerHost, busy)
-				== NULL)
+		if (startConn(e, newSock, 0, NULL, peerName, peerHost, busy) ==
+				NULL)
 		{
 			closesocket(newSock);
 		}
@@ -519,11 +547,13 @@ static void *acceptThread(void *parm)
 	return NULL;
 }
 
-/*	*	*	Clock thread	*	*	*	*	*/
+/* Clock thread */
 
-/*	One second of session upkeep: keepalives (RFC 9174 5.1.1),
- *	reception timeout, negotiation timeout (RFC 9174 4.1) and idle
- *	session termination (RFC 9174 6.2).				*/
+/*
+ * One second of session upkeep: keepalives (RFC 9174 5.1.1),
+ * reception timeout, negotiation timeout (RFC 9174 4.1) and idle
+ * session termination (RFC 9174 6.2).
+ */
 
 static void clockTick(Tcpv4Engine *e)
 {
@@ -577,9 +607,11 @@ static void clockTick(Tcpv4Engine *e)
 				tick[count].sendKa = 1;
 			}
 
-			/*	RFC 9174 5.1.1: silence for longer than the
-			 *	negotiated interval ends the session; two
-			 *	intervals allows for one lost KEEPALIVE.	*/
+			/*
+			 * RFC 9174 5.1.1: silence for longer than the
+			 * negotiated interval ends the session; two
+			 * intervals allows for one lost KEEPALIVE.
+			 */
 
 			if (TCPV4_GET(conn->secSinceRx) > 2 * conn->keepalive)
 			{
@@ -587,12 +619,10 @@ static void clockTick(Tcpv4Engine *e)
 			}
 		}
 
-		if (e->cfg.idleSec > 0 && conn->state == TCS_ESTABLISHED
-				&& !conn->termSent
-				&& !TCPV4_GET(conn->txActive)
-				&& !TCPV4_GET(conn->rxActive)
-				&& TCPV4_GET(conn->secSinceData)
-						>= e->cfg.idleSec)
+		if (e->cfg.idleSec > 0 && conn->state == TCS_ESTABLISHED &&
+				!conn->termSent && !TCPV4_GET(conn->txActive) &&
+				!TCPV4_GET(conn->rxActive) &&
+				TCPV4_GET(conn->secSinceData) >= e->cfg.idleSec)
 		{
 			conn->termSent = 1;
 			conn->state = TCS_ENDING;
@@ -604,8 +634,10 @@ static void clockTick(Tcpv4Engine *e)
 
 	pthread_mutex_unlock(&e->mutex);
 
-	/*	Socket writes happen outside the engine lock.  Sessions are
-	 *	only ever freed by this thread, so the snapshot stays valid.	*/
+	/*
+	 * Socket writes happen outside the engine lock.  Sessions are
+	 * only ever freed by this thread, so the snapshot stays valid.
+	 */
 
 	for (i = 0; i < count; i++)
 	{
@@ -624,8 +656,10 @@ static void clockTick(Tcpv4Engine *e)
 				      " with",
 					conn->peerName);
 
-			/*	RFC 9174 6.1: no new transfer may begin once
-			 *	a SESS_TERM has gone out.		*/
+			/*
+			 * RFC 9174 6.1: no new transfer may begin once
+			 * a SESS_TERM has gone out.
+			 */
 
 			tcpv4TxStop(conn);
 			if (tcpv4SendSessTerm(conn, TMSG_TERM_IDLE_TIMEOUT, 0) < 0)
@@ -660,7 +694,7 @@ static void *clockThread(void *parm)
 	return NULL;
 }
 
-/*	*	*	Reconnection backoff	*	*	*	*/
+/* Reconnection backoff */
 
 static Tcpv4Dial *findDial(Tcpv4Engine *e, const char *nodeId)
 {
@@ -688,19 +722,21 @@ static Tcpv4Dial *findDial(Tcpv4Engine *e, const char *nodeId)
 	return dial;
 }
 
-/*	Set the wait before the next attempt on this neighbour and double
- *	the interval for the attempt after that, to the cap of RFC 9174
- *	4.1.  The wait is drawn from the upper half of the interval rather
- *	than being the interval itself: 4.1 asks for randomization, so
- *	that a set of nodes knocked off the air together does not come
- *	back in lockstep and collide again.  Called with e->mutex held.	*/
+/*
+ * Set the wait before the next attempt on this neighbour and double
+ * the interval for the attempt after that, to the cap of RFC 9174
+ * 4.1.  The wait is drawn from the upper half of the interval rather
+ * than being the interval itself: 4.1 asks for randomization, so
+ * that a set of nodes knocked off the air together does not come
+ * back in lockstep and collide again.  Called with e->mutex held.
+ */
 
 static void backOff(Tcpv4Engine *e, Tcpv4Dial *dial)
 {
 	int half = dial->interval / 2;
 
-	dial->secUntilRetry = dial->interval - half
-			+ (int) (rand_r(&e->randState) % (unsigned) (half + 1));
+	dial->secUntilRetry = dial->interval - half +
+			(int) (rand_r(&e->randState) % (unsigned) (half + 1));
 	dial->interval <<= 1;
 	if (dial->interval > TCPV4_MAX_RECONNECT)
 	{
@@ -715,7 +751,7 @@ void tcpv4DialOutcome(Tcpv4Conn *conn, int established)
 
 	if (!conn->activeRole || !tcpv4NodeIdIsSet(conn->dialNodeId))
 	{
-		return; /* Not a session this node dialled.		*/
+		return; /* Not a session this node dialled. */
 	}
 
 	pthread_mutex_lock(&e->mutex);
@@ -724,16 +760,18 @@ void tcpv4DialOutcome(Tcpv4Conn *conn, int established)
 	{
 		if (established)
 		{
-			/*	RFC 9174 4.1: the delay is reset once a
-			 *	session has been established - which is not
-			 *	the same as the TCP connection having been
-			 *	accepted.  A peer that accepts the connection
-			 *	and then rejects the session (a certificate
-			 *	it will not trust, a NODE-ID it cannot
-			 *	authenticate, a TLS policy it cannot meet) is
-			 *	the ordinary misconfiguration, and resetting
-			 *	on connect would have this node retry it at
-			 *	full speed for as long as it lasted.	*/
+			/*
+			 * RFC 9174 4.1: the delay is reset once a
+			 * session has been established - which is not
+			 * the same as the TCP connection having been
+			 * accepted.  A peer that accepts the connection
+			 * and then rejects the session (a certificate
+			 * it will not trust, a NODE-ID it cannot
+			 * authenticate, a TLS policy it cannot meet) is
+			 * the ordinary misconfiguration, and resetting
+			 * on connect would have this node retry it at
+			 * full speed for as long as it lasted.
+			 */
 
 			dial->interval = 1;
 			dial->secUntilRetry = 0;
@@ -749,8 +787,8 @@ void tcpv4DialOutcome(Tcpv4Conn *conn, int established)
 
 uvast tcpv4SessionFootprint(const Tcpv4ClaConfig *cfg)
 {
-	return (uvast) cfg->txBufSize + 2 * (uvast) cfg->acqWindow
-			+ TCPV4_RXBUF_SIZE + sizeof(Tcpv4Conn);
+	return (uvast) cfg->txBufSize + 2 * (uvast) cfg->acqWindow +
+			TCPV4_RXBUF_SIZE + sizeof(Tcpv4Conn);
 }
 
 int tcpv4ConnIsBusy(Tcpv4Conn *conn)
@@ -758,7 +796,7 @@ int tcpv4ConnIsBusy(Tcpv4Conn *conn)
 	return conn->busy;
 }
 
-/*	*	*	Engine	*	*	*	*	*	*/
+/* Engine */
 
 Tcpv4Engine *tcpv4EngineStart(const Tcpv4ClaConfig *cfg,
 		const Tcpv4Receiver *rx, const Tcpv4Transmitter *tx)
@@ -782,20 +820,21 @@ Tcpv4Engine *tcpv4EngineStart(const Tcpv4ClaConfig *cfg,
 	e->cfg = *cfg;
 	e->rx = *rx;
 	e->tx = *tx;
-	e->maxSessions = (cfg->maxSessions > 0 ? cfg->maxSessions
-					       : TCPV4_DEFAULT_MAX_SESSIONS);
+	e->maxSessions = (cfg->maxSessions > 0 ? cfg->maxSessions :
+						 TCPV4_DEFAULT_MAX_SESSIONS);
 	e->randState = (unsigned int) (getpid() ^ (int) time(NULL));
 	pthread_mutex_init(&e->mutex, NULL);
 	pthread_cond_init(&e->cond, NULL);
 
-	/*	The clock thread collects what it has to do under the engine
-	 *	lock and does it outside, so it needs somewhere to put a
-	 *	session's worth of decisions.  It is allocated once here
-	 *	rather than taken off that thread's stack, since -L makes
-	 *	the session limit an operator's choice.			*/
+	/*
+	 * The clock thread collects what it has to do under the engine
+	 * lock and does it outside, so it needs somewhere to put a
+	 * session's worth of decisions.  It is allocated once here
+	 * rather than taken off that thread's stack, since -L makes
+	 * the session limit an operator's choice.
+	 */
 
-	e->ticks = MTAKE(sizeof(Tcpv4Tick)
-			* (e->maxSessions + TCPV4_BUSY_SLACK));
+	e->ticks = MTAKE(sizeof(Tcpv4Tick) * (e->maxSessions + TCPV4_BUSY_SLACK));
 	if (e->ticks == NULL)
 	{
 		putErrmsg("tcpv4cla: no memory for session upkeep.", NULL);
@@ -803,8 +842,8 @@ Tcpv4Engine *tcpv4EngineStart(const Tcpv4ClaConfig *cfg,
 		return NULL;
 	}
 
-	memset(e->ticks, 0, sizeof(Tcpv4Tick)
-			* (e->maxSessions + TCPV4_BUSY_SLACK));
+	memset(e->ticks, 0,
+			sizeof(Tcpv4Tick) * (e->maxSessions + TCPV4_BUSY_SLACK));
 
 	{
 		char nbrBuf[FQN_MAX_LENGTH];
@@ -813,9 +852,11 @@ Tcpv4Engine *tcpv4EngineStart(const Tcpv4ClaConfig *cfg,
 		isprintf(e->nodeId, sizeof(e->nodeId), "ipn:%s.0", nbrBuf);
 	}
 
-	/*	parseTcpv4DuctName stripped the brackets off an IPv6
-	 *	literal, and "::1:4556" is itself an IPv6 address, which
-	 *	parseNetworkEndpoint would take whole and give no port.	*/
+	/*
+	 * parseTcpv4DuctName stripped the brackets off an IPv6
+	 * literal, and "::1:4556" is itself an IPv6 address, which
+	 * parseNetworkEndpoint would take whole and give no port.
+	 */
 
 	if (strchr(cfg->host, ':') != NULL)
 	{
@@ -828,11 +869,10 @@ Tcpv4Engine *tcpv4EngineStart(const Tcpv4ClaConfig *cfg,
 				cfg->port);
 	}
 
-	if (parseNetworkEndpoint(ductName, &spec) < 0
-			|| resolveNetworkAddressTCP(&spec, &addr) < 0)
+	if (parseNetworkEndpoint(ductName, &spec) < 0 ||
+			resolveNetworkAddressTCP(&spec, &addr) < 0)
 	{
-		putErrmsg("tcpv4cla can't resolve its induct address.",
-				ductName);
+		putErrmsg("tcpv4cla can't resolve its induct address.", ductName);
 		tcpv4EngineStop(e);
 		return NULL;
 	}
@@ -848,8 +888,7 @@ Tcpv4Engine *tcpv4EngineStart(const Tcpv4ClaConfig *cfg,
 			sizeof on));
 	if (listen(e->listenSock, 5) < 0)
 	{
-		putSysErrmsg("tcpv4cla can't listen on server socket",
-				ductName);
+		putSysErrmsg("tcpv4cla can't listen on server socket", ductName);
 		tcpv4EngineStop(e);
 		return NULL;
 	}
@@ -884,13 +923,15 @@ Tcpv4Engine *tcpv4EngineStart(const Tcpv4ClaConfig *cfg,
 
 	e->hasClockThread = 1;
 	writeMemoNote("[i] tcpv4cla listening on",
-			(char *) (uintptr_t) formatNetworkAddress(&addr, addrStr,
-					sizeof addrStr));
+			(char *) (uintptr_t) formatNetworkAddress(&addr,
+					addrStr, sizeof addrStr));
 	return e;
 }
 
-/*	A sender thread in a dial, on the engine's list of them while it
- *	connects, so that tcpv4EngineReleaseSenders can interrupt it.	*/
+/*
+ * A sender thread in a dial, on the engine's list of them while it
+ * connects, so that tcpv4EngineReleaseSenders can interrupt it.
+ */
 
 typedef struct Tcpv4Dialer
 {
@@ -898,8 +939,10 @@ typedef struct Tcpv4Dialer
 	struct Tcpv4Dialer *next;
 } Tcpv4Dialer;
 
-/*	Put the calling thread on the list of those dialling, unless the
- *	senders have been released.  Returns 0 if it may dial.		*/
+/*
+ * Put the calling thread on the list of those dialling, unless the
+ * senders have been released.  Returns 0 if it may dial.
+ */
 
 static int beginDial(Tcpv4Engine *e, Tcpv4Dialer *self)
 {
@@ -917,9 +960,11 @@ static int beginDial(Tcpv4Engine *e, Tcpv4Dialer *self)
 	return 0;
 }
 
-/*	Take the calling thread off that list.  Returns -1 if the senders
- *	were released meanwhile: the connect may have been interrupted,
- *	and its outcome tells nothing about the peer.			*/
+/*
+ * Take the calling thread off that list.  Returns -1 if the senders
+ * were released meanwhile: the connect may have been interrupted,
+ * and its outcome tells nothing about the peer.
+ */
 
 static int endDial(Tcpv4Engine *e, Tcpv4Dialer *self)
 {
@@ -968,44 +1013,47 @@ void tcpv4EngineReleaseSenders(Tcpv4Engine *e, int signum)
 	pthread_mutex_unlock(&e->mutex);
 }
 
-/*	Open a session to a peer, honouring the reconnection backoff of
- *	RFC 9174 4.1.  Returns 0 when a session attempt was started, -1
- *	otherwise.							*/
+/*
+ * Open a session to a peer, honouring the reconnection backoff of
+ * RFC 9174 4.1.  Returns 0 when a session attempt was started, -1
+ * otherwise.
+ */
 
 int tcpv4OpenSession(Tcpv4Engine *e, const char *nodeId, const char *ductName)
 {
-	Tcpv4Dial *dial;
-	Tcpv4Conn *conn;
+	Tcpv4Dial  *dial;
+	Tcpv4Conn  *conn;
 	Tcpv4Dialer self;
-	char	   spec[TCPV4_MAX_HOST_LEN + 16];
-	char	   host[TCPV4_MAX_HOST_LEN];
-	int	   port = e->cfg.port;
-	int	   sock = -1;
-	int	   result;
+	char	    spec[TCPV4_MAX_HOST_LEN + 16];
+	char	    host[TCPV4_MAX_HOST_LEN];
+	int	    port = e->cfg.port;
+	int	    sock = -1;
+	int	    result;
 
 	pthread_mutex_lock(&e->mutex);
 
-	/*	A session to this node may have appeared since the caller
-	 *	looked - one this node accepted, or one another sender
-	 *	dialled.  Two nodes that dial each other at the same time
-	 *	will still end up with two sessions, which is legal but
-	 *	wasteful; this at least keeps one node from doing it to
-	 *	itself.							*/
+	/*
+	 * A session to this node may have appeared since the caller
+	 * looked - one this node accepted, or one another sender
+	 * dialled.  Two nodes that dial each other at the same time
+	 * will still end up with two sessions, which is legal but
+	 * wasteful; this at least keeps one node from doing it to
+	 * itself.
+	 */
 
 	for (conn = e->conns; conn != NULL; conn = conn->next)
 	{
-		if (conn->failed || conn->receiverDone
-				|| conn->state == TCS_ENDING)
+		if (conn->failed || conn->receiverDone ||
+				conn->state == TCS_ENDING)
 		{
 			continue;
 		}
 
-		if (tcpv4NodeIdMatches(conn->dialNodeId, nodeId)
-				|| tcpv4NodeIdMatches(conn->routeNodeId,
-						  nodeId))
+		if (tcpv4NodeIdMatches(conn->dialNodeId, nodeId) ||
+				tcpv4NodeIdMatches(conn->routeNodeId, nodeId))
 		{
 			pthread_mutex_unlock(&e->mutex);
-			return 0; /* One is already open or opening.	*/
+			return 0; /* One is already open or opening. */
 		}
 	}
 
@@ -1019,7 +1067,7 @@ int tcpv4OpenSession(Tcpv4Engine *e, const char *nodeId, const char *ductName)
 	if (dial->secUntilRetry > 0)
 	{
 		pthread_mutex_unlock(&e->mutex);
-		return -1; /* Must not retry yet.			*/
+		return -1; /* Must not retry yet. */
 	}
 
 	if (e->connCount >= e->maxSessions)
@@ -1079,13 +1127,17 @@ int tcpv4OpenSession(Tcpv4Engine *e, const char *nodeId, const char *ductName)
 
 	tcpv4TuneSocket(&e->cfg, sock);
 
-	/*	The backoff is not reset here.  A connection that is
-	 *	accepted and then goes no further has not reached a session,
-	 *	and it is the receiver thread - which knows how the
-	 *	negotiation ended - that reports the outcome.		*/
+	/*
+	 * The backoff is not reset here.  A connection that is
+	 * accepted and then goes no further has not reached a session,
+	 * and it is the receiver thread - which knows how the
+	 * negotiation ended - that reports the outcome.
+	 */
 
-	/*	The peer name doubles as the TLS server_name, so it is the
-	 *	host part of the duct name, not the whole spec.		*/
+	/*
+	 * The peer name doubles as the TLS server_name, so it is the
+	 * host part of the duct name, not the whole spec.
+	 */
 
 	if (startConn(e, sock, 1, nodeId, host, NULL, 0) == NULL)
 	{
@@ -1128,8 +1180,10 @@ void tcpv4EngineStop(Tcpv4Engine *e)
 		e->hasAcceptThread = 0;
 	}
 
-	/*	RFC 9174 6.1: terminate cleanly where we can, then drop the
-	 *	connection.  The receiver threads unblock on the shutdown.	*/
+	/*
+	 * RFC 9174 6.1: terminate cleanly where we can, then drop the
+	 * connection.  The receiver threads unblock on the shutdown.
+	 */
 
 	pthread_mutex_lock(&e->mutex);
 	for (conn = e->conns; conn != NULL; conn = conn->next)
@@ -1139,8 +1193,10 @@ void tcpv4EngineStop(Tcpv4Engine *e)
 
 	pthread_mutex_unlock(&e->mutex);
 
-	/*	Release any sender still waiting for window room, so that
-	 *	the sessions can be taken down.				*/
+	/*
+	 * Release any sender still waiting for window room, so that
+	 * the sessions can be taken down.
+	 */
 
 	for (conn = e->conns; conn != NULL; conn = conn->next)
 	{
@@ -1148,18 +1204,20 @@ void tcpv4EngineStop(Tcpv4Engine *e)
 		tcpv4DeliveryStop(conn);
 	}
 
-	/*	A receiver thread is still running on each session and sets
-	 *	its state under the engine lock as its peer terminates it,
-	 *	so the sessions still worth a SESS_TERM are collected under
-	 *	that lock and written to outside it: a socket write must not
-	 *	be made to wait on the engine.  The list itself needs no
-	 *	guarding here - only the clock thread ever removes a session
-	 *	from it, and it has been joined.  This is the same snapshot
-	 *	the clock thread takes, and it borrows the same scratch.	*/
+	/*
+	 * A receiver thread is still running on each session and sets
+	 * its state under the engine lock as its peer terminates it,
+	 * so the sessions still worth a SESS_TERM are collected under
+	 * that lock and written to outside it: a socket write must not
+	 * be made to wait on the engine.  The list itself needs no
+	 * guarding here - only the clock thread ever removes a session
+	 * from it, and it has been joined.  This is the same snapshot
+	 * the clock thread takes, and it borrows the same scratch.
+	 */
 
 	pthread_mutex_lock(&e->mutex);
-	for (conn = e->conns; conn != NULL
-			&& count < e->maxSessions + TCPV4_BUSY_SLACK;
+	for (conn = e->conns; conn != NULL &&
+			count < e->maxSessions + TCPV4_BUSY_SLACK;
 			conn = conn->next)
 	{
 		if (conn->state == TCS_ESTABLISHED && !conn->failed)

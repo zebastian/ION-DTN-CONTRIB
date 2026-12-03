@@ -1,7 +1,7 @@
 /*
-	tcpv4tlslock.c:	a lock that serves its waiters in turn; see
-			tcpv4tlslock.h.
-								*/
+ * tcpv4tlslock.c: a lock that serves its waiters in turn; see
+ * tcpv4tlslock.h.
+ */
 
 #include "tcpv4tlslock.h"
 

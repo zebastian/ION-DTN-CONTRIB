@@ -1,23 +1,26 @@
 /*
-        mysqlclo.c:	BP MySQL-based convergence-layer output daemon.
-                        Takes bundles from ION (bpDequeue) and always
-                        stores them, with metadata, into its table
-                        (default "inbound"), where a peer node or an
-                        application picks them up.
+ * mysqlclo.c: BP MySQL-based convergence-layer output daemon.
+ * Takes bundles from ION (bpDequeue) and always
+ * stores them, with metadata, into its table
+ * (default "inbound"), where a peer node or an
+ * application picks them up.
+ *
+ * Inserts are batched: a dequeue thread buffers bundles and a
+ * flush thread commits them in one transaction once the batch is
+ * full or a short flush window elapses.
+ */
+// clang-format off
+#include "platform.h" /* First: ION's feature-test macros. */
+// clang-format on
 
-        Inserts are batched: a dequeue thread buffers bundles and a
-        flush thread commits them in one transaction once the batch is
-        full or a short flush window elapses.
-                                                                */
-#include "platform.h"		/*	First: ION's feature-test macros.	*/
 #include <errno.h>
 #include <time.h>
 #include "mysqlcla.h"
 
 typedef struct
 {
-	Object	       zco;	/*	Ack after commit.	*/
-	unsigned char *payload; /*	Heap copy of bundle.	*/
+	Object	       zco;	/* Ack after commit. */
+	unsigned char *payload; /* Heap copy of bundle. */
 	int	       len;
 	char	       src[MYSQL_MAX_EID_LEN];
 	char	       dst[MYSQL_MAX_EID_LEN];
@@ -34,15 +37,16 @@ typedef struct
 	MysqlClaConfig *cfg;
 } CloState;
 
-/*	The flush thread reads this flag under the batch mutex, but also
- *	while reconnecting with the mutex released - and the main thread
- *	clears it at shutdown - so every access is a relaxed atomic one.
- *	The mutex still orders the batch itself; this is only so that a
- *	reconnecting flush thread notices the shutdown it is waiting out.	*/
+/*
+ * The flush thread reads this flag under the batch mutex, but also
+ * while reconnecting with the mutex released - and the main thread
+ * clears it at shutdown - so every access is a relaxed atomic one.
+ * The mutex still orders the batch itself; this is only so that a
+ * reconnecting flush thread notices the shutdown it is waiting out.
+ */
 
-#define MYSQL_GET(field)	__atomic_load_n(&(field), __ATOMIC_RELAXED)
-#define MYSQL_SET(field, v)	__atomic_store_n(&(field), (v), \
-				__ATOMIC_RELAXED)
+#define MYSQL_GET(field)    __atomic_load_n(&(field), __ATOMIC_RELAXED)
+#define MYSQL_SET(field, v) __atomic_store_n(&(field), (v), __ATOMIC_RELAXED)
 
 static sm_SemId mysqlcloSemaphore(sm_SemId *semid)
 {
@@ -63,8 +67,10 @@ static void shutDownClo(int signum)
 	sm_SemEnd(mysqlcloSemaphore(NULL));
 }
 
-/*	Insert one batch of bundles in a single transaction.  Returns 1
- *	on success, 0 on any SQL error (caller reconnects + retries).	*/
+/*
+ * Insert one batch of bundles in a single transaction.  Returns 1
+ * on success, 0 on any SQL error (caller reconnects + retries).
+ */
 
 static int insertBatch(MYSQL *conn, MysqlClaConfig *cfg, BatchItem *items,
 		int n, char *query, int queryLen, char *escPayload)
@@ -144,11 +150,13 @@ static void *flushBundles(void *parm)
 			continue;
 		}
 
-		/*	Hold a partial batch for up to flushMs to let it
-     *	fill, but flush at once when it reaches batch.	*/
+		/*
+		 *                 Hold a partial batch for up to flushMs to let it
+		 * fill, but flush at once when it reaches batch.
+		 */
 
-		if (state->count < cfg->batch && MYSQL_GET(state->running)
-				&& cfg->flushMs > 0)
+		if (state->count < cfg->batch && MYSQL_GET(state->running) &&
+				cfg->flushMs > 0)
 		{
 			struct timespec ts;
 
@@ -161,12 +169,12 @@ static void *flushBundles(void *parm)
 				ts.tv_nsec -= 1000000000L;
 			}
 
-			while (state->count < cfg->batch
-					&& MYSQL_GET(state->running))
+			while (state->count < cfg->batch &&
+					MYSQL_GET(state->running))
 			{
 				if (pthread_cond_timedwait(&state->notEmpty,
-						    &state->mutex, &ts)
-						== ETIMEDOUT)
+						    &state->mutex,
+						    &ts) == ETIMEDOUT)
 				{
 					break;
 				}
@@ -179,10 +187,10 @@ static void *flushBundles(void *parm)
 		pthread_cond_broadcast(&state->notFull);
 		pthread_mutex_unlock(&state->mutex);
 
-		/*	Ensure a live connection (best-effort backoff).	*/
+		/* Ensure a live connection (best-effort backoff). */
 
-		while ((conn == NULL || mysql_ping(conn) != 0)
-				&& MYSQL_GET(state->running))
+		while ((conn == NULL || mysql_ping(conn) != 0) &&
+				MYSQL_GET(state->running))
 		{
 			if (conn != NULL)
 			{
@@ -205,8 +213,8 @@ static void *flushBundles(void *parm)
 			pause = 0;
 		}
 
-		ok = (conn != NULL)
-				&& insertBatch(conn, cfg, snapshot, n, query,
+		ok = (conn != NULL) &&
+				insertBatch(conn, cfg, snapshot, n, query,
 						queryLen, escPayload);
 
 		for (i = 0; i < n; i++)
@@ -245,7 +253,7 @@ static void *flushBundles(void *parm)
 	return NULL;
 }
 
-/*	*	*	Main thread functions	*	*	*	*/
+/* Main thread functions */
 
 #if defined(ION_LWT)
 int mysqlclo(saddr a1, saddr a2, saddr a3, saddr a4, saddr a5, saddr a6,
@@ -330,7 +338,7 @@ int main(int argc, char *argv[])
 		return -1;
 	}
 
-	/*	All command-line arguments are now validated.		*/
+	/* All command-line arguments are now validated. */
 
 	sdr = getIonsdr();
 
@@ -378,14 +386,14 @@ int main(int argc, char *argv[])
 			break;
 		}
 
-		if (bundleZco == 0) /*	Outduct closed.	*/
+		if (bundleZco == 0) /* Outduct closed. */
 		{
 			writeMemo("[i] mysqlclo outduct closed.");
 			sm_SemEnd(mysqlcloSemaphore(NULL));
 			continue;
 		}
 
-		if (bundleZco == 1) /*	Corrupt bundle.	*/
+		if (bundleZco == 1) /* Corrupt bundle. */
 		{
 			continue;
 		}
@@ -418,7 +426,7 @@ int main(int argc, char *argv[])
 			break;
 		}
 
-		/*	Buffer the bundle for the flush thread.		*/
+		/* Buffer the bundle for the flush thread. */
 
 		{
 			BatchItem item;
@@ -440,8 +448,8 @@ int main(int argc, char *argv[])
 					sizeof(item.dst)));
 
 			pthread_mutex_lock(&state.mutex);
-			while (state.count == cfg.batch
-					&& MYSQL_GET(state.running))
+			while (state.count == cfg.batch &&
+					MYSQL_GET(state.running))
 			{
 				pthread_cond_wait(&state.notFull, &state.mutex);
 			}
@@ -453,7 +461,7 @@ int main(int argc, char *argv[])
 		}
 	}
 
-	/*	Shut down: let the flush thread drain remaining bundles.*/
+	/* Shut down: let the flush thread drain remaining bundles. */
 
 	pthread_mutex_lock(&state.mutex);
 	MYSQL_SET(state.running, 0);

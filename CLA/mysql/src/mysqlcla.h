@@ -1,23 +1,23 @@
 /*
-        mysqlcla.h:	common definitions for the MySQL convergence
-                        layer adapter modules.
-
-        The MySQL server is used as a shared bundle mailbox.  Per ION
-        convention:
-
-          mysqlclo  (outduct): ION hands it bundles via bpDequeue; it
-                    ALWAYS inserts them, with metadata, into its table
-                    (default "inbound").  No filtering.
-
-          mysqlcli  (induct):  it selects bundles from its table
-                    (default "outbound") that are addressed to THIS
-                    node -- dst_eid matches the local node's own EID --
-                    injects them into ION, and deletes the consumed rows.
-
-        Several ION nodes may share one server/table; each node's cli
-        picks up only its own rows, so the same table multiplexes many
-        connections.
-                                                                */
+ * mysqlcla.h: common definitions for the MySQL convergence
+ * layer adapter modules.
+ *
+ * The MySQL server is used as a shared bundle mailbox.  Per ION
+ * convention:
+ *
+ * mysqlclo  (outduct): ION hands it bundles via bpDequeue; it
+ * ALWAYS inserts them, with metadata, into its table
+ * (default "inbound").  No filtering.
+ *
+ * mysqlcli  (induct):  it selects bundles from its table
+ * (default "outbound") that are addressed to THIS
+ * node -- dst_eid matches the local node's own EID --
+ * injects them into ION, and deletes the consumed rows.
+ *
+ * Several ION nodes may share one server/table; each node's cli
+ * picks up only its own rows, so the same table multiplexes many
+ * connections.
+ */
 
 #ifndef MYSQLCLA_H
 #define MYSQLCLA_H
@@ -47,9 +47,7 @@ extern "C" {
 #define MYSQL_MAX_CRED_LEN	  128
 #define MYSQL_MAX_PATH_LEN	  1024
 
-/*
- * Configuration parsed from command-line arguments.
- */
+/* Configuration parsed from command-line arguments. */
 typedef struct
 {
 	char host[MYSQL_MAX_HOST_LEN];
@@ -59,11 +57,11 @@ typedef struct
 	char table[MYSQL_MAX_IDENT_LEN];
 	char user[MYSQL_MAX_CRED_LEN];
 	char password[MYSQL_MAX_CRED_LEN];
-	int  batch;	     /*	Max rows per chunk.		*/
-	int  pollMs;	     /*	cli: idle poll interval.	*/
-	int  flushMs;	     /*	clo: partial-batch flush window.*/
-	int  bufSz;	     /*	Max bundle size handled.	*/
-	char dstFilter[256]; /*	cli: -e override for dst match.	*/
+	int  batch;	     /* Max rows per chunk. */
+	int  pollMs;	     /* cli: idle poll interval. */
+	int  flushMs;	     /* clo: partial-batch flush window. */
+	int  bufSz;	     /* Max bundle size handled. */
+	char dstFilter[256]; /* cli: -e override for dst match. */
 	int  useTls;
 	char caFile[MYSQL_MAX_PATH_LEN];
 	char certFile[MYSQL_MAX_PATH_LEN];
@@ -79,8 +77,8 @@ static int mysqlValidIdent(const char *ident)
 {
 	const char *c;
 
-	if (ident == NULL || *ident == '\0'
-			|| strlen(ident) >= MYSQL_MAX_IDENT_LEN)
+	if (ident == NULL || *ident == '\0' ||
+			strlen(ident) >= MYSQL_MAX_IDENT_LEN)
 	{
 		return -1;
 	}
@@ -114,8 +112,8 @@ static int parseMysqlDuctName(const char *ductName, char *host, int *port)
 	colon = strchr(ductName, ':');
 	if (colon == NULL)
 	{
-		if (strlen(ductName) == 0
-				|| strlen(ductName) >= MYSQL_MAX_HOST_LEN)
+		if (strlen(ductName) == 0 ||
+				strlen(ductName) >= MYSQL_MAX_HOST_LEN)
 		{
 			return -1;
 		}
@@ -288,12 +286,14 @@ static MYSQL *mysqlClaConnect(const MysqlClaConfig *cfg)
 				cfg->caFile[0] ? cfg->caFile : NULL, NULL, NULL);
 	}
 
-	/*	Connect without selecting a database; it may not exist
-   *	yet (we create it below).				*/
+	/*
+	 *         Connect without selecting a database; it may not exist
+	 * yet (we create it below).
+	 */
 
 	if (mysql_real_connect(conn, cfg->host, cfg->user, cfg->password, NULL,
-			    cfg->port, cfg->socket[0] ? cfg->socket : NULL, 0)
-			== NULL)
+			    cfg->port, cfg->socket[0] ? cfg->socket : NULL,
+			    0) == NULL)
 	{
 		putErrmsg("mysqlcla: can't connect.", mysql_error(conn));
 		mysql_close(conn);
@@ -342,8 +342,8 @@ static MYSQL *mysqlClaConnect(const MysqlClaConfig *cfg)
  * text, or empty strings if extraction fails.  Returns 0 on success,
  * -1 if the primary block can't be parsed.
  */
-static inline int mysqlExtractEids(unsigned char *buf, int len, char *src, int srcLen,
-		char *dst, int dstLen)
+static inline int mysqlExtractEids(unsigned char *buf, int len, char *src,
+		int srcLen, char *dst, int dstLen)
 {
 	unsigned char *cursor = buf;
 	unsigned int   remaining = (unsigned int) len;
@@ -358,10 +358,12 @@ static inline int mysqlExtractEids(unsigned char *buf, int len, char *src, int s
 	memset((char *) &destEid, 0, sizeof destEid);
 	memset((char *) &srcEid, 0, sizeof srcEid);
 
-	/*	A bundle is an indefinite-length CBOR array of blocks;
-   *	the first block is the primary block, itself an array
-   *	of [version, flags, crcType, dest, source, ...].
-   *	cbor_decode_array_open requires *size pre-set to 0 ("any").	*/
+	/*
+	 *         A bundle is an indefinite-length CBOR array of blocks;
+	 * the first block is the primary block, itself an array
+	 * of [version, flags, crcType, dest, source, ...].
+	 * cbor_decode_array_open requires *size pre-set to 0 ("any").
+	 */
 
 	arrayLen = 0;
 	if (cbor_decode_array_open(&arrayLen, &cursor, &remaining) < 1)
@@ -370,16 +372,13 @@ static inline int mysqlExtractEids(unsigned char *buf, int len, char *src, int s
 	}
 
 	arrayLen = 0;
-	if (cbor_decode_array_open(&arrayLen, &cursor, &remaining) < 1
-			|| cbor_decode_integer(&uvtemp, CborAny, &cursor,
-					   &remaining)
-					< 1
-			|| cbor_decode_integer(&uvtemp, CborAny, &cursor,
-					   &remaining)
-					< 1
-			|| cbor_decode_integer(&uvtemp, CborAny, &cursor,
-					   &remaining)
-					< 1)
+	if (cbor_decode_array_open(&arrayLen, &cursor, &remaining) < 1 ||
+			cbor_decode_integer(&uvtemp, CborAny, &cursor,
+					&remaining) < 1 ||
+			cbor_decode_integer(&uvtemp, CborAny, &cursor,
+					&remaining) < 1 ||
+			cbor_decode_integer(&uvtemp, CborAny, &cursor,
+					&remaining) < 1)
 	{
 		return -1;
 	}
@@ -423,7 +422,8 @@ static inline int mysqlExtractEids(unsigned char *buf, int len, char *src, int s
  * (ipn:<ownNodeNbr>.*) is derived from ION.  buf must hold the escaped
  * pattern produced by the caller via mysql_real_escape_string.
  */
-static inline void mysqlOwnEidPattern(const MysqlClaConfig *cfg, char *buf, int bufLen)
+static inline void mysqlOwnEidPattern(const MysqlClaConfig *cfg, char *buf,
+		int bufLen)
 {
 	if (cfg->dstFilter[0] != '\0')
 	{

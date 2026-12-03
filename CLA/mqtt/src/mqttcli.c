@@ -1,51 +1,55 @@
 /*
-	mqttcli.c:	BP MQTT-based convergence-layer input
-			daemon.  Subscribes to an MQTT broker topic
-			and receives bundles for delivery to the
-			local node.
-								*/
-#include "platform.h"		/*	First: ION's feature-test macros.	*/
+ * mqttcli.c: BP MQTT-based convergence-layer input
+ * daemon.  Subscribes to an MQTT broker topic
+ * and receives bundles for delivery to the
+ * local node.
+ */
+// clang-format off
+#include "platform.h" /* First: ION's feature-test macros. */
+// clang-format on
+
 #include "mqttcla.h"
 
 typedef struct
 {
-	VInduct		*vduct;
-	int		running;
-	MQTTClient	client;
-	char		topic[MQTT_MAX_TOPIC_LEN];
+	VInduct			  *vduct;
+	int			   running;
+	MQTTClient		   client;
+	char			   topic[MQTT_MAX_TOPIC_LEN];
 	MQTTClient_connectOptions *connOpts;
 } ReceiverThreadParms;
 
-/*	The receiver thread reads this flag for as long as it runs, and
- *	the main thread clears it at shutdown, so both go through a relaxed
- *	atomic access: the reader acts on a whole poll cycle rather than on
- *	the instant of the write, and the join that follows is what orders
- *	everything else.					*/
+/*
+ * The receiver thread reads this flag for as long as it runs, and
+ * the main thread clears it at shutdown, so both go through a relaxed
+ * atomic access: the reader acts on a whole poll cycle rather than on
+ * the instant of the write, and the join that follows is what orders
+ * everything else.
+ */
 
-#define MQTT_GET(field)	__atomic_load_n(&(field), __ATOMIC_RELAXED)
-#define MQTT_SET(field, v)	__atomic_store_n(&(field), (v), \
-				__ATOMIC_RELAXED)
+#define MQTT_GET(field)	   __atomic_load_n(&(field), __ATOMIC_RELAXED)
+#define MQTT_SET(field, v) __atomic_store_n(&(field), (v), __ATOMIC_RELAXED)
 
-static void	interruptThread(int signum)
+static void interruptThread(int signum)
 {
-	(void)signum;
+	(void) signum;
 
 	isignal(SIGTERM, interruptThread);
 	ionKillMainThread("mqttcli");
 }
 
-static void	*receiveBundles(void *parm)
+static void *receiveBundles(void *parm)
 {
-	ReceiverThreadParms	*rtp = (ReceiverThreadParms *) parm;
-	char			*procName = "mqttcli";
-	AcqWorkArea		*work;
-	char			*topicName = NULL;
-	int			topicLen;
-	MQTTClient_message	*msg = NULL;
-	int			rc;
-	int			pause = 0;
+	ReceiverThreadParms *rtp = (ReceiverThreadParms *) parm;
+	char		    *procName = "mqttcli";
+	AcqWorkArea	    *work;
+	char		    *topicName = NULL;
+	int		     topicLen;
+	MQTTClient_message  *msg = NULL;
+	int		     rc;
+	int		     pause = 0;
 
-	snooze(1);	/*	Let main thread become interruptible.	*/
+	snooze(1); /* Let main thread become interruptible. */
 	work = bpGetAcqArea(rtp->vduct);
 	if (work == NULL)
 	{
@@ -56,7 +60,7 @@ static void	*receiveBundles(void *parm)
 
 	while (MQTT_GET(rtp->running))
 	{
-		/*	Check connection and reconnect if needed.	*/
+		/* Check connection and reconnect if needed. */
 
 		if (!MQTTClient_isConnected(rtp->client))
 		{
@@ -72,8 +76,7 @@ static void	*receiveBundles(void *parm)
 					pause <<= 1;
 					if (pause > MQTT_MAX_RECONNECT_PAUSE)
 					{
-						pause =
-						    MQTT_MAX_RECONNECT_PAUSE;
+						pause = MQTT_MAX_RECONNECT_PAUSE;
 					}
 				}
 
@@ -81,7 +84,7 @@ static void	*receiveBundles(void *parm)
 				continue;
 			}
 
-			/*	Resubscribe after reconnect.		*/
+			/* Resubscribe after reconnect. */
 
 			rc = MQTTClient_subscribe(rtp->client, rtp->topic,
 					MQTT_QOS);
@@ -95,7 +98,7 @@ static void	*receiveBundles(void *parm)
 			pause = 0;
 		}
 
-		/*	Wait for next message with 1-second timeout.	*/
+		/* Wait for next message with 1-second timeout. */
 
 		rc = MQTTClient_receive(rtp->client, &topicName, &topicLen,
 				&msg, 1000);
@@ -109,19 +112,20 @@ static void	*receiveBundles(void *parm)
 			continue;
 		}
 
-		if (msg == NULL)	/*	Timeout, no message.	*/
+		if (msg == NULL) /* Timeout, no message. */
 		{
 			continue;
 		}
 
-		/*	Got a bundle — acquire it.			*/
+		/* Got a bundle — acquire it. */
 
 		if (msg->payloadlen > 0)
 		{
-			if (bpBeginAcq(work, 0, NULL) < 0
-			|| bpContinueAcq(work, (char *) msg->payload,
-					msg->payloadlen, 0, 0) < 0
-			|| bpEndAcq(work) < 0)
+			if (bpBeginAcq(work, 0, NULL) < 0 ||
+					bpContinueAcq(work, (char *) msg->payload,
+							msg->payloadlen, 0,
+							0) < 0 ||
+					bpEndAcq(work) < 0)
 			{
 				putErrmsg("Can't acquire bundle.", NULL);
 				MQTTClient_freeMessage(&msg);
@@ -146,55 +150,57 @@ static void	*receiveBundles(void *parm)
 	return NULL;
 }
 
-/*	*	*	Main thread functions	*	*	*	*/
+/* Main thread functions */
 
-#if defined (ION_LWT)
-int	mqttcli(saddr a1, saddr a2, saddr a3, saddr a4, saddr a5,
-		saddr a6, saddr a7, saddr a8, saddr a9, saddr a10)
+#if defined(ION_LWT)
+int mqttcli(saddr a1, saddr a2, saddr a3, saddr a4, saddr a5, saddr a6,
+		saddr a7, saddr a8, saddr a9, saddr a10)
 {
-	char	*ductName = (char *) a1;
-	int	largc = 2;
-	char	*largv[2];
+	char *ductName = (char *) a1;
+	int   largc = 2;
+	char *largv[2];
 
 	largv[0] = "mqttcli";
 	largv[1] = ductName;
 #else
-int	main(int argc, char *argv[])
+int main(int argc, char *argv[])
 {
-	char	*ductName = (argc > 1 ? argv[argc - 1] : NULL);
-	int	largc = argc;
-	char	**largv = argv;
+	char  *ductName = (argc > 1 ? argv[argc - 1] : NULL);
+	int    largc = argc;
+	char **largv = argv;
 #endif
-	VInduct			*vduct;
-	PsmAddress		vductElt;
-	Sdr			sdr;
-	Induct			duct;
-	ClProtocol		protocol;
-	ReceiverThreadParms	rtp;
-	pthread_t		receiverThread;
-	char			hostName[MQTT_MAX_HOST_LEN];
-	int			portNbr;
-	char			topicSuffix[MQTT_MAX_TOPIC_LEN];
-	char			serverURI[MQTT_MAX_HOST_LEN + 32];
-	char			clientId[256];
-	MQTTClient		client = NULL;
+	VInduct			 *vduct;
+	PsmAddress		  vductElt;
+	Sdr			  sdr;
+	Induct			  duct;
+	ClProtocol		  protocol;
+	ReceiverThreadParms	  rtp;
+	pthread_t		  receiverThread;
+	char			  hostName[MQTT_MAX_HOST_LEN];
+	int			  portNbr;
+	char			  topicSuffix[MQTT_MAX_TOPIC_LEN];
+	char			  serverURI[MQTT_MAX_HOST_LEN + 32];
+	char			  clientId[256];
+	MQTTClient		  client = NULL;
 	MQTTClient_connectOptions connOpts =
-					MQTTClient_connectOptions_initializer;
-	MQTTClient_SSLOptions	sslOpts;
-	MqttClaConfig		mqttCfg;
-	int			rc;
+			MQTTClient_connectOptions_initializer;
+	MQTTClient_SSLOptions sslOpts;
+	MqttClaConfig	      mqttCfg;
+	int		      rc;
 
 	if (ductName == NULL)
 	{
 		PUTS("Usage: mqttcli [-u user] [-p pass] [-t] "
-				"[-c cafile] [-C capath] "
-				"[-k keystore] [-K keypass] "
-				"<host:port/suffix>");
+		     "[-c cafile] [-C capath] "
+		     "[-k keystore] [-K keypass] "
+		     "<host:port/suffix>");
 		return 0;
 	}
 
-	/*	Attached first, so that an error in the arguments goes
-	 *	to ion.log rather than to the stdout of bpadmin.	*/
+	/*
+	 * Attached first, so that an error in the arguments goes
+	 * to ion.log rather than to the stdout of bpadmin.
+	 */
 
 	if (bpAttach() < 0)
 	{
@@ -208,8 +214,7 @@ int	main(int argc, char *argv[])
 		return -1;
 	}
 
-	if (parseMqttDuctName(ductName, hostName, &portNbr,
-			topicSuffix) < 0)
+	if (parseMqttDuctName(ductName, hostName, &portNbr, topicSuffix) < 0)
 	{
 		putErrmsg("mqttcli: invalid duct name.", ductName);
 		return -1;
@@ -229,27 +234,27 @@ int	main(int argc, char *argv[])
 		return -1;
 	}
 
-	/*	All command-line arguments are now validated.		*/
+	/* All command-line arguments are now validated. */
 
 	sdr = getIonsdr();
 	CHKZERO(sdr_begin_xn(sdr));
 	sdr_read(sdr, (char *) &duct, sdr_list_data(sdr, vduct->inductElt),
 			sizeof(Induct));
-	sdr_read(sdr, (char *) &protocol, duct.protocol,
-			sizeof(ClProtocol));
+	sdr_read(sdr, (char *) &protocol, duct.protocol, sizeof(ClProtocol));
 	sdr_exit_xn(sdr);
 
-	/*	Connect to MQTT broker.					*/
+	/* Connect to MQTT broker. */
 
-	buildMqttServerURI(hostName, portNbr, mqttCfg.useTls,
-			serverURI, sizeof(serverURI));
+	buildMqttServerURI(hostName, portNbr, mqttCfg.useTls, serverURI,
+			sizeof(serverURI));
 
-	/*	Use a deterministic client ID for persistent session
-	 *	recovery: include the topic suffix so the broker
-	 *	can match the session even across restarts.		*/
+	/*
+	 * Use a deterministic client ID for persistent session
+	 * recovery: include the topic suffix so the broker
+	 * can match the session even across restarts.
+	 */
 
-	isprintf(clientId, sizeof(clientId), "ion-cli-%s",
-			topicSuffix);
+	isprintf(clientId, sizeof(clientId), "ion-cli-%s", topicSuffix);
 
 	rc = MQTTClient_create(&client, serverURI, clientId,
 			MQTTCLIENT_PERSISTENCE_NONE, NULL);
@@ -269,19 +274,17 @@ int	main(int argc, char *argv[])
 	{
 		putErrmsg("mqttcli: can't connect to MQTT broker.", serverURI);
 		writeMemo("[?] mqttcli will attempt reconnect in receiver "
-				"thread.");
+			  "thread.");
 	}
 	else
 	{
-		/*	Subscribe to our topic.				*/
+		/* Subscribe to our topic. */
 
-		char	topicBuf[MQTT_MAX_TOPIC_LEN];
+		char topicBuf[MQTT_MAX_TOPIC_LEN];
 
-		if (buildMqttTopic(topicSuffix, topicBuf,
-				sizeof(topicBuf)) < 0)
+		if (buildMqttTopic(topicSuffix, topicBuf, sizeof(topicBuf)) < 0)
 		{
-			putErrmsg("mqttcli: can't build topic.",
-					topicSuffix);
+			putErrmsg("mqttcli: can't build topic.", topicSuffix);
 			MQTTClient_destroy(&client);
 			return -1;
 		}
@@ -296,27 +299,26 @@ int	main(int argc, char *argv[])
 		}
 	}
 
-	/*	Set up receiver thread parameters.			*/
+	/* Set up receiver thread parameters. */
 
 	memset(&rtp, 0, sizeof(rtp));
 	rtp.vduct = vduct;
 	rtp.client = client;
 	rtp.connOpts = &connOpts;
 
-	if (buildMqttTopic(topicSuffix, rtp.topic,
-			sizeof(rtp.topic)) < 0)
+	if (buildMqttTopic(topicSuffix, rtp.topic, sizeof(rtp.topic)) < 0)
 	{
 		putErrmsg("mqttcli: can't build topic.", topicSuffix);
 		MQTTClient_destroy(&client);
 		return -1;
 	}
 
-	/*	Set up signal handling; SIGTERM is shutdown signal.	*/
+	/* Set up signal handling; SIGTERM is shutdown signal. */
 
 	ionNoteMainThread("mqttcli");
 	isignal(SIGTERM, interruptThread);
 
-	/*	Start the receiver thread.				*/
+	/* Start the receiver thread. */
 
 	MQTT_SET(rtp.running, 1);
 	if (pthread_begin(&receiverThread, NULL, receiveBundles, &rtp))
@@ -328,7 +330,7 @@ int	main(int argc, char *argv[])
 	}
 
 	{
-		char	txt[1024];
+		char txt[1024];
 
 		isprintf(txt, sizeof(txt),
 				"[i] mqttcli is running, duct '%s', "
@@ -337,11 +339,11 @@ int	main(int argc, char *argv[])
 		writeMemo(txt);
 	}
 
-	/*	Wait for shutdown.					*/
+	/* Wait for shutdown. */
 
 	ionPauseMainThread(-1);
 
-	/*	Time to shut down.					*/
+	/* Time to shut down. */
 
 	MQTT_SET(rtp.running, 0);
 	pthread_join(receiverThread, NULL);

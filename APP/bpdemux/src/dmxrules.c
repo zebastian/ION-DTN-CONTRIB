@@ -1,16 +1,17 @@
-/*	dmxrules.c:	demux rules of bpdemux (see dmxrules.h).	*/
+/* dmxrules.c: demux rules of bpdemux (see dmxrules.h). */
 
 #include "dmxrules.h"
-
 #include <stdio.h>
 #include <string.h>
 
-/*	Decimal digits only, no sign, no leading zeros beyond "0",
- *	value <= max.							*/
-static int	parseDecimal(const char *text, uint64_t max, uint64_t *value)
+/*
+ * Decimal digits only, no sign, no leading zeros beyond "0",
+ * value <= max.
+ */
+static int parseDecimal(const char *text, uint64_t max, uint64_t *value)
 {
-	uint64_t	v = 0;
-	const char	*p;
+	uint64_t    v = 0;
+	const char *p;
 
 	if (text == NULL || *text == '\0' || strlen(text) > 20)
 	{
@@ -41,9 +42,9 @@ static int	parseDecimal(const char *text, uint64_t max, uint64_t *value)
 	return 0;
 }
 
-int	dmxParseLabel(const char *text, uint32_t *label)
+int dmxParseLabel(const char *text, uint32_t *label)
 {
-	uint64_t	v;
+	uint64_t v;
 
 	if (parseDecimal(text, 0xffffffffULL, &v) < 0 || v == 0)
 	{
@@ -54,9 +55,9 @@ int	dmxParseLabel(const char *text, uint32_t *label)
 	return 0;
 }
 
-int	dmxParseService(const char *text, uint64_t *svc)
+int dmxParseService(const char *text, uint64_t *svc)
 {
-	uint64_t	v;
+	uint64_t v;
 
 	if (parseDecimal(text, 0x7fffffffffffffffULL, &v) < 0 || v == 0)
 	{
@@ -67,12 +68,12 @@ int	dmxParseService(const char *text, uint64_t *svc)
 	return 0;
 }
 
-int	dmxParseName(const char *text, char name[DMX_NAME_LEN + 1])
+int dmxParseName(const char *text, char name[DMX_NAME_LEN + 1])
 {
-	size_t		len;
-	size_t		i;
-	int		allDigits = 1;
-	char		c;
+	size_t len;
+	size_t i;
+	int    allDigits = 1;
+	char   c;
 
 	if (text == NULL)
 	{
@@ -94,8 +95,8 @@ int	dmxParseName(const char *text, char name[DMX_NAME_LEN + 1])
 		}
 
 		allDigits = 0;
-		if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
-				|| c == '_' || c == '.' || c == '-'))
+		if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+				    c == '_' || c == '.' || c == '-'))
 		{
 			return -1;
 		}
@@ -111,15 +112,15 @@ int	dmxParseName(const char *text, char name[DMX_NAME_LEN + 1])
 	return 0;
 }
 
-int	dmxParseIpnEid(const char *text, uint64_t *node, uint64_t *svc)
+int dmxParseIpnEid(const char *text, uint64_t *node, uint64_t *svc)
 {
-	char		buf[48];
-	char		*dot;
-	uint64_t	n;
-	uint64_t	s;
+	char	 buf[48];
+	char	*dot;
+	uint64_t n;
+	uint64_t s;
 
-	if (text == NULL || strncmp(text, "ipn:", 4) != 0
-			|| strlen(text + 4) >= sizeof buf)
+	if (text == NULL || strncmp(text, "ipn:", 4) != 0 ||
+			strlen(text + 4) >= sizeof buf)
 	{
 		return -1;
 	}
@@ -132,8 +133,8 @@ int	dmxParseIpnEid(const char *text, uint64_t *node, uint64_t *svc)
 	}
 
 	*dot++ = '\0';
-	if (parseDecimal(buf, 0x7fffffffffffffffULL, &n) < 0 || n == 0
-			|| dmxParseService(dot, &s) < 0)
+	if (parseDecimal(buf, 0x7fffffffffffffffULL, &n) < 0 || n == 0 ||
+			dmxParseService(dot, &s) < 0)
 	{
 		return -1;
 	}
@@ -143,9 +144,9 @@ int	dmxParseIpnEid(const char *text, uint64_t *node, uint64_t *svc)
 	return 0;
 }
 
-int	dmxParseRule(int argc, char **argv, DmxRule *rule, const char **why)
+int dmxParseRule(int argc, char **argv, DmxRule *rule, const char **why)
 {
-	DmxRule	r;
+	DmxRule r;
 
 	memset(&r, 0, sizeof r);
 	if (argc < 2 || argc > 3)
@@ -176,9 +177,9 @@ int	dmxParseRule(int argc, char **argv, DmxRule *rule, const char **why)
 	return 0;
 }
 
-int	dmxFindLabel(const DmxRule *rules, int count, uint32_t label)
+int dmxFindLabel(const DmxRule *rules, int count, uint32_t label)
 {
-	int	i;
+	int i;
 
 	for (i = 0; i < count; i++)
 	{
@@ -191,10 +192,10 @@ int	dmxFindLabel(const DmxRule *rules, int count, uint32_t label)
 	return -1;
 }
 
-int	dmxFindRef(const DmxRule *rules, int count, const char *ref)
+int dmxFindRef(const DmxRule *rules, int count, const char *ref)
 {
-	uint32_t	label;
-	int		i;
+	uint32_t label;
+	int	 i;
 
 	if (dmxParseLabel(ref, &label) == 0)
 	{
@@ -212,10 +213,10 @@ int	dmxFindRef(const DmxRule *rules, int count, const char *ref)
 	return -1;
 }
 
-int	dmxCheckRule(const DmxRule *rules, int count, int self,
-		const DmxRule *rule, uint64_t ownSvc, const char **why)
+int dmxCheckRule(const DmxRule *rules, int count, int self, const DmxRule *rule,
+		uint64_t ownSvc, const char **why)
 {
-	int	i;
+	int i;
 
 	if (rule->label == 0 || rule->svc == 0)
 	{
@@ -258,10 +259,10 @@ int	dmxCheckRule(const DmxRule *rules, int count, int self,
 	return 0;
 }
 
-DmxResult	dmxResolve(const DmxRule *rules, int count, uint32_t label,
-			uint64_t defaultSvc, uint64_t *svc)
+DmxResult dmxResolve(const DmxRule *rules, int count, uint32_t label,
+		uint64_t defaultSvc, uint64_t *svc)
 {
-	int	i;
+	int i;
 
 	if (label != 0)
 	{
@@ -283,7 +284,7 @@ DmxResult	dmxResolve(const DmxRule *rules, int count, uint32_t label,
 	return DmxToNowhere;
 }
 
-void	dmxFormatRule(const DmxRule *rule, char *buf, size_t size)
+void dmxFormatRule(const DmxRule *rule, char *buf, size_t size)
 {
 	if (rule->name[0])
 	{

@@ -1,12 +1,15 @@
 /*
-        mysqlcli.c:	BP MySQL-based convergence-layer input daemon.
-                        Reads bundles addressed to this node (dst_eid =
-                        local node) from its table, injects them into
-                        ION, and deletes the consumed rows.  Several
-                        nodes may share one table; each picks up only
-                        its own rows.
-                                                                */
-#include "platform.h"		/*	First: ION's feature-test macros.	*/
+ * mysqlcli.c: BP MySQL-based convergence-layer input daemon.
+ * Reads bundles addressed to this node (dst_eid =
+ * local node) from its table, injects them into
+ * ION, and deletes the consumed rows.  Several
+ * nodes may share one table; each picks up only
+ * its own rows.
+ */
+// clang-format off
+#include "platform.h" /* First: ION's feature-test macros. */
+// clang-format on
+
 #include "mysqlcla.h"
 
 typedef struct
@@ -17,15 +20,16 @@ typedef struct
 	MysqlClaConfig *cfg;
 } ReceiverThreadParms;
 
-/*	The receiver thread reads this flag for as long as it runs, and
- *	the main thread clears it at shutdown, so both go through a relaxed
- *	atomic access: the reader acts on a whole poll cycle rather than on
- *	the instant of the write, and the join that follows is what orders
- *	everything else.					*/
+/*
+ * The receiver thread reads this flag for as long as it runs, and
+ * the main thread clears it at shutdown, so both go through a relaxed
+ * atomic access: the reader acts on a whole poll cycle rather than on
+ * the instant of the write, and the join that follows is what orders
+ * everything else.
+ */
 
-#define MYSQL_GET(field)	__atomic_load_n(&(field), __ATOMIC_RELAXED)
-#define MYSQL_SET(field, v)	__atomic_store_n(&(field), (v), \
-				__ATOMIC_RELAXED)
+#define MYSQL_GET(field)    __atomic_load_n(&(field), __ATOMIC_RELAXED)
+#define MYSQL_SET(field, v) __atomic_store_n(&(field), (v), __ATOMIC_RELAXED)
 
 static void interruptThread(int signum)
 {
@@ -35,8 +39,10 @@ static void interruptThread(int signum)
 	ionKillMainThread("mysqlcli");
 }
 
-/*	Inject one batch.  Returns rows processed (>=0), or -1 on a
- *	connection/SQL error (caller reconnects).			*/
+/*
+ * Inject one batch.  Returns rows processed (>=0), or -1 on a
+ * connection/SQL error (caller reconnects).
+ */
 
 static int processBatch(ReceiverThreadParms *rtp, AcqWorkArea *work)
 {
@@ -99,11 +105,10 @@ static int processBatch(ReceiverThreadParms *rtp, AcqWorkArea *work)
 
 		idList[count] = strtoull(row[0], NULL, 10);
 
-		if (bpBeginAcq(work, 0, NULL) < 0
-				|| bpContinueAcq(work, row[1], (int) lengths[1],
-						   0, 0)
-						< 0
-				|| bpEndAcq(work) < 0)
+		if (bpBeginAcq(work, 0, NULL) < 0 ||
+				bpContinueAcq(work, row[1], (int) lengths[1], 0,
+						0) < 0 ||
+				bpEndAcq(work) < 0)
 		{
 			putErrmsg("mysqlcli: can't acquire bundle.", NULL);
 			failed = 1;
@@ -117,7 +122,7 @@ static int processBatch(ReceiverThreadParms *rtp, AcqWorkArea *work)
 
 	if (failed)
 	{
-		/*	Leave the rows in place; a later pass retries.	*/
+		/* Leave the rows in place; a later pass retries. */
 
 		oK(mysql_query(conn, "ROLLBACK"));
 		MRELEASE(idList);
@@ -131,7 +136,7 @@ static int processBatch(ReceiverThreadParms *rtp, AcqWorkArea *work)
 		return 0;
 	}
 
-	/*	Delete the rows we injected, then commit.		*/
+	/* Delete the rows we injected, then commit. */
 
 	{
 		char *delQuery;
@@ -146,8 +151,8 @@ static int processBatch(ReceiverThreadParms *rtp, AcqWorkArea *work)
 			return -1;
 		}
 
-		isprintf(delQuery, delLen,
-				"DELETE FROM `%s` WHERE id IN (", cfg->table);
+		isprintf(delQuery, delLen, "DELETE FROM `%s` WHERE id IN (",
+				cfg->table);
 		pos = strlen(delQuery);
 		for (i = 0; i < count; i++)
 		{
@@ -160,8 +165,8 @@ static int processBatch(ReceiverThreadParms *rtp, AcqWorkArea *work)
 		delQuery[pos] = ')';
 		delQuery[pos + 1] = '\0';
 
-		if (mysql_query(conn, delQuery) != 0
-				|| mysql_query(conn, "COMMIT") != 0)
+		if (mysql_query(conn, delQuery) != 0 ||
+				mysql_query(conn, "COMMIT") != 0)
 		{
 			oK(mysql_query(conn, "ROLLBACK"));
 			MRELEASE(delQuery);
@@ -184,7 +189,7 @@ static void *receiveBundles(void *parm)
 	int		     pause = 0;
 	int		     processed;
 
-	snooze(1); /*	Let main thread become interruptible.	*/
+	snooze(1); /* Let main thread become interruptible. */
 	work = bpGetAcqArea(rtp->vduct);
 	if (work == NULL)
 	{
@@ -229,7 +234,7 @@ static void *receiveBundles(void *parm)
 
 		if (processed == 0)
 		{
-			/*	Table empty for us; idle-poll.		*/
+			/* Table empty for us; idle-poll. */
 
 			microsnooze(rtp->cfg->pollMs * 1000);
 		}
@@ -245,7 +250,7 @@ static void *receiveBundles(void *parm)
 	return NULL;
 }
 
-/*	*	*	Main thread functions	*	*	*	*/
+/* Main thread functions */
 
 #if defined(ION_LWT)
 int mysqlcli(saddr a1, saddr a2, saddr a3, saddr a4, saddr a5, saddr a6,
@@ -314,7 +319,7 @@ int main(int argc, char *argv[])
 		return -1;
 	}
 
-	/*	All command-line arguments are now validated.		*/
+	/* All command-line arguments are now validated. */
 
 	memset((char *) &rtp, 0, sizeof(rtp));
 	rtp.vduct = vduct;

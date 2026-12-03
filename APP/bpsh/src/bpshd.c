@@ -8,18 +8,22 @@
  * while a command is running.  A single session's internals -- the
  * /bin/sh child, command execution and output streaming -- live in
  * the bpshd_session object (bpshd_session.c / .h).
- *
  */
 
-#include "platform.h"		/*	First: ION's feature-test macros.	*/
+// clang-format off
+#include "platform.h" /* First: ION's feature-test macros. */
+// clang-format on
+
 #include <bp.h>
-#include <pwd.h>
 #include <fnmatch.h>
+#include <pwd.h>
 #include "bpsh_proto.h"
 #include "bpshd_session.h"
 
-/*	Bundles received while a command was running that weren't that
- *	session's stdin; replayed through the dispatcher once it returns.*/
+/*
+ * Bundles received while a command was running that weren't that
+ * session's stdin; replayed through the dispatcher once it returns.
+ */
 typedef struct DeferredBundle
 {
 	unsigned char	      *bytes;
@@ -28,26 +32,30 @@ typedef struct DeferredBundle
 	struct DeferredBundle *next;
 } DeferredBundle;
 
-static BpSAP	      sap;
-static int	      running = 1;
-static BpshSession **sessions;
-static int	      sessionCount = 0;
-static int	      sessionCap = 0;
+static BpSAP	       sap;
+static int	       running = 1;
+static BpshSession   **sessions;
+static int	       sessionCount = 0;
+static int	       sessionCap = 0;
 static DeferredBundle *deferredHead = NULL;
 static DeferredBundle *deferredTail = NULL;
-static ReqAttendant   attendant;	/* blocking transmission of output */
-static int	      attendantStarted = 0;
-static char	     *authSecret = NULL;	/* NULL = no password gate */
+static ReqAttendant    attendant;	  /* blocking transmission of output */
+static int	       attendantStarted = 0;
+static char	      *authSecret = NULL; /* NULL = no password gate */
 
-/*	Optional source-EID allowlist: when active, only clients whose bundle
- *	source EID matches one of these glob patterns are served.	*/
-static char	    **allowedEids;
-static int	      numAllowedEids;
-static int	      allowlistActive;
+/*
+ * Optional source-EID allowlist: when active, only clients whose bundle
+ * source EID matches one of these glob patterns are served.
+ */
+static char **allowedEids;
+static int    numAllowedEids;
+static int    allowlistActive;
 
-/*	Parses a comma-separated list of source-EID glob patterns (from the
- *	-a option) into the allowlist.  The backing copy is held for the
- *	process lifetime.  Returns 0, or -1 on allocation failure.	*/
+/*
+ * Parses a comma-separated list of source-EID glob patterns (from the
+ * -a option) into the allowlist.  The backing copy is held for the
+ * process lifetime.  Returns 0, or -1 on allocation failure.
+ */
 static int parseAllowedEids(const char *arg)
 {
 	size_t len = strlen(arg);
@@ -64,9 +72,11 @@ static int parseAllowedEids(const char *arg)
 		}
 	}
 
-	/*	Plain malloc: this runs before bp_attach, when ION's
-	 *	memory (MTAKE) is not there yet.  Held for the process
-	 *	lifetime, as before.					*/
+	/*
+	 * Plain malloc: this runs before bp_attach, when ION's
+	 * memory (MTAKE) is not there yet.  Held for the process
+	 * lifetime, as before.
+	 */
 	copy = malloc(len + 1);
 	allowedEids = malloc(maxPats * sizeof(char *));
 	if (copy == NULL || allowedEids == NULL)
@@ -95,8 +105,10 @@ static int parseAllowedEids(const char *arg)
 	return 0;
 }
 
-/*	Returns 1 if the allowlist is inactive or 'sourceEid' matches one of
- *	its glob patterns, 0 otherwise.					*/
+/*
+ * Returns 1 if the allowlist is inactive or 'sourceEid' matches one of
+ * its glob patterns, 0 otherwise.
+ */
 static int sourceAllowed(const char *sourceEid)
 {
 	int i;
@@ -122,7 +134,7 @@ static int sourceAllowed(const char *sourceEid)
 	return 0;
 }
 
-/*	Constant-time compare of an INIT's password against authSecret.	*/
+/* Constant-time compare of an INIT's password against authSecret. */
 static int authOk(const unsigned char *pw, size_t pwLen)
 {
 	size_t	      secretLen = strlen(authSecret);
@@ -148,7 +160,7 @@ static void handleQuit(int signum)
 	running = 0;
 	if (attendantStarted)
 	{
-		/*	Unblock a send that's waiting for ZCO space.	*/
+		/* Unblock a send that's waiting for ZCO space. */
 		ionPauseAttendant(&attendant);
 	}
 
@@ -158,8 +170,10 @@ static void handleQuit(int signum)
 	}
 }
 
-/*	Deferred-bundle FIFO.  Append a copy of bytes / sourceEid; return
- *	0 on success, -1 on alloc failure.				*/
+/*
+ * Deferred-bundle FIFO.  Append a copy of bytes / sourceEid; return
+ * 0 on success, -1 on alloc failure.
+ */
 static int enqueueDeferred(const unsigned char *bytes, size_t bytesLen,
 		const char *sourceEid)
 {
@@ -246,8 +260,10 @@ static void freeDeferred(DeferredBundle *d)
 	MRELEASE(d);
 }
 
-/*	The defer callback handed to bpshSessionRun: a session passes us a
- *	bundle that arrived mid-command but wasn't its own stdin.	*/
+/*
+ * The defer callback handed to bpshSessionRun: a session passes us a
+ * bundle that arrived mid-command but wasn't its own stdin.
+ */
 static void deferBundle(void *ctx, unsigned char *bytes, size_t len,
 		const char *srcEid)
 {
@@ -258,8 +274,10 @@ static void deferBundle(void *ctx, unsigned char *bytes, size_t len,
 	}
 }
 
-/*	Session table: linear scan keyed by source EID.  Expects tens of
- *	sessions max; replace with a hash if scaling demands it.	*/
+/*
+ * Session table: linear scan keyed by source EID.  Expects tens of
+ * sessions max; replace with a hash if scaling demands it.
+ */
 static BpshSession *findSession(const char *sourceEid)
 {
 	int i;
@@ -302,7 +320,7 @@ static int addSession(BpshSession *s)
 	return 0;
 }
 
-/*	Drop s from the table, then close it.				*/
+/* Drop s from the table, then close it. */
 static void removeSession(BpshSession *s)
 {
 	int i;
@@ -358,8 +376,10 @@ static int handleFrame(BpshFrame *frame, char *sourceEid)
 		const unsigned char *pw = NULL;
 		size_t		     pwLen = 0;
 
-		/*	INIT payload: flags byte (bit0 = wantStdin) then the
-		 *	optional password.				*/
+		/*
+		 * INIT payload: flags byte (bit0 = wantStdin) then the
+		 * optional password.
+		 */
 		if (frame->payloadLen >= 1)
 		{
 			wantStdin = (frame->payload[0] & 0x01) ? 1 : 0;
@@ -371,9 +391,8 @@ static int handleFrame(BpshFrame *frame, char *sourceEid)
 		{
 			writeMemoNote("[!] bpshd INIT auth failure from",
 					sourceEid);
-			return bpsh_send_error(sap, sourceEid,
-					frame->sessionId, 0,
-					"authentication failed");
+			return bpsh_send_error(sap, sourceEid, frame->sessionId,
+					0, "authentication failed");
 		}
 
 		s = findSession(sourceEid);
@@ -404,8 +423,10 @@ static int handleFrame(BpshFrame *frame, char *sourceEid)
 					  "[i] bpshd INIT",
 				sourceEid);
 
-		/*	Send the initial cwd before INIT_ACK (lower seq) so
-		 *	the client's first prompt already shows it.	*/
+		/*
+		 * Send the initial cwd before INIT_ACK (lower seq) so
+		 * the client's first prompt already shows it.
+		 */
 		bpshSessionSendCwd(s);
 		return bpsh_send_ctl(sap, sourceEid, BpshMsgInitAck,
 				bpshSessionId(s), bpshSessionNextSeq(s));
@@ -471,10 +492,12 @@ static int handleFrame(BpshFrame *frame, char *sourceEid)
 	}
 }
 
-/*	Lazily reap sessions whose client has gone silent past the idle
- *	timeout (default 24h).  Called opportunistically each time the
- *	receive loop wakes, so a session is torn down the next time any
- *	bundle arrives after it expires.				*/
+/*
+ * Lazily reap sessions whose client has gone silent past the idle
+ * timeout (default 24h).  Called opportunistically each time the
+ * receive loop wakes, so a session is torn down the next time any
+ * bundle arrives after it expires.
+ */
 static void pruneIdleSessions(void)
 {
 	int i = 0;
@@ -484,9 +507,12 @@ static void pruneIdleSessions(void)
 		if (bpshSessionExpired(sessions[i]))
 		{
 			writeMemoNote("[i] bpshd reaping idle session",
-					(char *) (uintptr_t) bpshSessionEid(sessions[i]));
-			/*	removeSession swaps the last entry into slot i,
-			 *	so re-check i rather than advancing.		*/
+					(char *) (uintptr_t)
+							bpshSessionEid(sessions[i]));
+			/*
+			 * removeSession swaps the last entry into slot i,
+			 * so re-check i rather than advancing.
+			 */
 			removeSession(sessions[i]);
 		}
 		else
@@ -496,8 +522,10 @@ static void pruneIdleSessions(void)
 	}
 }
 
-/*	Replay one bundle deferred while a command ran.  Returns 1 if a
- *	deferred bundle was handled (call again), 0 if the queue is empty.*/
+/*
+ * Replay one bundle deferred while a command ran.  Returns 1 if a
+ * deferred bundle was handled (call again), 0 if the queue is empty.
+ */
 static int drainDeferred(void)
 {
 	DeferredBundle *d;
@@ -518,8 +546,10 @@ static int drainDeferred(void)
 	return 1;
 }
 
-/*	Receive decoded frames and dispatch them, first replaying any
- *	bundles deferred while a command was running.			*/
+/*
+ * Receive decoded frames and dispatch them, first replaying any
+ * bundles deferred while a command was running.
+ */
 static int receiveLoop(void)
 {
 	BpshFrame      frame;
@@ -535,8 +565,8 @@ static int receiveLoop(void)
 			continue;
 		}
 
-		rc = bpsh_recv_frame(sap, BP_BLOCKING, BPSHD_RECV_BUFSIZE, &frame,
-				&bytes, &bytesLen, srcEid, sizeof srcEid);
+		rc = bpsh_recv_frame(sap, BP_BLOCKING, BPSHD_RECV_BUFSIZE,
+				&frame, &bytes, &bytesLen, srcEid, sizeof srcEid);
 		if (rc == BPSH_RECV_FATAL)
 		{
 			writeMemo("[i] bpshd receive loop ending.");
@@ -576,9 +606,11 @@ static void usage(void)
 			"                 (e.g. 'ipn:1.*,ipn:2.3').\n");
 }
 
-/*	Resolve runAsUser (a login name or numeric uid) and configure every
- *	session's shell to drop to it.  Returns 0 on success, -1 if the user
- *	is unknown.							*/
+/*
+ * Resolve runAsUser (a login name or numeric uid) and configure every
+ * session's shell to drop to it.  Returns 0 on success, -1 if the user
+ * is unknown.
+ */
 static int configureRunAs(const char *runAsUser)
 {
 	struct passwd *pw;
@@ -586,8 +618,8 @@ static int configureRunAs(const char *runAsUser)
 	pw = getpwnam(runAsUser);
 	if (pw == NULL)
 	{
-		char	*end;
-		long	 uid = strtol(runAsUser, &end, 10);
+		char *end;
+		long  uid = strtol(runAsUser, &end, 10);
 
 		if (*runAsUser != '\0' && *end == '\0')
 		{
@@ -687,8 +719,10 @@ int main(int argc, char **argv)
 		return 1;
 	}
 
-	/*	Send command output with flow control: ionCreateZco then
-	 *	blocks for ZCO space instead of failing on large output.	*/
+	/*
+	 * Send command output with flow control: ionCreateZco then
+	 * blocks for ZCO space instead of failing on large output.
+	 */
 	if (ionStartAttendant(&attendant) < 0)
 	{
 		putErrmsg("bpshd: can't start transmission attendant.", NULL);
@@ -702,7 +736,7 @@ int main(int argc, char **argv)
 
 	signal(SIGINT, handleQuit);
 	signal(SIGTERM, handleQuit);
-	/*	Don't let a closed shell pipe abort the daemon.		*/
+	/* Don't let a closed shell pipe abort the daemon. */
 	signal(SIGPIPE, SIG_IGN);
 
 	writeMemoNote("[i] bpshd listening on", listenEid);

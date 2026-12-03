@@ -1,19 +1,23 @@
-/*	quotaadmin.c:	administration of the quota CLA's rules, in the
-			manner of ION's other admin programs: commands
-			from a file or typed at the prompt.		*/
+/*
+ * quotaadmin.c: administration of the quota CLA's rules, in the
+ * manner of ION's other admin programs: commands
+ * from a file or typed at the prompt.
+ */
 
-#include "platform.h"		/*	First: ION's feature-test macros.	*/
-#include "quotacl.h"
+// clang-format off
+#include "platform.h" /* First: ION's feature-test macros. */
+// clang-format on
 
 #include <stdio.h>
 #include <unistd.h>
+#include "quotacl.h"
 
-#define	MAX_TOKENS	32
-#define	LINE_LEN	1024
+#define MAX_TOKENS 32
+#define LINE_LEN   1024
 
-static int	echo = 0;
+static int echo = 0;
 
-static void	printUsage(void)
+static void printUsage(void)
 {
 	PUTS("Valid commands are:");
 	PUTS("\tq\tQuit");
@@ -49,7 +53,7 @@ static void	printUsage(void)
 <prefix>*, *, or an exact EID.");
 }
 
-static void	printText(char *text)
+static void printText(char *text)
 {
 	if (echo)
 	{
@@ -59,9 +63,9 @@ static void	printText(char *text)
 	PUTS(text);
 }
 
-static void	note(const char *what, const char *detail)
+static void note(const char *what, const char *detail)
 {
-	char	buf[LINE_LEN];
+	char buf[LINE_LEN];
 
 	if (detail)
 	{
@@ -75,15 +79,17 @@ static void	note(const char *what, const char *detail)
 	printText(buf);
 }
 
-/*	*	*	The rules database	*	*	*	*/
+/* The rules database */
 
-/*	Locks the SDR and reads the root; 0 (with the SDR unlocked) if
- *	there is none.							*/
-static Object	beginDb(QuotaClDb *db)
+/*
+ * Locks the SDR and reads the root; 0 (with the SDR unlocked) if
+ * there is none.
+ */
+static Object beginDb(QuotaClDb *db)
 {
-	Sdr	sdr = getIonsdr();
-	Object	dbObj;
-	int	type;
+	Sdr    sdr = getIonsdr();
+	Object dbObj;
+	int    type;
 
 	if (sdr_begin_xn(sdr) == 0)
 	{
@@ -98,29 +104,30 @@ static Object	beginDb(QuotaClDb *db)
 		return 0;
 	}
 
-	/*	Staged, not just read: a change writes the root back
-	 *	(commitChange), and ION's default SDR configuration
-	 *	(SDR_BOUNDED) lets a transaction write only objects it
-	 *	allocated or staged.					*/
+	/*
+	 * Staged, not just read: a change writes the root back
+	 * (commitChange), and ION's default SDR configuration
+	 * (SDR_BOUNDED) lets a transaction write only objects it
+	 * allocated or staged.
+	 */
 
 	sdr_stage(sdr, (char *) db, dbObj, sizeof(QuotaClDb));
 	if (db->version != QUOTACL_DB_VERSION)
 	{
 		sdr_exit_xn(sdr);
-		note("rules database has an unknown version",
-				itoa(db->version));
+		note("rules database has an unknown version", itoa(db->version));
 		return 0;
 	}
 
 	return dbObj;
 }
 
-static Object	findRule(QuotaClDb *db, const char *name, QuotaRule *rule,
-			Object *ruleElt)
+static Object findRule(QuotaClDb *db, const char *name, QuotaRule *rule,
+		Object *ruleElt)
 {
-	Sdr	sdr = getIonsdr();
-	Object	elt;
-	Object	obj;
+	Sdr    sdr = getIonsdr();
+	Object elt;
+	Object obj;
 
 	for (elt = sdr_list_first(sdr, db->rules); elt;
 			elt = sdr_list_next(sdr, elt))
@@ -136,7 +143,7 @@ static Object	findRule(QuotaClDb *db, const char *name, QuotaRule *rule,
 				*ruleElt = elt;
 			}
 
-			/*	The callers may rewrite it; see beginDb.	*/
+			/* The callers may rewrite it; see beginDb. */
 
 			sdr_stage(sdr, NULL, obj, 0);
 			return obj;
@@ -146,12 +153,14 @@ static Object	findRule(QuotaClDb *db, const char *name, QuotaRule *rule,
 	return 0;
 }
 
-/*	Gives the semaphore of a quota duct, so that its quotaclo sees
- *	a change at once.						*/
-static void	wakeDuct(char *duct)
+/*
+ * Gives the semaphore of a quota duct, so that its quotaclo sees
+ * a change at once.
+ */
+static void wakeDuct(char *duct)
 {
-	VOutduct	*vduct;
-	PsmAddress	elt;
+	VOutduct  *vduct;
+	PsmAddress elt;
 
 	findOutduct(QUOTACL_PROTOCOL, duct, &vduct, &elt);
 	if (elt && vduct->semaphore != SM_SEM_NONE)
@@ -160,11 +169,10 @@ static void	wakeDuct(char *duct)
 	}
 }
 
-/*	Records a change and commits; wakes the ducts concerned.	*/
-static int	commitChange(Object dbObj, QuotaClDb *db, char *duct1,
-			char *duct2)
+/* Records a change and commits; wakes the ducts concerned. */
+static int commitChange(Object dbObj, QuotaClDb *db, char *duct1, char *duct2)
 {
-	Sdr	sdr = getIonsdr();
+	Sdr sdr = getIonsdr();
 
 	db->changeCount++;
 	sdr_write(sdr, dbObj, (char *) db, sizeof(QuotaClDb));
@@ -187,12 +195,12 @@ static int	commitChange(Object dbObj, QuotaClDb *db, char *duct1,
 	return 0;
 }
 
-static int	initialize(void)
+static int initialize(void)
 {
-	Sdr		sdr = getIonsdr();
-	QuotaClDb	db;
-	Object		dbObj;
-	int		type;
+	Sdr	  sdr = getIonsdr();
+	QuotaClDb db;
+	Object	  dbObj;
+	int	  type;
 
 	CHKERR(sdr_begin_xn(sdr));
 	if (sdr_find(sdr, QUOTACL_DB_NAME, &type) != 0)
@@ -221,17 +229,17 @@ static int	initialize(void)
 	return 0;
 }
 
-/*	*	*	Rules	*	*	*	*	*	*/
+/* Rules */
 
-static int	addRule(int argc, char **argv)
+static int addRule(int argc, char **argv)
 {
-	Sdr		sdr = getIonsdr();
-	QuotaClDb	db;
-	QuotaRule	rule;
-	QuotaRule	existing;
-	Object		dbObj;
-	Object		ruleObj;
-	const char	*why;
+	Sdr	    sdr = getIonsdr();
+	QuotaClDb   db;
+	QuotaRule   rule;
+	QuotaRule   existing;
+	Object	    dbObj;
+	Object	    ruleObj;
+	const char *why;
 
 	memset(&rule, 0, sizeof rule);
 	if (quotaParseRule(argc, argv, &rule, &why) < 0)
@@ -260,21 +268,21 @@ static int	addRule(int argc, char **argv)
 		return -1;
 	}
 
-	rule.serial = db.changeCount + 1;	/*	New: starts full.	*/
+	rule.serial = db.changeCount + 1; /* New: starts full. */
 	sdr_write(sdr, ruleObj, (char *) &rule, sizeof(QuotaRule));
 	oK(sdr_list_insert_last(sdr, db.rules, ruleObj));
 	return commitChange(dbObj, &db, rule.duct, NULL);
 }
 
-static int	changeRule(int argc, char **argv)
+static int changeRule(int argc, char **argv)
 {
-	Sdr		sdr = getIonsdr();
-	QuotaClDb	db;
-	QuotaRule	rule;
-	char		oldDuct[QUOTA_DUCT_LEN + 1];
-	Object		dbObj;
-	Object		ruleObj;
-	const char	*why;
+	Sdr	    sdr = getIonsdr();
+	QuotaClDb   db;
+	QuotaRule   rule;
+	char	    oldDuct[QUOTA_DUCT_LEN + 1];
+	Object	    dbObj;
+	Object	    ruleObj;
+	const char *why;
 
 	if (argc < 1)
 	{
@@ -295,7 +303,7 @@ static int	changeRule(int argc, char **argv)
 		return -1;
 	}
 
-	/*	Match fields and hold are replaced; quotas stay.	*/
+	/* Match fields and hold are replaced; quotas stay. */
 
 	istrcpy(oldDuct, rule.duct, sizeof oldDuct);
 	if (quotaParseRule(argc, argv, &rule, &why) < 0)
@@ -309,14 +317,14 @@ static int	changeRule(int argc, char **argv)
 	return commitChange(dbObj, &db, oldDuct, rule.duct);
 }
 
-static int	deleteRule(int argc, char **argv)
+static int deleteRule(int argc, char **argv)
 {
-	Sdr		sdr = getIonsdr();
-	QuotaClDb	db;
-	QuotaRule	rule;
-	Object		dbObj;
-	Object		ruleObj;
-	Object		ruleElt;
+	Sdr	  sdr = getIonsdr();
+	QuotaClDb db;
+	QuotaRule rule;
+	Object	  dbObj;
+	Object	  ruleObj;
+	Object	  ruleElt;
 
 	if (argc != 1)
 	{
@@ -342,15 +350,17 @@ static int	deleteRule(int argc, char **argv)
 	return commitChange(dbObj, &db, rule.duct, NULL);
 }
 
-/*	A new serial makes quotaclo start the rule's buckets full; its
- *	counters, kept by name, carry on.				*/
-static int	resetRule(int argc, char **argv)
+/*
+ * A new serial makes quotaclo start the rule's buckets full; its
+ * counters, kept by name, carry on.
+ */
+static int resetRule(int argc, char **argv)
 {
-	Sdr		sdr = getIonsdr();
-	QuotaClDb	db;
-	QuotaRule	rule;
-	Object		dbObj;
-	Object		ruleObj;
+	Sdr	  sdr = getIonsdr();
+	QuotaClDb db;
+	QuotaRule rule;
+	Object	  dbObj;
+	Object	  ruleObj;
 
 	if (argc != 1)
 	{
@@ -376,12 +386,12 @@ static int	resetRule(int argc, char **argv)
 	return commitChange(dbObj, &db, rule.duct, NULL);
 }
 
-static void	printRule(QuotaRule *rule)
+static void printRule(QuotaRule *rule)
 {
-	char	buf[LINE_LEN * 2];
-	char	count[32];
-	char	period[32];
-	int	q;
+	char buf[LINE_LEN * 2];
+	char count[32];
+	char period[32];
+	int  q;
 
 	quotaFormatRule(rule, buf + 7, sizeof buf - 7);
 	memcpy(buf, "a rule ", 7);
@@ -389,8 +399,7 @@ static void	printRule(QuotaRule *rule)
 	for (q = 0; q < rule->quotaCount && q < QUOTA_MAX_QUOTAS; q++)
 	{
 		quotaFormatCount(rule->quotas[q].count, count, sizeof count);
-		quotaFormatPeriod(rule->quotas[q].periodS, period,
-				sizeof period);
+		quotaFormatPeriod(rule->quotas[q].periodS, period, sizeof period);
 		isprintf(buf, sizeof buf, "a quota %s %s %s/%s", rule->name,
 				quotaKindName(rule->quotas[q].kind), count,
 				period);
@@ -398,13 +407,13 @@ static void	printRule(QuotaRule *rule)
 	}
 }
 
-static int	listRules(int argc, char **argv)
+static int listRules(int argc, char **argv)
 {
-	Sdr		sdr = getIonsdr();
-	QuotaClDb	db;
-	QuotaRule	rule;
-	Object		elt;
-	const char	*duct = NULL;
+	Sdr	    sdr = getIonsdr();
+	QuotaClDb   db;
+	QuotaRule   rule;
+	Object	    elt;
+	const char *duct = NULL;
 
 	if (argc > 1 || (argc == 1 && strncmp(argv[0], "quota/", 6) != 0))
 	{
@@ -439,23 +448,24 @@ static int	listRules(int argc, char **argv)
 	return 0;
 }
 
-/*	*	*	Quotas	*	*	*	*	*	*/
+/* Quotas */
 
-/*	'a': adds, 'c': changes, 'd': deletes the quota.		*/
-static int	editQuota(char op, int argc, char **argv)
+/* 'a': adds, 'c': changes, 'd': deletes the quota. */
+static int editQuota(char op, int argc, char **argv)
 {
-	Sdr		sdr = getIonsdr();
-	QuotaClDb	db;
-	QuotaRule	rule;
-	QuotaSpec	spec;
-	Object		dbObj;
-	Object		ruleObj;
-	int		q;
+	Sdr	  sdr = getIonsdr();
+	QuotaClDb db;
+	QuotaRule rule;
+	QuotaSpec spec;
+	Object	  dbObj;
+	Object	  ruleObj;
+	int	  q;
 
 	if (argc != 3 || quotaParseKind(argv[1], &spec.kind) < 0)
 	{
 		note(op == 'd' ? "usage: d quota <rule> bytes|bundles \
-<timeframe>" : "usage: a|c quota <rule> bytes|bundles <count>/<timeframe>",
+<timeframe>" :
+				 "usage: a|c quota <rule> bytes|bundles <count>/<timeframe>",
 				NULL);
 		return -1;
 	}
@@ -534,31 +544,31 @@ static int	editQuota(char op, int argc, char **argv)
 
 		rule.quotaCount--;
 		memmove(&rule.quotas[q], &rule.quotas[q + 1],
-				(size_t) (rule.quotaCount - q)
-				* sizeof(QuotaSpec));
+				(size_t) (rule.quotaCount - q) *
+						sizeof(QuotaSpec));
 	}
 
 	sdr_write(sdr, ruleObj, (char *) &rule, sizeof(QuotaRule));
 	return commitChange(dbObj, &db, rule.duct, NULL);
 }
 
-/*	*	*	Info	*	*	*	*	*	*/
+/* Info */
 
-/*	Reads the duct's state file for the rule.  Returns 1 if the
- *	file answered request (or any if request is 0), 0 if it is
- *	older, -1 if there is none.					*/
-static int	readState(const char *duct, const char *name,
-			unsigned int request, QuotaRule *rule,
-			QuotaBucket *buckets, int *haveBucket,
-			QuotaCounters *counters, int *haveCounters,
-			int64_t *asOf)
+/*
+ * Reads the duct's state file for the rule.  Returns 1 if the
+ * file answered request (or any if request is 0), 0 if it is
+ * older, -1 if there is none.
+ */
+static int readState(const char *duct, const char *name, unsigned int request,
+		QuotaRule *rule, QuotaBucket *buckets, int *haveBucket,
+		QuotaCounters *counters, int *haveCounters, int64_t *asOf)
 {
-	char		path[MAXPATHLEN];
-	char		line[1100];
-	FILE		*f;
-	QuotaStateLine	parsed;
-	int		answered = 0;
-	int		q;
+	char	       path[MAXPATHLEN];
+	char	       line[1100];
+	FILE	      *f;
+	QuotaStateLine parsed;
+	int	       answered = 0;
+	int	       q;
 
 	quotaclStatePath(duct, path, sizeof path);
 	f = fopen(path, "r");
@@ -581,8 +591,8 @@ static int	readState(const char *duct, const char *name,
 		{
 		case QuotaLineHeader:
 			*asOf = parsed.unixTime;
-			answered = request == 0
-				|| (int) (parsed.infoServed - request) >= 0;
+			answered = request == 0 ||
+					(int) (parsed.infoServed - request) >= 0;
 			break;
 
 		case QuotaLineBucket:
@@ -618,24 +628,24 @@ static int	readState(const char *duct, const char *name,
 	return answered;
 }
 
-static int	infoRule(int argc, char **argv)
+static int infoRule(int argc, char **argv)
 {
-	Sdr		sdr = getIonsdr();
-	QuotaClDb	db;
-	QuotaRule	rule;
-	QuotaBucket	buckets[QUOTA_MAX_QUOTAS];
-	int		haveBucket[QUOTA_MAX_QUOTAS];
-	QuotaCounters	counters;
-	int		haveCounters = 0;
-	int64_t		asOf = 0;
-	char		buf[LINE_LEN * 2];
-	char		count[32];
-	char		period[32];
-	Object		dbObj;
-	unsigned int	request;
-	int		answered = -1;
-	int		i;
-	int		q;
+	Sdr	      sdr = getIonsdr();
+	QuotaClDb     db;
+	QuotaRule     rule;
+	QuotaBucket   buckets[QUOTA_MAX_QUOTAS];
+	int	      haveBucket[QUOTA_MAX_QUOTAS];
+	QuotaCounters counters;
+	int	      haveCounters = 0;
+	int64_t	      asOf = 0;
+	char	      buf[LINE_LEN * 2];
+	char	      count[32];
+	char	      period[32];
+	Object	      dbObj;
+	unsigned int  request;
+	int	      answered = -1;
+	int	      i;
+	int	      q;
 
 	if (argc != 1)
 	{
@@ -655,7 +665,7 @@ static int	infoRule(int argc, char **argv)
 		return -1;
 	}
 
-	/*	Ask quotaclo for a fresh state file, and wait up to 3 s.	*/
+	/* Ask quotaclo for a fresh state file, and wait up to 3 s. */
 
 	request = ++db.infoRequest;
 	if (request == 0)
@@ -695,33 +705,33 @@ static int	infoRule(int argc, char **argv)
 
 	if (answered == 0)
 	{
-		char	when[32];
-		time_t	t = (time_t) asOf;
+		char   when[32];
+		time_t t = (time_t) asOf;
 
-		strftime(when, sizeof when, "%Y-%m-%d %H:%M:%S",
-				localtime(&t));
+		strftime(when, sizeof when, "%Y-%m-%d %H:%M:%S", localtime(&t));
 		isprintf(buf, sizeof buf, "  quotaclo not answering; state \
-as of %s", when);
+as of %s",
+				when);
 		printText(buf);
 	}
 
 	for (q = 0; q < rule.quotaCount && q < QUOTA_MAX_QUOTAS; q++)
 	{
 		quotaFormatCount(rule.quotas[q].count, count, sizeof count);
-		quotaFormatPeriod(rule.quotas[q].periodS, period,
-				sizeof period);
+		quotaFormatPeriod(rule.quotas[q].periodS, period, sizeof period);
 		if (haveBucket[q])
 		{
 			isprintf(buf, sizeof buf, "  %s %s/%s: level %lld \
-of %llu", quotaKindName(rule.quotas[q].kind), count, period,
-				(long long) buckets[q].level,
-				(unsigned long long) rule.quotas[q].count);
+of %llu",
+					quotaKindName(rule.quotas[q].kind), count,
+					period, (long long) buckets[q].level,
+					(unsigned long long) rule.quotas[q].count);
 		}
 		else
 		{
 			isprintf(buf, sizeof buf, "  %s %s/%s: full",
-				quotaKindName(rule.quotas[q].kind), count,
-				period);
+					quotaKindName(rule.quotas[q].kind),
+					count, period);
 		}
 
 		printText(buf);
@@ -732,27 +742,27 @@ of %llu", quotaKindName(rule.quotas[q].kind), count, period,
 		isprintf(buf, sizeof buf, "  passed %llu (%llu bytes), held \
 %llu (%llu bytes), dropped %llu (%llu bytes), reforwarded %llu, stalled \
 %llu ms",
-			(unsigned long long) counters.passed,
-			(unsigned long long) counters.passedBytes,
-			(unsigned long long) counters.held,
-			(unsigned long long) counters.heldBytes,
-			(unsigned long long) counters.dropped,
-			(unsigned long long) counters.droppedBytes,
-			(unsigned long long) counters.reforwarded,
-			(unsigned long long) counters.stalledMs);
+				(unsigned long long) counters.passed,
+				(unsigned long long) counters.passedBytes,
+				(unsigned long long) counters.held,
+				(unsigned long long) counters.heldBytes,
+				(unsigned long long) counters.dropped,
+				(unsigned long long) counters.droppedBytes,
+				(unsigned long long) counters.reforwarded,
+				(unsigned long long) counters.stalledMs);
 		printText(buf);
 	}
 
 	return 0;
 }
 
-/*	*	*	Command processing	*	*	*	*/
+/* Command processing */
 
-static int	splitLine(char *line, char **tokens)
+static int splitLine(char *line, char **tokens)
 {
-	int	n = 0;
-	char	*save = NULL;
-	char	*token;
+	int   n = 0;
+	char *save = NULL;
+	char *token;
 
 	for (token = strtok_r(line, " \t\r\n", &save); token;
 			token = strtok_r(NULL, " \t\r\n", &save))
@@ -768,12 +778,12 @@ static int	splitLine(char *line, char **tokens)
 	return n;
 }
 
-/*	Returns 1 to quit, 0 when done, -1 on a failed command.	*/
-static int	processLine(char *line)
+/* Returns 1 to quit, 0 when done, -1 on a failed command. */
+static int processLine(char *line)
 {
-	char	*tokens[MAX_TOKENS];
-	int	n;
-	int	rc;
+	char *tokens[MAX_TOKENS];
+	int   n;
+	int   rc;
 
 	n = splitLine(line, tokens);
 	if (n < 0)
@@ -808,8 +818,9 @@ static int	processLine(char *line)
 		return 0;
 
 	case 'e':
-		if (n != 2 || (strcmp(tokens[1], "0") != 0
-				&& strcmp(tokens[1], "1") != 0))
+		if (n != 2 ||
+				(strcmp(tokens[1], "0") != 0 &&
+						strcmp(tokens[1], "1") != 0))
 		{
 			note("usage: e { 0 | 1 }", NULL);
 			return -1;
@@ -825,8 +836,9 @@ static int	processLine(char *line)
 		break;
 	}
 
-	if (n < 2 || (strcmp(tokens[1], "rule") != 0
-			&& strcmp(tokens[1], "quota") != 0))
+	if (n < 2 ||
+			(strcmp(tokens[1], "rule") != 0 &&
+					strcmp(tokens[1], "quota") != 0))
 	{
 		note("expected 'rule' or 'quota'; 'h' for help", NULL);
 		return -1;
@@ -877,21 +889,21 @@ static int	processLine(char *line)
 	return rc;
 }
 
-#if defined (ION_LWT)
-int	quotaadmin(saddr a1, saddr a2, saddr a3, saddr a4, saddr a5,
-		saddr a6, saddr a7, saddr a8, saddr a9, saddr a10)
+#if defined(ION_LWT)
+int quotaadmin(saddr a1, saddr a2, saddr a3, saddr a4, saddr a5, saddr a6,
+		saddr a7, saddr a8, saddr a9, saddr a10)
 {
-	char	*cmdFileName = (char *) a1;
+	char *cmdFileName = (char *) a1;
 #else
-int	main(int argc, char **argv)
+int main(int argc, char **argv)
 {
-	char	*cmdFileName = (argc > 1 ? argv[1] : NULL);
+	char *cmdFileName = (argc > 1 ? argv[1] : NULL);
 #endif
-	char	line[LINE_LEN];
-	FILE	*f = stdin;
-	int	interactive = 1;
-	int	failures = 0;
-	int	rc;
+	char  line[LINE_LEN];
+	FILE *f = stdin;
+	int   interactive = 1;
+	int   failures = 0;
+	int   rc;
 
 	if (bpAttach() < 0)
 	{

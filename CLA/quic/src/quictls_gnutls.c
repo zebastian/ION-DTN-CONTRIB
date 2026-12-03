@@ -1,13 +1,16 @@
 /*
-	quictls_gnutls.c:	GnuTLS backend for the QUIC convergence
-				layer (see quictls.h).
-									*/
+ * quictls_gnutls.c: GnuTLS backend for the QUIC convergence
+ * layer (see quictls.h).
+ */
 
-#include "platform.h"		/*	First: ION's feature-test macros.	*/
-#include "quictls.h"
+// clang-format off
+#include "platform.h" /* First: ION's feature-test macros. */
+// clang-format on
+
 #include <gnutls/crypto.h>
 #include <gnutls/gnutls.h>
 #include <ngtcp2/ngtcp2_crypto_gnutls.h>
+#include "quictls.h"
 
 struct QuicTlsCreds
 {
@@ -53,9 +56,8 @@ QuicTlsCreds *quicTlsCredsNew(const QuicClaConfig *cfg, int isServer)
 	{
 		if (gnutls_certificate_set_x509_key_file(creds->cred,
 				    cfg->certFile, cfg->keyFile,
-				    GNUTLS_X509_FMT_PEM)
-				!= 0
-				&& isServer)
+				    GNUTLS_X509_FMT_PEM) != 0 &&
+				isServer)
 		{
 			putErrmsg("quiccla: can't load cert/key.", NULL);
 			gnutls_certificate_free_credentials(creds->cred);
@@ -91,18 +93,15 @@ QuicTlsConn *quicTlsConnNew(const QuicClaConfig *cfg, QuicTlsCreds *creds,
 		return NULL;
 	}
 
-	if (gnutls_init(&conn->session, isServer ? GNUTLS_SERVER : GNUTLS_CLIENT)
-			!= 0)
+	if (gnutls_init(&conn->session,
+			    isServer ? GNUTLS_SERVER : GNUTLS_CLIENT) != 0)
 	{
 		MRELEASE(conn);
 		return NULL;
 	}
 
-	rc = isServer
-			? ngtcp2_crypto_gnutls_configure_server_session(
-					  conn->session)
-			: ngtcp2_crypto_gnutls_configure_client_session(
-					  conn->session);
+	rc = isServer ? ngtcp2_crypto_gnutls_configure_server_session(conn->session) :
+			ngtcp2_crypto_gnutls_configure_client_session(conn->session);
 	if (rc != 0)
 	{
 		gnutls_deinit(conn->session);
@@ -110,10 +109,12 @@ QuicTlsConn *quicTlsConnNew(const QuicClaConfig *cfg, QuicTlsCreds *creds,
 		return NULL;
 	}
 
-	/*	QUIC requires TLS 1.3 with middlebox-compatibility mode off
-	 *	(RFC 9001); the default GnuTLS priority leaves compat mode on,
-	 *	which a strict peer (e.g. picotls) rejects.  Use the QUIC
-	 *	priority string from the ngtcp2 GnuTLS examples.		*/
+	/*
+	 * QUIC requires TLS 1.3 with middlebox-compatibility mode off
+	 * (RFC 9001); the default GnuTLS priority leaves compat mode on,
+	 * which a strict peer (e.g. picotls) rejects.  Use the QUIC
+	 * priority string from the ngtcp2 GnuTLS examples.
+	 */
 
 	gnutls_priority_set_direct(conn->session,
 			"%DISABLE_TLS13_COMPAT_MODE:NORMAL:-VERS-ALL:"
@@ -127,8 +128,10 @@ QuicTlsConn *quicTlsConnNew(const QuicClaConfig *cfg, QuicTlsCreds *creds,
 
 	if (!isServer)
 	{
-		/*	The peer's name, not cfg->host: that is the host
-		 *	of this node's own induct, e.g. 0.0.0.0.		*/
+		/*
+		 * The peer's name, not cfg->host: that is the host
+		 * of this node's own induct, e.g. 0.0.0.0.
+		 */
 		gnutls_server_name_set(conn->session, GNUTLS_NAME_DNS, peerHost,
 				strlen(peerHost));
 		if (!cfg->noVerify)

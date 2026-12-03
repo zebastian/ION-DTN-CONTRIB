@@ -1,15 +1,18 @@
 /*
-	quicudp.c:	UDP GSO/GRO offload for the QUICCL convergence layer
-			(see quicudp.h).
-								*/
+ * quicudp.c: UDP GSO/GRO offload for the QUICCL convergence layer
+ * (see quicudp.h).
+ */
 
-#include "platform.h"		/*	First: ION's feature-test macros.	*/
+// clang-format off
+#include "platform.h" /* First: ION's feature-test macros. */
+// clang-format on
+
 #include "quicudp.h"
-#include "quiccla.h" /* ION platform: putSysErrmsg, itoa.		*/
 #include <errno.h>
-#include <string.h>
 #include <netinet/in.h>
 #include <netinet/udp.h>
+#include <string.h>
+#include "quiccla.h" /* ION platform: putSysErrmsg, itoa. */
 
 void quicUdpApplyOpts(int fd, int rcvBufSize, int sndBufSize, int *useGso,
 		int *useGro)
@@ -46,8 +49,10 @@ void quicUdpApplyOpts(int fd, int rcvBufSize, int sndBufSize, int *useGso,
 #endif
 }
 
-/*	Send [buf, buf+len) as gso-byte datagrams one at a time, used when GSO
- *	is unavailable or the kernel rejected a GSO send at runtime.		*/
+/*
+ * Send [buf, buf+len) as gso-byte datagrams one at a time, used when GSO
+ * is unavailable or the kernel rejected a GSO send at runtime.
+ */
 
 static int sendPerDatagram(int fd, const uint8_t *buf, size_t len, size_t gso,
 		const struct sockaddr *dest, socklen_t destLen)
@@ -89,12 +94,13 @@ static int sendPerDatagram(int fd, const uint8_t *buf, size_t len, size_t gso,
 	return 0;
 }
 
-/*	Send the coalesced batch [buf, buf+len) as gso_size-byte UDP segments
- *	via a single sendmsg() (kernel-segmented).			*/
+/*
+ * Send the coalesced batch [buf, buf+len) as gso_size-byte UDP segments
+ * via a single sendmsg() (kernel-segmented).
+ */
 
 static int sendBatch(int fd, int *useGso, const uint8_t *buf, size_t len,
-		size_t gso_size, const struct sockaddr *dest,
-		socklen_t destLen)
+		size_t gso_size, const struct sockaddr *dest, socklen_t destLen)
 {
 	struct msghdr msg;
 	struct iovec  iov;
@@ -143,8 +149,10 @@ static int sendBatch(int fd, int *useGso, const uint8_t *buf, size_t len,
 			return 1;
 		}
 
-		/*	GSO unsupported at runtime (older kernel): disable and
-		 *	fall back to one datagram per segment.			*/
+		/*
+		 * GSO unsupported at runtime (older kernel): disable and
+		 * fall back to one datagram per segment.
+		 */
 
 		*useGso = 0;
 	}
@@ -196,8 +204,10 @@ uint8_t *quicTxBatchTail(QuicTxBatch *b)
 
 size_t quicTxBatchLimit(QuicTxBatch *b)
 {
-	/*	Cap this packet to the batch's segment size so every segment
-	 *	but the last is gso_size bytes (the UDP GSO invariant).	*/
+	/*
+	 * Cap this packet to the batch's segment size so every segment
+	 * but the last is gso_size bytes (the UDP GSO invariant).
+	 */
 
 	return b->pktCount == 0 ? (size_t) QUIC_MAX_UDP : b->gsoSize;
 }
@@ -212,8 +222,10 @@ int quicTxBatchCommit(QuicTxBatch *b, size_t nwrite)
 
 	b->pktCount++;
 
-	/*	A short packet ends the GSO train (only the last segment may
-	 *	be smaller); also flush at the packet cap.			*/
+	/*
+	 * A short packet ends the GSO train (only the last segment may
+	 * be smaller); also flush at the packet cap.
+	 */
 
 	if (nwrite < b->gsoSize || b->pktCount >= QUIC_TX_MAX_PKTS)
 	{
@@ -224,8 +236,7 @@ int quicTxBatchCommit(QuicTxBatch *b, size_t nwrite)
 }
 
 ssize_t quicUdpRecv(int fd, int useGro, void *buf, size_t buflen,
-		struct sockaddr_storage *from, socklen_t *fromlen,
-		int *segSize)
+		struct sockaddr_storage *from, socklen_t *fromlen, int *segSize)
 {
 	struct iovec  iov;
 	struct msghdr msg;
@@ -272,8 +283,7 @@ ssize_t quicUdpRecv(int fd, int useGro, void *buf, size_t buflen,
 		for (cm = CMSG_FIRSTHDR(&msg); cm != NULL;
 				cm = CMSG_NXTHDR(&msg, cm))
 		{
-			if (cm->cmsg_level == SOL_UDP
-					&& cm->cmsg_type == UDP_GRO)
+			if (cm->cmsg_level == SOL_UDP && cm->cmsg_type == UDP_GRO)
 			{
 				int gso;
 
@@ -287,8 +297,7 @@ ssize_t quicUdpRecv(int fd, int useGro, void *buf, size_t buflen,
 }
 
 int quicUdpForEachPacket(uint8_t *buf, size_t n, int seg,
-		int (*cb)(void *user, const uint8_t *pkt, size_t len),
-		void *user)
+		int (*cb)(void *user, const uint8_t *pkt, size_t len), void *user)
 {
 	size_t segLen = seg > 0 ? (size_t) seg : n;
 	size_t off;

@@ -1,13 +1,13 @@
 /*
-	fuzz_replay.c:	run a fuzz target over a corpus, without libFuzzer.
-
-	Linked with one of the fuzz_*.c targets, this feeds it every file
-	named on the command line - each directory named is read file by
-	file - or, given none, every file in the checked-in corpus the
-	build points it at (FUZZ_CORPUS).  That is how `make check` keeps
-	the inputs the fuzzer once found interesting passing, with the
-	compiler the rest of the tree is built with.
-									*/
+ * fuzz_replay.c: run a fuzz target over a corpus, without libFuzzer.
+ *
+ * Linked with one of the fuzz_*.c targets, this feeds it every file
+ * named on the command line - each directory named is read file by
+ * file - or, given none, every file in the checked-in corpus the
+ * build points it at (FUZZ_CORPUS).  That is how `make check` keeps
+ * the inputs the fuzzer once found interesting passing, with the
+ * compiler the rest of the tree is built with.
+ */
 
 #include <dirent.h>
 #include <stdint.h>
@@ -51,7 +51,7 @@ static int replayFile(const char *path)
 	return 0;
 }
 
-/*	Returns the number of inputs replayed, or -1.			*/
+/* Returns the number of inputs replayed, or -1. */
 
 static int replay(const char *path)
 {
@@ -125,7 +125,7 @@ int main(int argc, char **argv)
 		count += rc;
 	}
 
-	/*	An empty corpus would pass without testing anything.	*/
+	/* An empty corpus would pass without testing anything. */
 
 	if (count == 0)
 	{

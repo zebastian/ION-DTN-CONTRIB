@@ -1,44 +1,50 @@
-/*	bpdemuxd.c:	demux daemon.  Owns one local ipn endpoint and moves
-			every bundle delivered to it on to the local
-			endpoint its data label names - the same bundle,
-			not a copy, so its source, ID, lifetime and
-			status reports are those the sender gave it
-			(see doc/design.md).				*/
+/*
+ * bpdemuxd.c: demux daemon.  Owns one local ipn endpoint and moves
+ * every bundle delivered to it on to the local
+ * endpoint its data label names - the same bundle,
+ * not a copy, so its source, ID, lifetime and
+ * status reports are those the sender gave it
+ * (see doc/design.md).
+ */
 
-#include "platform.h"		/*	First: ION's feature-test macros.	*/
+// clang-format off
+#include "platform.h" /* First: ION's feature-test macros. */
+// clang-format on
+
 #include "bpdemux.h"
 
-/*	Exported by libbp (libbpP.c) in 4.1.4 and 4.2.x, but declared
- *	in no header.							*/
-extern void	bpEndpointTally(VEndpoint *vpoint, unsigned int idx,
-			unsigned int size);
+/*
+ * Exported by libbp (libbpP.c) in 4.1.4 and 4.2.x, but declared
+ * in no header.
+ */
+extern void bpEndpointTally(VEndpoint *vpoint, unsigned int idx,
+		unsigned int size);
 
-/*	Bundles moved per SDR transaction.				*/
-#define	BATCH		64
+/* Bundles moved per SDR transaction. */
+#define BATCH 64
 
-static BpSAP	sap = NULL;
+static BpSAP sap = NULL;
 
-/*	Set from signal handlers, read by the main loop.		*/
+/* Set from signal handlers, read by the main loop. */
 
-#define DMX_GET(field)		__atomic_load_n(&(field), __ATOMIC_RELAXED)
-#define DMX_SET(field, v)	__atomic_store_n(&(field), (v), \
-				__ATOMIC_RELAXED)
+#define DMX_GET(field)	  __atomic_load_n(&(field), __ATOMIC_RELAXED)
+#define DMX_SET(field, v) __atomic_store_n(&(field), (v), __ATOMIC_RELAXED)
 
-static int	running = 1;
-static int	statsWanted = 0;
+static int running = 1;
+static int statsWanted = 0;
 
 typedef struct
 {
-	unsigned long long	byRule;		/*	moved by a rule	*/
-	unsigned long long	byDefault;	/*	to the default	*/
-	unsigned long long	abandoned;	/*	nowhere to go	*/
-	unsigned long long	bytes;		/*	payload moved	*/
+	unsigned long long byRule;    /* moved by a rule */
+	unsigned long long byDefault; /* to the default */
+	unsigned long long abandoned; /* nowhere to go */
+	unsigned long long bytes;     /* payload moved */
 } DmxCounters;
 
-static DmxCounters	counters;
-static DmxRule		rules[DMX_MAX_RULES];
+static DmxCounters counters;
+static DmxRule	   rules[DMX_MAX_RULES];
 
-static void	handleQuit(int signum)
+static void handleQuit(int signum)
 {
 	(void) signum;
 
@@ -49,7 +55,7 @@ static void	handleQuit(int signum)
 	}
 }
 
-static void	handleStats(int signum)
+static void handleStats(int signum)
 {
 	(void) signum;
 
@@ -60,32 +66,36 @@ static void	handleStats(int signum)
 	}
 }
 
-static void	logStats(const char *ownEid)
+static void logStats(const char *ownEid)
 {
-	char	memoBuf[256];
+	char memoBuf[256];
 
-	isprintf(memoBuf, sizeof memoBuf, "[i] bpdemuxd %s: %llu bundles "
+	isprintf(memoBuf, sizeof memoBuf,
+			"[i] bpdemuxd %s: %llu bundles "
 			"moved by rule, %llu to the default, %llu abandoned; "
-			"%llu payload bytes moved.", ownEid, counters.byRule,
-			counters.byDefault, counters.abandoned, counters.bytes);
+			"%llu payload bytes moved.",
+			ownEid, counters.byRule, counters.byDefault,
+			counters.abandoned, counters.bytes);
 	writeMemo(memoBuf);
 }
 
-/*	Reads the database and its rules; in a transaction.  -1 if it
- *	is missing or not this endpoint's.				*/
-static int	loadDb(Sdr sdr, uvast ownNode, uvast ownSvc, DmxDb *db,
-			int *count)
+/*
+ * Reads the database and its rules; in a transaction.  -1 if it
+ * is missing or not this endpoint's.
+ */
+static int loadDb(Sdr sdr, uvast ownNode, uvast ownSvc, DmxDb *db, int *count)
 {
-	Object	dbObj;
-	Object	elt;
-	int	type;
-	int	n = 0;
+	Object dbObj;
+	Object elt;
+	int    type;
+	int    n = 0;
 
 	dbObj = sdr_find(sdr, BPDEMUX_DB_NAME, &type);
 	if (dbObj == 0)
 	{
 		putErrmsg("bpdemuxd: no rules database; run bpdemuxadmin \
-with '1 <own EID>' first.", NULL);
+with '1 <own EID>' first.",
+				NULL);
 		return -1;
 	}
 
@@ -117,12 +127,12 @@ with '1 <own EID>' first.", NULL);
 	return 0;
 }
 
-/*	The local endpoint ipn:<the bundle's node>.<svc>, or NULL.	*/
-static VEndpoint	*findTarget(Bundle *bundle, uint64_t svc)
+/* The local endpoint ipn:<the bundle's node>.<svc>, or NULL. */
+static VEndpoint *findTarget(Bundle *bundle, uint64_t svc)
 {
-	EndpointId	eid = bundle->destination;
-	VScheme		*vscheme;
-	VEndpoint	*vpoint = NULL;
+	EndpointId eid = bundle->destination;
+	VScheme	  *vscheme;
+	VEndpoint *vpoint = NULL;
 
 	if (svc == 0 || !dmxServiceFits(svc))
 	{
@@ -140,26 +150,27 @@ static VEndpoint	*findTarget(Bundle *bundle, uint64_t svc)
 	return vpoint;
 }
 
-/*	Puts the bundle into the target endpoint's delivery queue, as
- *	ION's own enqueueForDelivery() does (libbpP.c; static there
- *	since 4.2.0): the endpoint's reanimation script and discard
- *	rule apply if no application has it open.  The bundle is
- *	complete - ION reassembled any fragments before it reached
- *	the demux endpoint.						*/
-static int	enqueue(Sdr sdr, Object bundleObj, Bundle *bundle,
-			VEndpoint *vpoint)
+/*
+ * Puts the bundle into the target endpoint's delivery queue, as
+ * ION's own enqueueForDelivery() does (libbpP.c; static there
+ * since 4.2.0): the endpoint's reanimation script and discard
+ * rule apply if no application has it open.  The bundle is
+ * complete - ION reassembled any fragments before it reached
+ * the demux endpoint.
+ */
+static int enqueue(Sdr sdr, Object bundleObj, Bundle *bundle, VEndpoint *vpoint)
 {
-		OBJ_POINTER(Endpoint, endpoint);
-	char	scriptBuf[SDRSTRING_BUFSZ];
+	OBJ_POINTER(Endpoint, endpoint);
+	char scriptBuf[SDRSTRING_BUFSZ];
 
-	GET_OBJ_POINTER(sdr, Endpoint, endpoint, sdr_list_data(sdr,
-				vpoint->endpointElt));
+	GET_OBJ_POINTER(sdr, Endpoint, endpoint,
+			sdr_list_data(sdr, vpoint->endpointElt));
 	if (vpoint->appPid == ERROR)
 	{
 		if (endpoint->recvScript != 0)
 		{
 			if (sdr_string_read(sdr, scriptBuf,
-					endpoint->recvScript) < 0)
+					    endpoint->recvScript) < 0)
 			{
 				putErrmsg("bpdemuxd: can't read recvScript.",
 						NULL);
@@ -168,8 +179,7 @@ static int	enqueue(Sdr sdr, Object bundleObj, Bundle *bundle,
 
 			if (pseudoshell(scriptBuf) < 0)
 			{
-				putErrmsg("bpdemuxd: recvScript failed.",
-						NULL);
+				putErrmsg("bpdemuxd: recvScript failed.", NULL);
 				return -1;
 			}
 		}
@@ -185,8 +195,8 @@ static int	enqueue(Sdr sdr, Object bundleObj, Bundle *bundle,
 		}
 	}
 
-	bundle->dlvQueueElt = sdr_list_insert_last(sdr,
-			endpoint->deliveryQueue, bundleObj);
+	bundle->dlvQueueElt = sdr_list_insert_last(sdr, endpoint->deliveryQueue,
+			bundleObj);
 	if (bundle->dlvQueueElt == 0)
 	{
 		putErrmsg("bpdemuxd: can't append to delivery queue.", NULL);
@@ -204,15 +214,17 @@ static int	enqueue(Sdr sdr, Object bundleObj, Bundle *bundle,
 	return 0;
 }
 
-/*	Moves one bundle out of the demux endpoint's queue; in a
- *	transaction.							*/
-static int	moveBundle(Sdr sdr, Object elt, const DmxDb *db, int count)
+/*
+ * Moves one bundle out of the demux endpoint's queue; in a
+ * transaction.
+ */
+static int moveBundle(Sdr sdr, Object elt, const DmxDb *db, int count)
 {
-	Object		bundleObj = sdr_list_data(sdr, elt);
-	Bundle		bundle;
-	VEndpoint	*target = NULL;
-	DmxResult	result;
-	uint64_t	svc = 0;
+	Object	   bundleObj = sdr_list_data(sdr, elt);
+	Bundle	   bundle;
+	VEndpoint *target = NULL;
+	DmxResult  result;
+	uint64_t   svc = 0;
 
 	sdr_stage(sdr, (char *) &bundle, bundleObj, sizeof(Bundle));
 	sdr_list_delete(sdr, elt, NULL, NULL);
@@ -226,10 +238,10 @@ static int	moveBundle(Sdr sdr, Object elt, const DmxDb *db, int count)
 		target = findTarget(&bundle, svc);
 	}
 
-	if (target == NULL && result == DmxToRule && db->defaultSvc != 0
-			&& db->defaultSvc != db->ownSvc)
+	if (target == NULL && result == DmxToRule && db->defaultSvc != 0 &&
+			db->defaultSvc != db->ownSvc)
 	{
-		/*	The rule names an endpoint the node lacks.	*/
+		/* The rule names an endpoint the node lacks. */
 
 		svc = db->defaultSvc;
 		result = DmxToDefault;
@@ -259,33 +271,35 @@ static int	moveBundle(Sdr sdr, Object elt, const DmxDb *db, int count)
 
 	counters.bytes += bundle.payload.length;
 
-	/*	As ION does after delivery: destroys the bundle only if
-	 *	the target's discard rule left it in no queue.		*/
+	/*
+	 * As ION does after delivery: destroys the bundle only if
+	 * the target's discard rule left it in no queue.
+	 */
 
 	return bpDestroyBundle(bundleObj, 0);
 }
 
-#if defined (ION_LWT)
-int	bpdemuxd(saddr a1, saddr a2, saddr a3, saddr a4, saddr a5,
-		saddr a6, saddr a7, saddr a8, saddr a9, saddr a10)
+#if defined(ION_LWT)
+int bpdemuxd(saddr a1, saddr a2, saddr a3, saddr a4, saddr a5, saddr a6,
+		saddr a7, saddr a8, saddr a9, saddr a10)
 {
-	char	*ownEid = (char *) a1;
+	char *ownEid = (char *) a1;
 #else
-int	main(int argc, char *argv[])
+int main(int argc, char *argv[])
 {
-	char	*ownEid = (argc == 2 ? argv[1] : NULL);
+	char *ownEid = (argc == 2 ? argv[1] : NULL);
 #endif
-	Sdr		sdr;
-	VEndpoint	*vpoint;
-		OBJ_POINTER(Endpoint, endpoint);
-	DmxDb		db;
-	Object		elt;
-	Object		nextElt;
-	uint64_t	ownNode;
-	uint64_t	ownSvc;
-	int		count;
-	int		moved;
-	int		exitCode = 0;
+	Sdr	   sdr;
+	VEndpoint *vpoint;
+	OBJ_POINTER(Endpoint, endpoint);
+	DmxDb	 db;
+	Object	 elt;
+	Object	 nextElt;
+	uint64_t ownNode;
+	uint64_t ownSvc;
+	int	 count;
+	int	 moved;
+	int	 exitCode = 0;
 
 	if (ownEid == NULL || dmxParseIpnEid(ownEid, &ownNode, &ownSvc) < 0)
 	{
@@ -333,11 +347,11 @@ int	main(int argc, char *argv[])
 	isignal(SIGUSR1, handleStats);
 
 	{
-		char	memoBuf[256];
+		char memoBuf[256];
 
 		isprintf(memoBuf, sizeof memoBuf, "[i] bpdemuxd is running, \
-endpoint '%s', %d rules, default service " UVAST_FIELDSPEC ".", ownEid,
-				count, db.defaultSvc);
+endpoint '%s', %d rules, default service " UVAST_FIELDSPEC ".",
+				ownEid, count, db.defaultSvc);
 		writeMemo(memoBuf);
 	}
 
@@ -363,20 +377,23 @@ endpoint '%s', %d rules, default service " UVAST_FIELDSPEC ".", ownEid,
 			break;
 		}
 
-		GET_OBJ_POINTER(sdr, Endpoint, endpoint, sdr_list_data(sdr,
-				vpoint->endpointElt));
+		GET_OBJ_POINTER(sdr, Endpoint, endpoint,
+				sdr_list_data(sdr, vpoint->endpointElt));
 		elt = sdr_list_first(sdr, endpoint->deliveryQueue);
 		if (elt == 0)
 		{
 			sdr_exit_xn(sdr);
 
-			/*	Given by every delivery to the endpoint,
-			 *	and by bp_interrupt().			*/
+			/*
+			 * Given by every delivery to the endpoint,
+			 * and by bp_interrupt().
+			 */
 
 			if (sm_SemTake(vpoint->semaphore) < 0)
 			{
 				putErrmsg("bpdemuxd can't take endpoint \
-semaphore.", NULL);
+semaphore.",
+						NULL);
 				exitCode = 1;
 				break;
 			}
@@ -384,8 +401,10 @@ semaphore.", NULL);
 			continue;
 		}
 
-		/*	Rules are read afresh for every batch, so a
-		 *	change applies to the next bundle.		*/
+		/*
+		 * Rules are read afresh for every batch, so a
+		 * change applies to the next bundle.
+		 */
 
 		if (loadDb(sdr, ownNode, ownSvc, &db, &count) < 0)
 		{

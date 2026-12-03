@@ -1,65 +1,78 @@
 /*
-	tcpv4tls_openssl.c:	OpenSSL backend for the TCPCLv4 convergence
-				layer (see tcpv4tls.h).
-									*/
+ * tcpv4tls_openssl.c: OpenSSL backend for the TCPCLv4 convergence
+ * layer (see tcpv4tls.h).
+ */
 
-#include "platform.h"		/*	First: ION's feature-test macros.	*/
-#include "tcpv4tls.h"
-#include "tcpv4x509.h"
-#include "tcpv4tlslock.h"
-#include <errno.h>
-#include <poll.h>
-#include <stdlib.h>
-#include <string.h>
-#include <time.h>
-#include <unistd.h>
+// clang-format off
+#include "platform.h" /* First: ION's feature-test macros. */
+// clang-format on
+
 #include <arpa/inet.h>
+#include <errno.h>
 #include <netinet/in.h>
-#include <sys/socket.h>
-#include <sys/types.h>
 #include <openssl/bio.h>
 #include <openssl/crypto.h>
 #include <openssl/err.h>
 #include <openssl/ssl.h>
 #include <openssl/x509v3.h>
+#include <poll.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/types.h>
+#include <time.h>
+#include <unistd.h>
+#include "tcpv4tls.h"
+#include "tcpv4tlslock.h"
+#include "tcpv4x509.h"
 
-/*	RFC 9174 4.4.3 requires the handshake to be TLS 1.3, which OpenSSL
- *	has had since 1.1.1.  That release line is long out of support, and
- *	3.0 is what the distributions ship, so 3.0 is the floor.  LibreSSL
- *	shares the header names but not all of the API used here.	*/
+/*
+ * RFC 9174 4.4.3 requires the handshake to be TLS 1.3, which OpenSSL
+ * has had since 1.1.1.  That release line is long out of support, and
+ * 3.0 is what the distributions ship, so 3.0 is the floor.  LibreSSL
+ * shares the header names but not all of the API used here.
+ */
 
 #if OPENSSL_VERSION_NUMBER < 0x30000000L || defined(LIBRESSL_VERSION_NUMBER)
 #error "The TCPCLv4 OpenSSL backend needs OpenSSL 3.0 or later."
 #endif
 
-/*	How long a handshake may take before the connection is abandoned.
- *	The sockets of this CLA are blocking, so without a deadline a peer
- *	that opens a connection and then says nothing would hold a session
- *	slot and its threads for as long as it liked (RFC 9174 7.10).	*/
+/*
+ * How long a handshake may take before the connection is abandoned.
+ * The sockets of this CLA are blocking, so without a deadline a peer
+ * that opens a connection and then says nothing would hold a session
+ * slot and its threads for as long as it liked (RFC 9174 7.10).
+ */
 
-#define TCPV4_TLS_HANDSHAKE_SEC	40
+#define TCPV4_TLS_HANDSHAKE_SEC 40
 
-/*	How long a close_notify may wait for room on the socket.  It is a
- *	courtesy to a peer whose session has already ended cleanly, and is
- *	not worth holding the session's teardown for any longer.	*/
+/*
+ * How long a close_notify may wait for room on the socket.  It is a
+ * courtesy to a peer whose session has already ended cleanly, and is
+ * not worth holding the session's teardown for any longer.
+ */
 
 #define TCPV4_TLS_CLOSE_SEC	5
 
-/*	Corked sends are gathered here and written as one record, so that a
- *	segment's header and its payload do not go out as two.  One record's
- *	worth is the most that gathering can save; past that the library
- *	splits the write anyway.					*/
+/*
+ * Corked sends are gathered here and written as one record, so that a
+ * segment's header and its payload do not go out as two.  One record's
+ * worth is the most that gathering can save; past that the library
+ * splits the write anyway.
+ */
 
 #define TCPV4_TLS_CORK_BUFSZ	SSL3_RT_MAX_PLAIN_LENGTH
 
 #ifdef MSG_NOSIGNAL
-#define TCPV4_SEND_FLAGS	(MSG_DONTWAIT | MSG_NOSIGNAL)
+#define TCPV4_SEND_FLAGS (MSG_DONTWAIT | MSG_NOSIGNAL)
 #else
-#define TCPV4_SEND_FLAGS	MSG_DONTWAIT
+#define TCPV4_SEND_FLAGS MSG_DONTWAIT
 #endif
 
-/*	OpenSSL reads and writes the connection through a BIO of this
- *	backend's own, made once per configuration.			*/
+/*
+ * OpenSSL reads and writes the connection through a BIO of this
+ * backend's own, made once per configuration.
+ */
 
 struct Tcpv4TlsCreds
 {
@@ -67,37 +80,39 @@ struct Tcpv4TlsCreds
 	BIO_METHOD *socketBio;
 };
 
-/*	An SSL object may not be used by two threads at once, and a session
- *	has two: its receiver reads while a sender writes.  So every call
- *	into the SSL object is made with lock held, and lock is never held
- *	across a wait - the socket is read and written without blocking,
- *	and a thread that finds it not ready lets go of the lock and polls.
- *	A sender stalled on a full socket thus never keeps the receiver
- *	from the acknowledgments that would drain it, and the other way
- *	round; and as the lock serves its takers in turn (tcpv4tlslock.h),
- *	a receiver reading record after record does not shut the senders
- *	out either.
+/*
+ * An SSL object may not be used by two threads at once, and a session
+ * has two: its receiver reads while a sender writes.  So every call
+ * into the SSL object is made with lock held, and lock is never held
+ * across a wait - the socket is read and written without blocking,
+ * and a thread that finds it not ready lets go of the lock and polls.
+ * A sender stalled on a full socket thus never keeps the receiver
+ * from the acknowledgments that would drain it, and the other way
+ * round; and as the lock serves its takers in turn (tcpv4tlslock.h),
+ * a receiver reading record after record does not shut the senders
+ * out either.
  *
- *	One per connection, and allocated from the process heap rather than
- *	from ION's working memory: it carries a record-sized gathering
- *	buffer, and OpenSSL allocates its own record buffers from the heap
- *	beside it, so a node at its session limit (-L) would otherwise be
- *	spending a megabyte of a shared resource - sized once at node
- *	start-up - on TLS buffers.					*/
+ * One per connection, and allocated from the process heap rather than
+ * from ION's working memory: it carries a record-sized gathering
+ * buffer, and OpenSSL allocates its own record buffers from the heap
+ * beside it, so a node at its session limit (-L) would otherwise be
+ * spending a megabyte of a shared resource - sized once at node
+ * start-up - on TLS buffers.
+ */
 
 struct Tcpv4TlsConn
 {
-	SSL		*ssl;
-	Tcpv4TlsLock	 lock;
-	int		 sock;
-	int		 isServer;	/* We are the passive entity.	*/
-	int		 peerAuthenticated;
-	int		 eof;		/* The peer closed the stream.	*/
-	int		 sockErrno;	/* Of the last socket failure.	*/
-	int		 failed;	/* No close_notify after this.	*/
-	int		 corked;
-	int		 corkLen;
-	unsigned char	 corkBuf[TCPV4_TLS_CORK_BUFSZ];
+	SSL	     *ssl;
+	Tcpv4TlsLock  lock;
+	int	      sock;
+	int	      isServer;	 /* We are the passive entity. */
+	int	      peerAuthenticated;
+	int	      eof;	 /* The peer closed the stream. */
+	int	      sockErrno; /* Of the last socket failure. */
+	int	      failed;	 /* No close_notify after this. */
+	int	      corked;
+	int	      corkLen;
+	unsigned char corkBuf[TCPV4_TLS_CORK_BUFSZ];
 };
 
 const char *tcpv4TlsBackend(void)
@@ -105,8 +120,10 @@ const char *tcpv4TlsBackend(void)
 	return OpenSSL_version(OPENSSL_VERSION);
 }
 
-/*	Render the first error OpenSSL queued on this thread for putErrmsg,
- *	and clear the queue.						*/
+/*
+ * Render the first error OpenSSL queued on this thread for putErrmsg,
+ * and clear the queue.
+ */
 
 static char *tlsErr(const Tcpv4TlsConn *conn, char *into, int cap)
 {
@@ -129,11 +146,13 @@ static char *tlsErr(const Tcpv4TlsConn *conn, char *into, int cap)
 	return into;
 }
 
-/*	*	*	Transport	*	*	*	*	*/
+/* Transport */
 
-/*	OpenSSL reads and writes the session engine's socket through these.
- *	The socket is blocking, and stays so for the engine's sake; each
- *	call here asks for that one call not to block instead.		*/
+/*
+ * OpenSSL reads and writes the session engine's socket through these.
+ * The socket is blocking, and stays so for the engine's sake; each
+ * call here asks for that one call not to block instead.
+ */
 
 static int bioWrite(BIO *bio, const char *from, int len)
 {
@@ -193,7 +212,7 @@ static long bioCtrl(BIO *bio, int cmd, long num, void *ptr)
 	(void) ptr;
 	switch (cmd)
 	{
-	case BIO_CTRL_FLUSH:	/*	Nothing is held back here.	*/
+	case BIO_CTRL_FLUSH: /* Nothing is held back here. */
 		return 1;
 
 	case BIO_CTRL_EOF:
@@ -220,9 +239,9 @@ static BIO_METHOD *newSocketBio(void)
 		return NULL;
 	}
 
-	if (BIO_meth_set_write(method, bioWrite) != 1
-			|| BIO_meth_set_read(method, bioRead) != 1
-			|| BIO_meth_set_ctrl(method, bioCtrl) != 1)
+	if (BIO_meth_set_write(method, bioWrite) != 1 ||
+			BIO_meth_set_read(method, bioRead) != 1 ||
+			BIO_meth_set_ctrl(method, bioCtrl) != 1)
 	{
 		BIO_meth_free(method);
 		return NULL;
@@ -231,9 +250,11 @@ static BIO_METHOD *newSocketBio(void)
 	return method;
 }
 
-/*	Wait up to timeoutMs (-1: for ever) for the socket to be ready for
- *	events.  Returns 0 when it is - or has failed, which the next call
- *	on it reports - and -1 on timeout.				*/
+/*
+ * Wait up to timeoutMs (-1: for ever) for the socket to be ready for
+ * events.  Returns 0 when it is - or has failed, which the next call
+ * on it reports - and -1 on timeout.
+ */
 
 static int waitFor(int sock, short events, int timeoutMs)
 {
@@ -259,7 +280,7 @@ static time_t monotonicSec(void)
 	return now.tv_sec;
 }
 
-/*	*	*	Credentials	*	*	*	*	*/
+/* Credentials */
 
 static void credsDestroy(Tcpv4TlsCreds *creds)
 {
@@ -268,8 +289,10 @@ static void credsDestroy(Tcpv4TlsCreds *creds)
 	MRELEASE(creds);
 }
 
-/*	A key file that wants a passphrase is refused rather than prompted
- *	for: a daemon has no terminal to ask on.			*/
+/*
+ * A key file that wants a passphrase is refused rather than prompted
+ * for: a daemon has no terminal to ask on.
+ */
 
 static int noPassphrase(char *buf, int size, int rwflag, void *userdata)
 {
@@ -280,15 +303,17 @@ static int noPassphrase(char *buf, int size, int rwflag, void *userdata)
 	return 0;
 }
 
-/*	Non-zero when name is a TLS 1.3 ciphersuite this OpenSSL has.  It
- *	drops a name it does not know without a word, so a misspelt -P
- *	would leave the node offering less than the operator asked for, or
- *	nothing at all; each name is therefore tried on its own first.	*/
+/*
+ * Non-zero when name is a TLS 1.3 ciphersuite this OpenSSL has.  It
+ * drops a name it does not know without a word, so a misspelt -P
+ * would leave the node offering less than the operator asked for, or
+ * nothing at all; each name is therefore tried on its own first.
+ */
 
 static int knownSuite(SSL_CTX *ctx, const char *name)
 {
-	STACK_OF(SSL_CIPHER) *list;
-	int		      i;
+	STACK_OF(SSL_CIPHER) * list;
+	int i;
 
 	if (SSL_CTX_set_ciphersuites(ctx, name) != 1)
 	{
@@ -300,8 +325,8 @@ static int knownSuite(SSL_CTX *ctx, const char *name)
 	{
 		const SSL_CIPHER *suite = sk_SSL_CIPHER_value(list, i);
 
-		if (strcmp(SSL_CIPHER_get_version(suite), "TLSv1.3") == 0
-				&& strcmp(SSL_CIPHER_get_name(suite), name) == 0)
+		if (strcmp(SSL_CIPHER_get_version(suite), "TLSv1.3") == 0 &&
+				strcmp(SSL_CIPHER_get_name(suite), name) == 0)
 		{
 			return 1;
 		}
@@ -310,9 +335,11 @@ static int knownSuite(SSL_CTX *ctx, const char *name)
 	return 0;
 }
 
-/*	Apply -P, which under this backend names TLS 1.3 ciphersuites in
- *	OpenSSL's spelling - the IANA names - rather than carrying a GnuTLS
- *	priority string.  Returns 0 on success.				*/
+/*
+ * Apply -P, which under this backend names TLS 1.3 ciphersuites in
+ * OpenSSL's spelling - the IANA names - rather than carrying a GnuTLS
+ * priority string.  Returns 0 on success.
+ */
 
 static int setCiphersuites(SSL_CTX *ctx, const char *priority)
 {
@@ -364,8 +391,8 @@ Tcpv4TlsCreds *tcpv4TlsCredsNew(const Tcpv4ClaConfig *cfg, int isServer)
 
 	memset(creds, 0, sizeof(*creds));
 	ERR_clear_error();
-	creds->ctx = SSL_CTX_new(isServer ? TLS_server_method()
-					  : TLS_client_method());
+	creds->ctx = SSL_CTX_new(isServer ? TLS_server_method() :
+					    TLS_client_method());
 	creds->socketBio = newSocketBio();
 	if (creds->ctx == NULL || creds->socketBio == NULL)
 	{
@@ -375,16 +402,18 @@ Tcpv4TlsCreds *tcpv4TlsCredsNew(const Tcpv4ClaConfig *cfg, int isServer)
 		return NULL;
 	}
 
-	/*	RFC 9174 4.4.3 requires TLS 1.3, so no earlier version is
-	 *	offered; -P chooses the ciphersuites within it, not the
-	 *	protocol version.  Without -P, OpenSSL's own list applies,
-	 *	which leaves out TLS_AES_128_CCM_8_SHA256 - the one TLS 1.3
-	 *	suite with a truncated authentication tag, which BCP 195
-	 *	asks not be negotiated (RFC 9325 4.2).			*/
+	/*
+	 * RFC 9174 4.4.3 requires TLS 1.3, so no earlier version is
+	 * offered; -P chooses the ciphersuites within it, not the
+	 * protocol version.  Without -P, OpenSSL's own list applies,
+	 * which leaves out TLS_AES_128_CCM_8_SHA256 - the one TLS 1.3
+	 * suite with a truncated authentication tag, which BCP 195
+	 * asks not be negotiated (RFC 9325 4.2).
+	 */
 
-	if (SSL_CTX_set_min_proto_version(creds->ctx, TLS1_3_VERSION) != 1
-			|| SSL_CTX_set_max_proto_version(creds->ctx,
-				TLS1_3_VERSION) != 1)
+	if (SSL_CTX_set_min_proto_version(creds->ctx, TLS1_3_VERSION) != 1 ||
+			SSL_CTX_set_max_proto_version(creds->ctx,
+					TLS1_3_VERSION) != 1)
 	{
 		putErrmsg("tcpv4cla: can't restrict TLS to version 1.3.",
 				tlsErr(NULL, err, sizeof err));
@@ -392,38 +421,43 @@ Tcpv4TlsCreds *tcpv4TlsCredsNew(const Tcpv4ClaConfig *cfg, int isServer)
 		return NULL;
 	}
 
-	if (cfg->tlsPriority[0] != '\0'
-			&& setCiphersuites(creds->ctx, cfg->tlsPriority) < 0)
+	if (cfg->tlsPriority[0] != '\0' &&
+			setCiphersuites(creds->ctx, cfg->tlsPriority) < 0)
 	{
 		credsDestroy(creds);
 		return NULL;
 	}
 
-	/*	A session's sends are resumed record by record after the
-	 *	socket fills, and may be resumed from a different buffer
-	 *	once corked; reads take whatever the socket has, rather
-	 *	than a record header and then its body.  Sessions are not
-	 *	resumed, so no tickets are issued and none are kept.	*/
+	/*
+	 * A session's sends are resumed record by record after the
+	 * socket fills, and may be resumed from a different buffer
+	 * once corked; reads take whatever the socket has, rather
+	 * than a record header and then its body.  Sessions are not
+	 * resumed, so no tickets are issued and none are kept.
+	 */
 
-	SSL_CTX_set_mode(creds->ctx, SSL_MODE_ENABLE_PARTIAL_WRITE
-			| SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
+	SSL_CTX_set_mode(creds->ctx,
+			SSL_MODE_ENABLE_PARTIAL_WRITE |
+					SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
 	SSL_CTX_set_read_ahead(creds->ctx, 1);
 	SSL_CTX_set_session_cache_mode(creds->ctx, SSL_SESS_CACHE_OFF);
 	oK(SSL_CTX_set_num_tickets(creds->ctx, 0));
 	SSL_CTX_set_default_passwd_cb(creds->ctx, noPassphrase);
 
-	/*	OpenSSL applies the web PKI's rule to the peer's extended key
-	 *	usage - id-kp-serverAuth of a server, id-kp-clientAuth of a
-	 *	client, and nothing else will do.  RFC 9174 4.4.2 asks for
-	 *	something different: a TCPCL certificate SHOULD carry
-	 *	id-kp-bundleSecurity and MAY carry the TLS purposes, so the
-	 *	very profile 4.4.5 recommends names no TLS purpose at all,
-	 *	and that rule would refuse it.  So the chain is verified for
-	 *	no purpose in particular, and the purpose is weighed by
-	 *	tcpv4TlsCheckKeyPurpose below, which the session engine
-	 *	applies together with the -B policy.  Everything else about
-	 *	the chain - signatures, validity, CA constraints, the name -
-	 *	the handshake still checks.				*/
+	/*
+	 * OpenSSL applies the web PKI's rule to the peer's extended key
+	 * usage - id-kp-serverAuth of a server, id-kp-clientAuth of a
+	 * client, and nothing else will do.  RFC 9174 4.4.2 asks for
+	 * something different: a TCPCL certificate SHOULD carry
+	 * id-kp-bundleSecurity and MAY carry the TLS purposes, so the
+	 * very profile 4.4.5 recommends names no TLS purpose at all,
+	 * and that rule would refuse it.  So the chain is verified for
+	 * no purpose in particular, and the purpose is weighed by
+	 * tcpv4TlsCheckKeyPurpose below, which the session engine
+	 * applies together with the -B policy.  Everything else about
+	 * the chain - signatures, validity, CA constraints, the name -
+	 * the handshake still checks.
+	 */
 
 	if (SSL_CTX_set_purpose(creds->ctx, X509_PURPOSE_ANY) != 1)
 	{
@@ -435,8 +469,10 @@ Tcpv4TlsCreds *tcpv4TlsCredsNew(const Tcpv4ClaConfig *cfg, int isServer)
 
 	if (cfg->caFile[0] != '\0')
 	{
-		/*	Fails on a file holding no certificate, as well as
-		 *	on one that cannot be read.			*/
+		/*
+		 * Fails on a file holding no certificate, as well as
+		 * on one that cannot be read.
+		 */
 
 		if (SSL_CTX_load_verify_file(creds->ctx, cfg->caFile) != 1)
 		{
@@ -454,34 +490,39 @@ Tcpv4TlsCreds *tcpv4TlsCredsNew(const Tcpv4ClaConfig *cfg, int isServer)
 		return NULL;
 	}
 
-	/*	RFC 9174 4.4.4.1 has the entity perform the certification
-	 *	path validation of RFC 5280, of which checking whether the
-	 *	issuer has withdrawn the certificate is a part (RFC 5280
-	 *	6.3).  The RFC names OCSP as the way to ask that question
-	 *	and puts the distribution of revocation lists outside its
-	 *	scope (1.1), but a list is a file, and a file is something
-	 *	a disconnected node can be given in advance - or carried
-	 *	one over the DTN itself - where an OCSP responder is
-	 *	something it may have no way to reach.
+	/*
+	 * RFC 9174 4.4.4.1 has the entity perform the certification
+	 * path validation of RFC 5280, of which checking whether the
+	 * issuer has withdrawn the certificate is a part (RFC 5280
+	 * 6.3).  The RFC names OCSP as the way to ask that question
+	 * and puts the distribution of revocation lists outside its
+	 * scope (1.1), but a list is a file, and a file is something
+	 * a disconnected node can be given in advance - or carried
+	 * one over the DTN itself - where an OCSP responder is
+	 * something it may have no way to reach.
 	 *
-	 *	Every certificate of the chain is checked against the list
-	 *	its issuer published, where one was loaded; see verifyCert
-	 *	for the issuer that published none.			*/
+	 * Every certificate of the chain is checked against the list
+	 * its issuer published, where one was loaded; see verifyCert
+	 * for the issuer that published none.
+	 */
 
 	if (cfg->crlFile[0] != '\0')
 	{
 		X509_STORE  *store = SSL_CTX_get_cert_store(creds->ctx);
-		X509_LOOKUP *lookup = X509_STORE_add_lookup(store,
-				X509_LOOKUP_file());
+		X509_LOOKUP *lookup =
+				X509_STORE_add_lookup(store, X509_LOOKUP_file());
 
-		/*	An operator who asked for revocation checking has
-		 *	to be told when it is not happening: a file that
-		 *	cannot be read, or that holds no list, leaves the
-		 *	node believing it checks revocation when it does
-		 *	not.  So this is fatal rather than a warning.	*/
+		/*
+		 * An operator who asked for revocation checking has
+		 * to be told when it is not happening: a file that
+		 * cannot be read, or that holds no list, leaves the
+		 * node believing it checks revocation when it does
+		 * not.  So this is fatal rather than a warning.
+		 */
 
-		if (lookup == NULL || X509_load_crl_file(lookup, cfg->crlFile,
-				X509_FILETYPE_PEM) < 1)
+		if (lookup == NULL ||
+				X509_load_crl_file(lookup, cfg->crlFile,
+						X509_FILETYPE_PEM) < 1)
 		{
 			putErrmsg("tcpv4cla: can't load CRL file.",
 					tlsErr(NULL, err, sizeof err));
@@ -489,22 +530,25 @@ Tcpv4TlsCreds *tcpv4TlsCredsNew(const Tcpv4ClaConfig *cfg, int isServer)
 			return NULL;
 		}
 
-		X509_STORE_set_flags(store, X509_V_FLAG_CRL_CHECK
-				| X509_V_FLAG_CRL_CHECK_ALL);
+		X509_STORE_set_flags(store,
+				X509_V_FLAG_CRL_CHECK | X509_V_FLAG_CRL_CHECK_ALL);
 	}
 
-	/*	RFC 9174 4.4.3: the passive entity supplies a certificate
-	 *	and the active entity supplies one in response to the
-	 *	passive entity's certificate request, so both roles load
-	 *	the same end-entity credentials.			*/
+	/*
+	 * RFC 9174 4.4.3: the passive entity supplies a certificate
+	 * and the active entity supplies one in response to the
+	 * passive entity's certificate request, so both roles load
+	 * the same end-entity credentials.
+	 */
 
 	if (cfg->certFile[0] != '\0' && cfg->keyFile[0] != '\0')
 	{
 		if (SSL_CTX_use_certificate_chain_file(creds->ctx,
-				    cfg->certFile) != 1
-				|| SSL_CTX_use_PrivateKey_file(creds->ctx,
-					cfg->keyFile, SSL_FILETYPE_PEM) != 1
-				|| SSL_CTX_check_private_key(creds->ctx) != 1)
+				    cfg->certFile) != 1 ||
+				SSL_CTX_use_PrivateKey_file(creds->ctx,
+						cfg->keyFile,
+						SSL_FILETYPE_PEM) != 1 ||
+				SSL_CTX_check_private_key(creds->ctx) != 1)
 		{
 			putErrmsg("tcpv4cla: can't load cert/key.",
 					tlsErr(NULL, err, sizeof err));
@@ -532,14 +576,16 @@ void tcpv4TlsCredsFree(Tcpv4TlsCreds *creds)
 	credsDestroy(creds);
 }
 
-/*	*	*	Handshake	*	*	*	*	*/
+/* Handshake */
 
-/*	With -R, OpenSSL refuses a certificate whose issuer published no
- *	list in the file, as though a list it was never given might have
- *	named it.  GnuTLS and Mbed TLS check each certificate against the
- *	lists they hold and pass one that none of them names, and so does
- *	this backend: -R makes the lists given authoritative, not the
- *	absence of one a fault.  Every other verdict is OpenSSL's.	*/
+/*
+ * With -R, OpenSSL refuses a certificate whose issuer published no
+ * list in the file, as though a list it was never given might have
+ * named it.  GnuTLS and Mbed TLS check each certificate against the
+ * lists they hold and pass one that none of them names, and so does
+ * this backend: -R makes the lists given authoritative, not the
+ * absence of one a fault.  Every other verdict is OpenSSL's.
+ */
 
 static int verifyCert(int ok, X509_STORE_CTX *store)
 {
@@ -552,8 +598,10 @@ static int verifyCert(int ok, X509_STORE_CTX *store)
 	return ok;
 }
 
-/*	-n in the server role: a certificate is still requested, as RFC
- *	9174 4.4.3 has the passive entity do, but not judged.		*/
+/*
+ * -n in the server role: a certificate is still requested, as RFC
+ * 9174 4.4.3 has the passive entity do, but not judged.
+ */
 
 static int acceptAnyCert(int ok, X509_STORE_CTX *store)
 {
@@ -562,12 +610,14 @@ static int acceptAnyCert(int ok, X509_STORE_CTX *store)
 	return 1;
 }
 
-/*	RFC 9174 4.4.3: the ClientHello carries the passive entity's DNS
- *	name as server_name (never its node ID), and that name is what the
- *	certificate is checked against.  A duct that names an address
- *	instead is checked against the certificate's iPAddress entries,
- *	and sends no server_name, which may not carry an address (RFC 6066
- *	3).  Returns 0 on success.					*/
+/*
+ * RFC 9174 4.4.3: the ClientHello carries the passive entity's DNS
+ * name as server_name (never its node ID), and that name is what the
+ * certificate is checked against.  A duct that names an address
+ * instead is checked against the certificate's iPAddress entries,
+ * and sends no server_name, which may not carry an address (RFC 6066
+ * 3).  Returns 0 on success.
+ */
 
 static int setServerName(Tcpv4TlsConn *conn, const Tcpv4ClaConfig *cfg,
 		const char *hostName)
@@ -580,8 +630,8 @@ static int setServerName(Tcpv4TlsConn *conn, const Tcpv4ClaConfig *cfg,
 		return 0;
 	}
 
-	isAddress = inet_pton(AF_INET, hostName, addr) == 1
-			|| inet_pton(AF_INET6, hostName, addr) == 1;
+	isAddress = inet_pton(AF_INET, hostName, addr) == 1 ||
+			inet_pton(AF_INET6, hostName, addr) == 1;
 	if (!isAddress && SSL_set_tlsext_host_name(conn->ssl, hostName) != 1)
 	{
 		return -1;
@@ -595,18 +645,22 @@ static int setServerName(Tcpv4TlsConn *conn, const Tcpv4ClaConfig *cfg,
 	if (isAddress)
 	{
 		return X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(conn->ssl),
-				hostName) == 1 ? 0 : -1;
+				       hostName) == 1 ?
+				0 :
+				-1;
 	}
 
 	SSL_set_hostflags(conn->ssl, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
 	return SSL_set1_host(conn->ssl, hostName) == 1 ? 0 : -1;
 }
 
-/*	Say why a handshake failed, and which of the checks of RFC 9174
- *	4.4.4 refused the peer if one did.  "Certificate verify failed"
- *	tells an operator nothing about which, and a withdrawn certificate
- *	in particular is a fact about the peer rather than about this
- *	node's configuration, and worth naming as such.			*/
+/*
+ * Say why a handshake failed, and which of the checks of RFC 9174
+ * 4.4.4 refused the peer if one did.  "Certificate verify failed"
+ * tells an operator nothing about which, and a withdrawn certificate
+ * in particular is a fact about the peer rather than about this
+ * node's configuration, and worth naming as such.
+ */
 
 static void reportFailure(Tcpv4TlsConn *conn, const Tcpv4ClaConfig *cfg,
 		const char *hostName)
@@ -625,11 +679,13 @@ static void reportFailure(Tcpv4TlsConn *conn, const Tcpv4ClaConfig *cfg,
 
 		writeMemoNote("[?] tcpv4cla: peer's certificate was refused;",
 				(char *) (uintptr_t)
-				X509_verify_cert_error_string(verdict));
+						X509_verify_cert_error_string(verdict));
 	}
 
-	/*	A failure of the socket itself leaves OpenSSL nothing to
-	 *	say about it.						*/
+	/*
+	 * A failure of the socket itself leaves OpenSSL nothing to
+	 * say about it.
+	 */
 
 	if (ERR_peek_error() == 0 && conn->sockErrno != 0)
 	{
@@ -644,14 +700,13 @@ static void reportFailure(Tcpv4TlsConn *conn, const Tcpv4ClaConfig *cfg,
 
 static void connFree(Tcpv4TlsConn *conn)
 {
-	SSL_free(conn->ssl);	/*	And the BIO with it.		*/
+	SSL_free(conn->ssl); /* And the BIO with it. */
 	tcpv4TlsLockDestroy(&conn->lock);
 	free(conn);
 }
 
-Tcpv4TlsConn *tcpv4TlsHandshake(const Tcpv4ClaConfig *cfg,
-		Tcpv4TlsCreds *creds, int sock, int isServer,
-		const char *hostName)
+Tcpv4TlsConn *tcpv4TlsHandshake(const Tcpv4ClaConfig *cfg, Tcpv4TlsCreds *creds,
+		int sock, int isServer, const char *hostName)
 {
 	Tcpv4TlsConn *conn;
 	BIO	     *bio = NULL;
@@ -696,19 +751,20 @@ Tcpv4TlsConn *tcpv4TlsHandshake(const Tcpv4ClaConfig *cfg,
 
 	if (isServer)
 	{
-		/*	RFC 9174 4.4.3: "the passive entity SHALL request
-		 *	a client-side certificate".  Without -n the peer
-		 *	must also present one that validates.		*/
+		/*
+		 * RFC 9174 4.4.3: "the passive entity SHALL request
+		 * a client-side certificate".  Without -n the peer
+		 * must also present one that validates.
+		 */
 
 		if (cfg->noVerify)
 		{
-			SSL_set_verify(conn->ssl, SSL_VERIFY_PEER,
-					acceptAnyCert);
+			SSL_set_verify(conn->ssl, SSL_VERIFY_PEER, acceptAnyCert);
 		}
 		else
 		{
-			SSL_set_verify(conn->ssl, SSL_VERIFY_PEER
-					| SSL_VERIFY_FAIL_IF_NO_PEER_CERT,
+			SSL_set_verify(conn->ssl,
+					SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT,
 					verifyCert);
 		}
 
@@ -724,14 +780,16 @@ Tcpv4TlsConn *tcpv4TlsHandshake(const Tcpv4ClaConfig *cfg,
 			return NULL;
 		}
 
-		SSL_set_verify(conn->ssl, cfg->noVerify ? SSL_VERIFY_NONE
-					: SSL_VERIFY_PEER,
+		SSL_set_verify(conn->ssl,
+				cfg->noVerify ? SSL_VERIFY_NONE : SSL_VERIFY_PEER,
 				cfg->noVerify ? NULL : verifyCert);
 		SSL_set_connect_state(conn->ssl);
 	}
 
-	/*	No other thread knows of this session yet, so the lock is
-	 *	not needed until the handshake is over.			*/
+	/*
+	 * No other thread knows of this session yet, so the lock is
+	 * not needed until the handshake is over.
+	 */
 
 	deadline = monotonicSec() + TCPV4_TLS_HANDSHAKE_SEC;
 	for (;;)
@@ -748,8 +806,8 @@ Tcpv4TlsConn *tcpv4TlsHandshake(const Tcpv4ClaConfig *cfg,
 		}
 
 		sslErr = SSL_get_error(conn->ssl, rc);
-		if (sslErr != SSL_ERROR_WANT_READ
-				&& sslErr != SSL_ERROR_WANT_WRITE)
+		if (sslErr != SSL_ERROR_WANT_READ &&
+				sslErr != SSL_ERROR_WANT_WRITE)
 		{
 			reportFailure(conn, cfg, hostName);
 			connFree(conn);
@@ -757,33 +815,38 @@ Tcpv4TlsConn *tcpv4TlsHandshake(const Tcpv4ClaConfig *cfg,
 		}
 
 		left = deadline - monotonicSec();
-		if (left <= 0 || waitFor(sock, sslErr == SSL_ERROR_WANT_READ
-					? POLLIN : POLLOUT, (int) left * 1000) < 0)
+		if (left <= 0 ||
+				waitFor(sock,
+						sslErr == SSL_ERROR_WANT_READ ?
+								POLLIN :
+								POLLOUT,
+						(int) left * 1000) < 0)
 		{
-			putErrmsg("tcpv4cla: TLS handshake timed out.",
-					hostName);
+			putErrmsg("tcpv4cla: TLS handshake timed out.", hostName);
 			connFree(conn);
 			return NULL;
 		}
 	}
 
-	/*	With verification enabled the handshake itself fails on an
-	 *	untrusted peer, and the passive entity insists on a
-	 *	certificate, so reaching here with one means the peer is
-	 *	authenticated.						*/
+	/*
+	 * With verification enabled the handshake itself fails on an
+	 * untrusted peer, and the passive entity insists on a
+	 * certificate, so reaching here with one means the peer is
+	 * authenticated.
+	 */
 
 	conn->peerAuthenticated = 0;
 	if (!cfg->noVerify)
 	{
 		conn->peerAuthenticated =
-			SSL_get0_peer_certificate(conn->ssl) != NULL
-			&& SSL_get_verify_result(conn->ssl) == X509_V_OK;
+				SSL_get0_peer_certificate(conn->ssl) != NULL &&
+				SSL_get_verify_result(conn->ssl) == X509_V_OK;
 	}
 
 	return conn;
 }
 
-/*	*	*	Records		*	*	*	*	*/
+/* Records */
 
 static int isFatal(int sslErr)
 {
@@ -802,7 +865,7 @@ static int writeAll(Tcpv4TlsConn *conn, const unsigned char *from, int len)
 		tcpv4TlsLockTake(&conn->lock);
 		ERR_clear_error();
 		if (SSL_write_ex(conn->ssl, from + sent, (size_t) len - sent,
-				&n) != 1)
+				    &n) != 1)
 		{
 			sslErr = SSL_get_error(conn->ssl, 0);
 			if (isFatal(sslErr))
@@ -827,10 +890,12 @@ static int writeAll(Tcpv4TlsConn *conn, const unsigned char *from, int len)
 			continue;
 
 		case SSL_ERROR_WANT_READ:
-			/*	Not something a TLS 1.3 write after the
-			 *	handshake asks for.  Whatever arrives is the
-			 *	receiver's to read, so this only gives it
-			 *	the chance to.				*/
+			/*
+			 * Not something a TLS 1.3 write after the
+			 * handshake asks for.  Whatever arrives is the
+			 * receiver's to read, so this only gives it
+			 * the chance to.
+			 */
 
 			oK(waitFor(conn->sock, POLLIN, 50));
 			continue;
@@ -857,8 +922,10 @@ static int flushCork(Tcpv4TlsConn *conn)
 	return writeAll(conn, conn->corkBuf, len);
 }
 
-/*	The cork state needs no lock of its own: every sender holds the
- *	session's sendMutex (see tcpv4io.c).				*/
+/*
+ * The cork state needs no lock of its own: every sender holds the
+ * session's sendMutex (see tcpv4io.c).
+ */
 
 int tcpv4TlsSend(Tcpv4TlsConn *conn, const void *data, int len)
 {
@@ -899,8 +966,10 @@ int tcpv4TlsSend(Tcpv4TlsConn *conn, const void *data, int len)
 	return len;
 }
 
-/*	OpenSSL has no record corking of its own, so the pieces are
- *	gathered here and written as one.				*/
+/*
+ * OpenSSL has no record corking of its own, so the pieces are
+ * gathered here and written as one.
+ */
 
 void tcpv4TlsCork(Tcpv4TlsConn *conn)
 {
@@ -953,7 +1022,7 @@ int tcpv4TlsRecv(Tcpv4TlsConn *conn, void *into, int len)
 			return (int) got;
 
 		case SSL_ERROR_ZERO_RETURN:
-			return 0; /* Orderly shutdown.			*/
+			return 0; /* Orderly shutdown. */
 
 		case SSL_ERROR_WANT_READ:
 			if (waitFor(conn->sock, POLLIN, -1) < 0)
@@ -974,9 +1043,11 @@ int tcpv4TlsRecv(Tcpv4TlsConn *conn, void *into, int len)
 		default:
 			ERR_clear_error();
 
-			/*	The stream ended without a close_notify:
-			 *	the peer vanished, or the session engine
-			 *	shut the socket down.  Treat as EOF.	*/
+			/*
+			 * The stream ended without a close_notify:
+			 * the peer vanished, or the session engine
+			 * shut the socket down.  Treat as EOF.
+			 */
 
 			return eof ? 0 : -1;
 		}
@@ -988,33 +1059,38 @@ int tcpv4TlsPeerAuthenticated(Tcpv4TlsConn *conn)
 	return conn == NULL ? 0 : conn->peerAuthenticated;
 }
 
-/*	*	*	Certificate profile	*	*	*	*/
+/* Certificate profile */
 
-/*	id-kp-bundleSecurity, the PKIX Extended Key Purpose RFC 9174 8.11
- *	registers for a certificate usable with TCPCL security, and which
- *	4.4.5 recommends requiring of one that carries an EKU at all: the
- *	content octets of 1.3.6.1.5.5.7.3.35.				*/
-static const unsigned char bundleSecurityOid[] =
-	{ 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x23 };
+/*
+ * id-kp-bundleSecurity, the PKIX Extended Key Purpose RFC 9174 8.11
+ * registers for a certificate usable with TCPCL security, and which
+ * 4.4.5 recommends requiring of one that carries an EKU at all: the
+ * content octets of 1.3.6.1.5.5.7.3.35.
+ */
+static const unsigned char bundleSecurityOid[] = { 0x2b, 0x06, 0x01, 0x05, 0x05,
+	0x07, 0x03, 0x23 };
 
-/*	id-on-bundleEID, the PKIX Other Name Form RFC 9174 8.10 registers
- *	for a bundle endpoint ID: the content octets of
- *	1.3.6.1.5.5.7.8.11.  OpenSSL knows neither OID by name.		*/
-static const unsigned char bundleEidOid[] =
-	{ 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x08, 0x0b };
+/*
+ * id-on-bundleEID, the PKIX Other Name Form RFC 9174 8.10 registers
+ * for a bundle endpoint ID: the content octets of
+ * 1.3.6.1.5.5.7.8.11.  OpenSSL knows neither OID by name.
+ */
+static const unsigned char bundleEidOid[] = { 0x2b, 0x06, 0x01, 0x05, 0x05,
+	0x07, 0x08, 0x0b };
 
-static int oidIs(const ASN1_OBJECT *oid, const unsigned char *content,
-		size_t len)
+static int oidIs(const ASN1_OBJECT *oid, const unsigned char *content, size_t len)
 {
-	return oid != NULL && OBJ_length(oid) == len
-			&& memcmp(OBJ_get0_data(oid), content, len) == 0;
+	return oid != NULL && OBJ_length(oid) == len &&
+			memcmp(OBJ_get0_data(oid), content, len) == 0;
 }
 
-/*	The peer's end-entity certificate, which is the one whose extensions
- *	govern this handshake, or NULL when there is none.  The caller
- *	frees it.  A reference of its own, taken under the lock, because a
- *	TLS 1.3 server may send a session ticket at any time, and reading
- *	one replaces the session object that holds the certificate.	*/
+/*
+ * The peer's end-entity certificate, which is the one whose extensions
+ * govern this handshake, or NULL when there is none.  The caller
+ * frees it.  A reference of its own, taken under the lock, because a
+ * TLS 1.3 server may send a session ticket at any time, and reading
+ * one replaces the session object that holds the certificate.
+ */
 
 static X509 *peerCert(Tcpv4TlsConn *conn)
 {
@@ -1050,16 +1126,20 @@ int tcpv4TlsCheckKeyPurpose(Tcpv4TlsConn *conn)
 	X509_free(crt);
 	if (eku == NULL)
 	{
-		/*	-1: no extension, so no restriction (RFC 5280
-		 *	4.2.1.12).  Otherwise it is there twice, or does
-		 *	not decode.					*/
+		/*
+		 * -1: no extension, so no restriction (RFC 5280
+		 * 4.2.1.12).  Otherwise it is there twice, or does
+		 * not decode.
+		 */
 
 		return critical == -1 ? TCPV4_EKU_ABSENT : TCPV4_EKU_ERROR;
 	}
 
-	/*	RFC 9174 4.4.3 makes the active entity the TLS client and
-	 *	the passive entity the TLS server, so the purpose wanted of
-	 *	the peer is the one for the role opposite ours.		*/
+	/*
+	 * RFC 9174 4.4.3 makes the active entity the TLS client and
+	 * the passive entity the TLS server, so the purpose wanted of
+	 * the peer is the one for the role opposite ours.
+	 */
 
 	tlsPurpose = conn->isServer ? NID_client_auth : NID_server_auth;
 	for (i = 0; i < sk_ASN1_OBJECT_num(eku); i++)
@@ -1067,13 +1147,15 @@ int tcpv4TlsCheckKeyPurpose(Tcpv4TlsConn *conn)
 		const ASN1_OBJECT *oid = sk_ASN1_OBJECT_value(eku, i);
 		int		   nid = OBJ_obj2nid(oid);
 
-		/*	anyExtendedKeyUsage leaves the certificate usable
-		 *	for every purpose (RFC 5280 4.2.1.12), this one
-		 *	included.					*/
+		/*
+		 * anyExtendedKeyUsage leaves the certificate usable
+		 * for every purpose (RFC 5280 4.2.1.12), this one
+		 * included.
+		 */
 
-		if (nid == NID_anyExtendedKeyUsage
-				|| oidIs(oid, bundleSecurityOid,
-					sizeof bundleSecurityOid))
+		if (nid == NID_anyExtendedKeyUsage ||
+				oidIs(oid, bundleSecurityOid,
+						sizeof bundleSecurityOid))
 		{
 			usable = 1;
 			forBundles = 1;
@@ -1105,10 +1187,12 @@ int tcpv4TlsCheckKeyUsage(Tcpv4TlsConn *conn)
 		return TCPV4_KU_ERROR;
 	}
 
-	/*	X509_get_key_usage answers "which uses are permitted", and
-	 *	an absent extension permits everything (RFC 5280 4.2.1.3),
-	 *	so the two are told apart by asking whether the certificate
-	 *	carries the extension at all.				*/
+	/*
+	 * X509_get_key_usage answers "which uses are permitted", and
+	 * an absent extension permits everything (RFC 5280 4.2.1.3),
+	 * so the two are told apart by asking whether the certificate
+	 * carries the extension at all.
+	 */
 
 	if (X509_get_ext_by_NID(crt, NID_key_usage, -1) < 0)
 	{
@@ -1116,20 +1200,23 @@ int tcpv4TlsCheckKeyUsage(Tcpv4TlsConn *conn)
 	}
 	else
 	{
-		/*	RFC 9174 4.4.2 asks for digitalSignature, which is
-		 *	the bit a TLS 1.3 handshake uses: every cipher
-		 *	suite it offers authenticates the peer by a
-		 *	signature.					*/
+		/*
+		 * RFC 9174 4.4.2 asks for digitalSignature, which is
+		 * the bit a TLS 1.3 handshake uses: every cipher
+		 * suite it offers authenticates the peer by a
+		 * signature.
+		 */
 
-		result = (X509_get_key_usage(crt) & KU_DIGITAL_SIGNATURE)
-				? TCPV4_KU_OK : TCPV4_KU_WRONG;
+		result = (X509_get_key_usage(crt) & KU_DIGITAL_SIGNATURE) ?
+				TCPV4_KU_OK :
+				TCPV4_KU_WRONG;
 	}
 
 	X509_free(crt);
 	return result;
 }
 
-/*	*	*	NODE-ID authentication	*	*	*	*/
+/* NODE-ID authentication */
 
 int tcpv4TlsMatchNodeId(Tcpv4TlsConn *conn, const char *nodeId)
 {
@@ -1144,8 +1231,10 @@ int tcpv4TlsMatchNodeId(Tcpv4TlsConn *conn, const char *nodeId)
 		return TCPV4_NODEID_ERROR;
 	}
 
-	/*	Only the end-entity certificate identifies the entity
-	 *	(RFC 9174 4.4.4.3).					*/
+	/*
+	 * Only the end-entity certificate identifies the entity
+	 * (RFC 9174 4.4.4.3).
+	 */
 
 	crt = peerCert(conn);
 	if (crt == NULL)
@@ -1163,29 +1252,32 @@ int tcpv4TlsMatchNodeId(Tcpv4TlsConn *conn, const char *nodeId)
 		char		    uri[TCPV4_MAX_NODEID_LEN];
 		int		    len;
 
-		if (name->type != GEN_OTHERNAME
-				|| !oidIs(name->d.otherName->type_id,
-					bundleEidOid, sizeof bundleEidOid))
+		if (name->type != GEN_OTHERNAME ||
+				!oidIs(name->d.otherName->type_id, bundleEidOid,
+						sizeof bundleEidOid))
 		{
 			continue;
 		}
 
-		/*	OpenSSL keeps the value of an otherName it does
-		 *	not know as the content of its [0] EXPLICIT
-		 *	wrapper; its DER is what tcpv4X509BundleEid
-		 *	reads.						*/
+		/*
+		 * OpenSSL keeps the value of an otherName it does
+		 * not know as the content of its [0] EXPLICIT
+		 * wrapper; its DER is what tcpv4X509BundleEid
+		 * reads.
+		 */
 
 		len = i2d_ASN1_TYPE(name->d.otherName->value, NULL);
 		if (len <= 0 || len > (int) sizeof der)
 		{
-			continue; /* Too large to be a node ID.		*/
+			continue; /* Too large to be a node ID. */
 		}
 
 		len = i2d_ASN1_TYPE(name->d.otherName->value, &cursor);
-		if (len <= 0 || tcpv4X509BundleEid(der, (size_t) len, uri,
-				sizeof uri) < 0)
+		if (len <= 0 ||
+				tcpv4X509BundleEid(der, (size_t) len, uri,
+						sizeof uri) < 0)
 		{
-			continue; /* Malformed; not a NODE-ID we can use.*/
+			continue; /* Malformed; not a NODE-ID we can use. */
 		}
 
 		if (!tcpv4X509IsNodeId(uri))
@@ -1209,8 +1301,10 @@ int tcpv4TlsMatchNodeId(Tcpv4TlsConn *conn, const char *nodeId)
 	return found ? TCPV4_NODEID_FAILURE : TCPV4_NODEID_ABSENT;
 }
 
-/*	The session's threads have been joined by the time it is closed
- *	(see freeConn in tcpv4session.c), so the lock is not taken here.	*/
+/*
+ * The session's threads have been joined by the time it is closed
+ * (see freeConn in tcpv4session.c), so the lock is not taken here.
+ */
 
 void tcpv4TlsClose(Tcpv4TlsConn *conn, int graceful)
 {
@@ -1219,8 +1313,10 @@ void tcpv4TlsClose(Tcpv4TlsConn *conn, int graceful)
 		return;
 	}
 
-	/*	OpenSSL is not to be asked for a close_notify after a fatal
-	 *	error on the connection.				*/
+	/*
+	 * OpenSSL is not to be asked for a close_notify after a fatal
+	 * error on the connection.
+	 */
 
 	if (graceful && !conn->failed)
 	{
@@ -1235,15 +1331,15 @@ void tcpv4TlsClose(Tcpv4TlsConn *conn, int graceful)
 			rc = SSL_shutdown(conn->ssl);
 			if (rc >= 0)
 			{
-				break;	/*	Sent; the peer's is not
-					 *	awaited.		*/
+				/* Sent; the peer's is not awaited. */
+				break;
 			}
 
 			left = deadline - monotonicSec();
-			if (SSL_get_error(conn->ssl, rc) != SSL_ERROR_WANT_WRITE
-					|| left <= 0
-					|| waitFor(conn->sock, POLLOUT,
-						(int) left * 1000) < 0)
+			if (SSL_get_error(conn->ssl, rc) != SSL_ERROR_WANT_WRITE ||
+					left <= 0 ||
+					waitFor(conn->sock, POLLOUT,
+							(int) left * 1000) < 0)
 			{
 				break;
 			}

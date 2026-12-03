@@ -1,35 +1,38 @@
 /*
-	bpcmdd.c:	a Bundle Protocol command daemon.
+ * bpcmdd.c: a Bundle Protocol command daemon.
+ *
+ * Listens on a BP endpoint.  Each delivered bundle's payload IS a
+ * command line: bpcmdd tokenises it on whitespace and, if the
+ * resulting command is permitted by a whitelist, forks and execs it
+ * directly (no shell), returning the command's standard output to the
+ * bundle's source EID as a reply bundle.
+ *
+ * Because the command is exec'd directly from the tokenised payload,
+ * shell metacharacters (; | $() ``) are inert: they become literal
+ * arguments and can do nothing unless a whitelist rule explicitly
+ * permits a shell.
+ *
+ * The set of runnable commands is fixed by a whitelist file, not by
+ * bpcmdd's own arguments.  Each whitelist rule is one of:
+ *
+ * exact  <command line>      literal, whole-line match
+ * glob   <pattern>           shell wildcards * and ?
+ * regex  <ERE>               POSIX extended regex
+ *
+ * The mode keyword is optional; a bare rule is treated as a regex.
+ * Every rule is anchored: it must match the entire normalised command
+ * line (argv joined by single spaces), so a rule for "gpio" can never
+ * authorise "gpionuke".
+ *
+ * Built against an installed ION-DTN; uses only ION's public bp.h API.
+ *
+ * Author: Sebastian Jennen
+ */
 
-	Listens on a BP endpoint.  Each delivered bundle's payload IS a
-	command line: bpcmdd tokenises it on whitespace and, if the
-	resulting command is permitted by a whitelist, forks and execs it
-	directly (no shell), returning the command's standard output to the
-	bundle's source EID as a reply bundle.
+// clang-format off
+#include "platform.h" /* First: ION's feature-test macros. */
+// clang-format on
 
-	Because the command is exec'd directly from the tokenised payload,
-	shell metacharacters (; | $() ``) are inert: they become literal
-	arguments and can do nothing unless a whitelist rule explicitly
-	permits a shell.
-
-	The set of runnable commands is fixed by a whitelist file, not by
-	bpcmdd's own arguments.  Each whitelist rule is one of:
-
-		exact  <command line>      literal, whole-line match
-		glob   <pattern>           shell wildcards * and ?
-		regex  <ERE>               POSIX extended regex
-
-	The mode keyword is optional; a bare rule is treated as a regex.
-	Every rule is anchored: it must match the entire normalised command
-	line (argv joined by single spaces), so a rule for "gpio" can never
-	authorise "gpionuke".
-
-	Built against an installed ION-DTN; uses only ION's public bp.h API.
-
-	Author: Sebastian Jennen
-									*/
-
-#include "platform.h"		/*	First: ION's feature-test macros.	*/
 #include <bp.h>
 #include <ctype.h>
 #include <errno.h>
@@ -65,8 +68,8 @@ typedef enum
 typedef struct
 {
 	MatchMode mode;
-	char	 *pattern; /*	Original text (exact/glob/logging).	*/
-	regex_t	  re;	   /*	Compiled iff mode == MatchRegex.	*/
+	char	 *pattern; /* Original text (exact/glob/logging). */
+	regex_t	  re;	   /* Compiled iff mode == MatchRegex. */
 } Rule;
 
 static BpSAP sap;
@@ -75,14 +78,18 @@ static int   running = 1;
 static Rule *rules;
 static int   numRules;
 
-/*	Optional source-EID allowlist: when active, only bundles whose source
- *	EID matches one of these glob patterns are acted on.		*/
+/*
+ * Optional source-EID allowlist: when active, only bundles whose source
+ * EID matches one of these glob patterns are acted on.
+ */
 static char **allowedEids;
 static int    numAllowedEids;
 static int    allowlistActive;
 
-/*	Optional unprivileged identity each command is exec'd under
- *	(configured via -u).						*/
+/*
+ * Optional unprivileged identity each command is exec'd under
+ * (configured via -u).
+ */
 static int   runAsSet;
 static uid_t runAsUid;
 static gid_t runAsGid;
@@ -117,7 +124,7 @@ static const char usage[] =
 
 static void handleQuit(int signum)
 {
-	/*	Tell the compiler that we are not using 'signum'.	*/
+	/* Tell the compiler that we are not using 'signum'. */
 	(void) signum;
 
 	isignal(SIGINT, handleQuit);
@@ -127,7 +134,7 @@ static void handleQuit(int signum)
 	bp_interrupt(sap);
 }
 
-/*	Strips trailing whitespace (including the newline) in place.	*/
+/* Strips trailing whitespace (including the newline) in place. */
 
 static void rstrip(char *s)
 {
@@ -139,8 +146,10 @@ static void rstrip(char *s)
 	}
 }
 
-/*	Appends one rule to the global table.  Returns 0, or -1 on error
- *	(allocation failure or a malformed regex).			*/
+/*
+ * Appends one rule to the global table.  Returns 0, or -1 on error
+ * (allocation failure or a malformed regex).
+ */
 
 static int addRule(MatchMode mode, const char *pattern)
 {
@@ -167,7 +176,7 @@ static int addRule(MatchMode mode, const char *pattern)
 		char *anchored;
 		int   code;
 
-		/*	Anchor to the whole command line: ^( ... )$	*/
+		/* Anchor to the whole command line: ^( ... )$ */
 
 		anchored = malloc(strlen(pattern) + 5);
 		if (anchored == NULL)
@@ -176,8 +185,7 @@ static int addRule(MatchMode mode, const char *pattern)
 			return -1;
 		}
 
-		isprintf(anchored, (int) strlen(pattern) + 5, "^(%s)$",
-				pattern);
+		isprintf(anchored, (int) strlen(pattern) + 5, "^(%s)$", pattern);
 		code = regcomp(&r->re, anchored, REG_EXTENDED | REG_NOSUB);
 		free(anchored);
 		if (code != 0)
@@ -195,8 +203,10 @@ static int addRule(MatchMode mode, const char *pattern)
 	return 0;
 }
 
-/*	Loads the whitelist file into the global rule table.  Returns 0,
- *	or -1 if the file cannot be read or contains a bad rule.	*/
+/*
+ * Loads the whitelist file into the global rule table.  Returns 0,
+ * or -1 if the file cannot be read or contains a bad rule.
+ */
 
 static int loadWhitelist(const char *path)
 {
@@ -227,27 +237,26 @@ static int loadWhitelist(const char *path)
 
 		if (*p == '\0' || *p == '#')
 		{
-			continue; /*	Blank line or comment.	*/
+			continue; /* Blank line or comment. */
 		}
 
-		/*	Optional leading mode keyword.	*/
+		/* Optional leading mode keyword. */
 
 		mode = MatchRegex;
 		pattern = p;
-		if (strncmp(p, "exact", 5) == 0
-				&& isspace((unsigned char) p[5]))
+		if (strncmp(p, "exact", 5) == 0 && isspace((unsigned char) p[5]))
 		{
 			mode = MatchExact;
 			pattern = p + 5;
 		}
-		else if (strncmp(p, "glob", 4) == 0
-				&& isspace((unsigned char) p[4]))
+		else if (strncmp(p, "glob", 4) == 0 &&
+				isspace((unsigned char) p[4]))
 		{
 			mode = MatchGlob;
 			pattern = p + 4;
 		}
-		else if (strncmp(p, "regex", 5) == 0
-				&& isspace((unsigned char) p[5]))
+		else if (strncmp(p, "regex", 5) == 0 &&
+				isspace((unsigned char) p[5]))
 		{
 			mode = MatchRegex;
 			pattern = p + 5;
@@ -264,7 +273,8 @@ static int loadWhitelist(const char *path)
 
 			isprintf(note, sizeof note, "line %d", lineno);
 			writeMemoNote("[?] bpcmdd whitelist: empty pattern "
-					"ignored", note);
+				      "ignored",
+					note);
 			continue;
 		}
 
@@ -279,14 +289,16 @@ static int loadWhitelist(const char *path)
 	if (numRules == 0)
 	{
 		writeMemo("[?] bpcmdd whitelist has no rules; all commands "
-				"will be denied.");
+			  "will be denied.");
 	}
 
 	return 0;
 }
 
-/*	Returns 1 if the normalised command line is permitted by any rule,
- *	0 otherwise.							*/
+/*
+ * Returns 1 if the normalised command line is permitted by any rule,
+ * 0 otherwise.
+ */
 
 static int commandAllowed(const char *cmdline)
 {
@@ -327,9 +339,11 @@ static int commandAllowed(const char *cmdline)
 	return 0;
 }
 
-/*	Parses a comma-separated list of source-EID glob patterns (from the
- *	-a option) into the allowlist.  Empty items are skipped.  Returns 0,
- *	or -1 on allocation failure.					*/
+/*
+ * Parses a comma-separated list of source-EID glob patterns (from the
+ * -a option) into the allowlist.  Empty items are skipped.  Returns 0,
+ * or -1 on allocation failure.
+ */
 
 static int parseAllowedEids(const char *arg)
 {
@@ -381,8 +395,10 @@ static int parseAllowedEids(const char *arg)
 	return 0;
 }
 
-/*	Returns 1 if the allowlist is inactive or 'srcEid' matches one of its
- *	glob patterns, 0 otherwise.					*/
+/*
+ * Returns 1 if the allowlist is inactive or 'srcEid' matches one of its
+ * glob patterns, 0 otherwise.
+ */
 
 static int sourceAllowed(const char *srcEid)
 {
@@ -409,9 +425,11 @@ static int sourceAllowed(const char *srcEid)
 	return 0;
 }
 
-/*	Resolves the -u argument (a login name or numeric uid) into the
- *	identity every command will be exec'd under.  Returns 0, or -1 if the
- *	user is unknown.						*/
+/*
+ * Resolves the -u argument (a login name or numeric uid) into the
+ * identity every command will be exec'd under.  Returns 0, or -1 if the
+ * user is unknown.
+ */
 
 static int configureRunAs(const char *runAsUser)
 {
@@ -443,10 +461,12 @@ static int configureRunAs(const char *runAsUser)
 	return 0;
 }
 
-/*	Child-side privilege drop: supplementary groups, gid, then uid (gid
- *	before uid, since dropping uid first would forfeit the privilege
- *	needed to change gid).  Returns 0, or -1 on any failure -- in which
- *	case the caller must not exec.					*/
+/*
+ * Child-side privilege drop: supplementary groups, gid, then uid (gid
+ * before uid, since dropping uid first would forfeit the privilege
+ * needed to change gid).  Returns 0, or -1 on any failure -- in which
+ * case the caller must not exec.
+ */
 
 static int dropPrivileges(void)
 {
@@ -455,8 +475,8 @@ static int dropPrivileges(void)
 		return 0;
 	}
 
-	if (initgroups(runAsName, runAsGid) < 0 || setgid(runAsGid) < 0
-			|| setuid(runAsUid) < 0)
+	if (initgroups(runAsName, runAsGid) < 0 || setgid(runAsGid) < 0 ||
+			setuid(runAsUid) < 0)
 	{
 		return -1;
 	}
@@ -471,10 +491,12 @@ static int dropPrivileges(void)
 	return 0;
 }
 
-/*	Reads the entire payload of a delivered bundle into a freshly
- *	malloc'd buffer.  Returns the buffer (caller frees) and sets
- *	*length, or NULL on failure.  A zero-length payload yields a
- *	1-byte buffer and *length == 0.				*/
+/*
+ * Reads the entire payload of a delivered bundle into a freshly
+ * malloc'd buffer.  Returns the buffer (caller frees) and sets
+ * *length, or NULL on failure.  A zero-length payload yields a
+ * 1-byte buffer and *length == 0.
+ */
 
 static char *readPayload(Object adu, int *length)
 {
@@ -516,10 +538,12 @@ static char *readPayload(Object adu, int *length)
 	return buffer;
 }
 
-/*	Splits a NUL-terminated, mutable command line into a NULL-
- *	terminated argv whose entries point into 'line'.  Returns the argv
- *	(caller frees the array, not the strings) and sets *argc, or NULL
- *	on allocation failure.  *argc may be 0 for a blank command line.*/
+/*
+ * Splits a NUL-terminated, mutable command line into a NULL-
+ * terminated argv whose entries point into 'line'.  Returns the argv
+ * (caller frees the array, not the strings) and sets *argc, or NULL
+ * on allocation failure.  *argc may be 0 for a blank command line.
+ */
 
 static char **tokenize(char *line, int *argc)
 {
@@ -537,7 +561,7 @@ static char **tokenize(char *line, int *argc)
 
 	for (tok = strtok(line, ws); tok != NULL; tok = strtok(NULL, ws))
 	{
-		if (n + 1 >= cap) /*	Keep room for the NULL.	*/
+		if (n + 1 >= cap) /* Keep room for the NULL. */
 		{
 			char **bigger;
 
@@ -560,19 +584,21 @@ static char **tokenize(char *line, int *argc)
 	return argv;
 }
 
-/*	Rejoins argv into a single normalised command line (one space
- *	between tokens) for whitelist matching.  Caller frees.		*/
+/*
+ * Rejoins argv into a single normalised command line (one space
+ * between tokens) for whitelist matching.  Caller frees.
+ */
 
 static char *joinArgv(char **argv, int argc)
 {
-	size_t total = 1; /*	Terminating NUL.	*/
+	size_t total = 1; /* Terminating NUL. */
 	char  *s;
 	char  *p;
 	int    i;
 
 	for (i = 0; i < argc; i++)
 	{
-		total += strlen(argv[i]) + 1; /*	Token + space/NUL.*/
+		total += strlen(argv[i]) + 1; /* Token + space/NUL. */
 	}
 
 	s = malloc(total);
@@ -596,10 +622,12 @@ static char *joinArgv(char **argv, int argc)
 	return s;
 }
 
-/*	Forks the (already tokenised) command with an empty stdin and
- *	collects its stdout into a malloc'd buffer.  Returns the command's
- *	exit code (or -1 if it could not be run); *replyBuf / *replyLen
- *	receive the captured stdout (caller frees *replyBuf).		*/
+/*
+ * Forks the (already tokenised) command with an empty stdin and
+ * collects its stdout into a malloc'd buffer.  Returns the command's
+ * exit code (or -1 if it could not be run); *replyBuf / *replyLen
+ * receive the captured stdout (caller frees *replyBuf).
+ */
 
 static int runCommand(char **cmdArgv, char *srcEid, char *ownEid,
 		char **replyBuf, int *replyLen)
@@ -621,7 +649,7 @@ static int runCommand(char **cmdArgv, char *srcEid, char *ownEid,
 	}
 
 	cmdPid = fork();
-	if (cmdPid == 0) /*	Command child.	*/
+	if (cmdPid == 0) /* Command child. */
 	{
 		int nullfd = open("/dev/null", O_RDONLY);
 
@@ -646,7 +674,7 @@ static int runCommand(char **cmdArgv, char *srcEid, char *ownEid,
 		}
 
 		execvp(cmdArgv[0], cmdArgv);
-		_exit(127); /*	exec failed.	*/
+		_exit(127); /* exec failed. */
 	}
 
 	if (cmdPid < 0)
@@ -703,7 +731,7 @@ static int runCommand(char **cmdArgv, char *srcEid, char *ownEid,
 
 			if (n == 0)
 			{
-				break; /*	EOF.		*/
+				break; /* EOF. */
 			}
 
 			len += n;
@@ -722,7 +750,7 @@ static int runCommand(char **cmdArgv, char *srcEid, char *ownEid,
 	return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
 }
 
-/*	Sends 'data' back to the bundle source as a reply bundle.	*/
+/* Sends 'data' back to the bundle source as a reply bundle. */
 
 static void sendReply(char *destEid, char *data, int dataLen, int replyTtl)
 {
@@ -764,7 +792,7 @@ static void sendReply(char *destEid, char *data, int dataLen, int replyTtl)
 	}
 }
 
-/*	True if a reply should be sent to this bundle source.		*/
+/* True if a reply should be sent to this bundle source. */
 
 static int replyable(int reply, char *srcEid)
 {
@@ -813,7 +841,7 @@ int main(int argc, char **argv)
 		}
 	}
 
-	if (optind + 2 != argc) /*	Need EID + whitelist file.	*/
+	if (optind + 2 != argc) /* Need EID + whitelist file. */
 	{
 		PUTS(usage);
 		return 1;
@@ -879,9 +907,11 @@ int main(int argc, char **argv)
 			continue;
 		}
 
-		/*	Before the test for an empty delivery: a stopped
-		 *	endpoint delivers no ADU either, and bp_receive
-		 *	returns at once for as long as it stays stopped.	*/
+		/*
+		 * Before the test for an empty delivery: a stopped
+		 * endpoint delivers no ADU either, and bp_receive
+		 * returns at once for as long as it stays stopped.
+		 */
 
 		if (dlv.result == BpEndpointStopped)
 		{
@@ -904,8 +934,8 @@ int main(int argc, char **argv)
 		if (!sourceAllowed(dlv.bundleSourceEid))
 		{
 			writeMemoNote("[?] bpcmdd denied source",
-					dlv.bundleSourceEid ? dlv.bundleSourceEid
-							    : "(anonymous)");
+					dlv.bundleSourceEid ? dlv.bundleSourceEid :
+							      "(anonymous)");
 			bp_release_delivery(&dlv, 1);
 			continue;
 		}
@@ -917,7 +947,7 @@ int main(int argc, char **argv)
 			continue;
 		}
 
-		/*	NUL-terminated mutable copy for tokenising.	*/
+		/* NUL-terminated mutable copy for tokenising. */
 
 		cmdline = malloc((size_t) payloadLen + 1);
 		if (cmdline == NULL)
@@ -956,8 +986,7 @@ int main(int argc, char **argv)
 			writeMemoNote("[?] bpcmdd denied command", candidate);
 			if (replyable(reply, dlv.bundleSourceEid))
 			{
-				char msg[] =
-					"bpcmdd: command not permitted\n";
+				char msg[] = "bpcmdd: command not permitted\n";
 
 				sendReply(dlv.bundleSourceEid, msg,
 						(int) strlen(msg), replyTtl);
@@ -973,8 +1002,8 @@ int main(int argc, char **argv)
 		oK(runCommand(cmdArgv, dlv.bundleSourceEid, ownEid, &replyBuf,
 				&replyLen));
 
-		if (replyable(reply, dlv.bundleSourceEid) && replyBuf
-				&& replyLen > 0)
+		if (replyable(reply, dlv.bundleSourceEid) && replyBuf &&
+				replyLen > 0)
 		{
 			sendReply(dlv.bundleSourceEid, replyBuf, replyLen,
 					replyTtl);

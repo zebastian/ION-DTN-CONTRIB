@@ -1,18 +1,18 @@
 /*
-	fuzz_mailmsg.c:	fuzz target for the mail CLA's message codec.
-
-	Mail is the most exposed input any CLA here takes: anyone who can
-	send the node's mailbox a message can put it in front of the
-	parser.  So the input is first parsed as a received message, under
-	every encoding, and each bundle the parser hands back is read end
-	to end.  Then it is taken apart as up to three bundles, which are
-	built into a message and parsed back: under every encoding that can
-	carry them, the same bundles must come out.  Base64 is checked on
-	its own as well - decoding anything, and decoding what was encoded.
-
-	Built two ways: as a libFuzzer target (`make fuzz`), and against
-	fuzz_replay.c to replay the checked-in corpus under `make check`.
-									*/
+ * fuzz_mailmsg.c: fuzz target for the mail CLA's message codec.
+ *
+ * Mail is the most exposed input any CLA here takes: anyone who can
+ * send the node's mailbox a message can put it in front of the
+ * parser.  So the input is first parsed as a received message, under
+ * every encoding, and each bundle the parser hands back is read end
+ * to end.  Then it is taken apart as up to three bundles, which are
+ * built into a message and parsed back: under every encoding that can
+ * carry them, the same bundles must come out.  Base64 is checked on
+ * its own as well - decoding anything, and decoding what was encoded.
+ *
+ * Built two ways: as a libFuzzer target (`make fuzz`), and against
+ * fuzz_replay.c to replay the checked-in corpus under `make check`.
+ */
 
 #include <assert.h>
 #include <stdint.h>
@@ -22,20 +22,24 @@
 
 #define MAX_BUNDLES 3
 
-/*	Where bundle octets are summed, so that reading them is not
- *	optimized away before a sanitizer can see it.			*/
+/*
+ * Where bundle octets are summed, so that reading them is not
+ * optimized away before a sanitizer can see it.
+ */
 
 static volatile unsigned int sink;
 
 typedef struct
 {
-	int		count;
-	unsigned char  *bytes[MAX_BUNDLES + 1];
-	size_t		len[MAX_BUNDLES + 1];
+	int	       count;
+	unsigned char *bytes[MAX_BUNDLES + 1];
+	size_t	       len[MAX_BUNDLES + 1];
 } Collected;
 
-/*	Keeps the first few bundles, and reads every one, so that a
- *	sanitizer sees a bundle that runs past what the parser had.	*/
+/*
+ * Keeps the first few bundles, and reads every one, so that a
+ * sanitizer sees a bundle that runs past what the parser had.
+ */
 
 static int collect(void *ctx, const unsigned char *bundle, size_t len)
 {
@@ -71,8 +75,10 @@ static void release(Collected *c)
 	memset(c, 0, sizeof(*c));
 }
 
-/*	RAW frames bundles with a separator line and strips the CRLFs
- *	around it, so it can only carry a bundle that holds neither.	*/
+/*
+ * RAW frames bundles with a separator line and strips the CRLFs
+ * around it, so it can only carry a bundle that holds neither.
+ */
 
 static int rawCarries(const MailBundle *b)
 {
@@ -84,9 +90,11 @@ static int rawCarries(const MailBundle *b)
 		return 0;
 	}
 
-	if (b->len >= 2 && ((b->bytes[0] == '\r' && b->bytes[1] == '\n')
-			|| (b->bytes[b->len - 2] == '\r'
-				&& b->bytes[b->len - 1] == '\n')))
+	if (b->len >= 2 &&
+			((b->bytes[0] == '\r' && b->bytes[1] == '\n') ||
+					(b->bytes[b->len - 2] == '\r' &&
+							b->bytes[b->len - 1] ==
+									'\n')))
 	{
 		return 0;
 	}
@@ -104,8 +112,8 @@ static int rawCarries(const MailBundle *b)
 
 static void roundTrip(const MailBundle *bundles, size_t count)
 {
-	static const int encodings[] = {MAIL_ENC_ATTACH, MAIL_ENC_B64,
-			MAIL_ENC_RAW};
+	static const int encodings[] = { MAIL_ENC_ATTACH, MAIL_ENC_B64,
+		MAIL_ENC_RAW };
 	Collected	 c;
 	char		*msg;
 	size_t		 msgLen;
@@ -119,9 +127,9 @@ static void roundTrip(const MailBundle *bundles, size_t count)
 		carried = 1;
 		for (i = 0; i < count; i++)
 		{
-			if (bundles[i].len == 0
-				|| (encodings[e] == MAIL_ENC_RAW
-					&& !rawCarries(&bundles[i])))
+			if (bundles[i].len == 0 ||
+					(encodings[e] == MAIL_ENC_RAW &&
+							!rawCarries(&bundles[i])))
 			{
 				carried = 0;
 			}
@@ -133,8 +141,8 @@ static void roundTrip(const MailBundle *bundles, size_t count)
 		}
 
 		assert(mailBuildMessage("a@example.org", "b@example.org", NULL,
-				encodings[e], bundles, count, &msg, &msgLen)
-				== 0);
+				       encodings[e], bundles, count, &msg,
+				       &msgLen) == 0);
 		memset(&c, 0, sizeof(c));
 		rc = mailParseMessage(msg, msgLen, encodings[e], collect, &c);
 		assert(rc == (int) count && c.count == (int) count);
@@ -142,7 +150,7 @@ static void roundTrip(const MailBundle *bundles, size_t count)
 		{
 			assert(c.len[i] == bundles[i].len);
 			assert(memcmp(c.bytes[i], bundles[i].bytes,
-					bundles[i].len) == 0);
+					       bundles[i].len) == 0);
 		}
 
 		release(&c);
@@ -159,15 +167,14 @@ static void base64(const uint8_t *data, size_t len)
 
 	assert(raw != NULL);
 
-	/*	Decoding anything must stay inside the output it was given.	*/
+	/* Decoding anything must stay inside the output it was given. */
 
-	if (mailB64Decode((const char *) data, len, raw, len + 1, &rawLen)
-			== 0)
+	if (mailB64Decode((const char *) data, len, raw, len + 1, &rawLen) == 0)
 	{
 		assert(rawLen <= len + 1);
 	}
 
-	/*	Decoding what was encoded gives it back.		*/
+	/* Decoding what was encoded gives it back. */
 
 	text = malloc(textCap);
 	assert(text != NULL);
@@ -189,8 +196,10 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t len)
 	size_t	   n;
 	int	   e;
 
-	/*	The input as a received message, with no terminating NUL,
-	 *	so that a parser reading past its end is seen.		*/
+	/*
+	 * The input as a received message, with no terminating NUL,
+	 * so that a parser reading past its end is seen.
+	 */
 
 	msg = malloc(len > 0 ? len : 1);
 	assert(msg != NULL);
@@ -204,8 +213,10 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t len)
 
 	free(msg);
 
-	/*	The input as bundles: the first octet says how many, and
-	 *	each but the last is preceded by its length.		*/
+	/*
+	 * The input as bundles: the first octet says how many, and
+	 * each but the last is preceded by its length.
+	 */
 
 	if (len > 0)
 	{

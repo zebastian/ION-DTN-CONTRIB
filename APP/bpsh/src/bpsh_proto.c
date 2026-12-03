@@ -3,7 +3,10 @@
  * shared frame send/receive helpers used by bpsh and bpshd.
  */
 
-#include "platform.h"		/*	First: ION's feature-test macros.	*/
+// clang-format off
+#include "platform.h" /* First: ION's feature-test macros. */
+// clang-format on
+
 #include "bpsh_proto.h"
 #include "ioncompat.h"
 
@@ -18,10 +21,12 @@ int bpsh_encode(const BpshFrame *frame, unsigned char *buf, size_t buflen)
 		return -1;
 	}
 
-	/*	Conservative size check: header + (payload | exit pair).
-	 *	Worst case for bytestring payload = overhead + payloadLen.
-	 *	EXIT carries a 2-element array of small ints, well under
-	 *	BPSH_FRAME_OVERHEAD.					*/
+	/*
+	 * Conservative size check: header + (payload | exit pair).
+	 * Worst case for bytestring payload = overhead + payloadLen.
+	 * EXIT carries a 2-element array of small ints, well under
+	 * BPSH_FRAME_OVERHEAD.
+	 */
 	if (frame->msgType == BpshMsgExit)
 	{
 		needed = BPSH_FRAME_OVERHEAD;
@@ -50,8 +55,10 @@ int bpsh_encode(const BpshFrame *frame, unsigned char *buf, size_t buflen)
 		cbor_encode_byte_string(NULL, 0, &cursor);
 		break;
 
-	/*	INIT carries an optional flag byte (0x01 = client will
-	 *	send STDIN_CHUNK; absent / 0x00 = REPL mode).		*/
+	/*
+	 * INIT carries an optional flag byte (0x01 = client will
+	 * send STDIN_CHUNK; absent / 0x00 = REPL mode).
+	 */
 	case BpshMsgInit:
 	case BpshMsgReq:
 	case BpshMsgStdinChunk:
@@ -116,14 +123,14 @@ int bpsh_decode(unsigned char *buf, size_t buflen, BpshFrame *frame)
 
 	frame->msgType = (BpshMsgType) val;
 
-	if (cbor_decode_integer(&frame->sessionId, CborAny, &cursor, &bytesBuffered)
-			== 0)
+	if (cbor_decode_integer(&frame->sessionId, CborAny, &cursor,
+			    &bytesBuffered) == 0)
 	{
 		return -1;
 	}
 
-	if (cbor_decode_integer(&frame->seqNum, CborAny, &cursor, &bytesBuffered)
-			== 0)
+	if (cbor_decode_integer(&frame->seqNum, CborAny, &cursor,
+			    &bytesBuffered) == 0)
 	{
 		return -1;
 	}
@@ -138,20 +145,24 @@ int bpsh_decode(unsigned char *buf, size_t buflen, BpshFrame *frame)
 	case BpshMsgInitAck:
 	case BpshMsgStdinEof:
 	case BpshMsgExitSession:
-		/*	Input *size is the maximum allowed bytestring
-		 *	length; for empty-payload messages we pin it to
-		 *	0 so any non-empty bytestring is rejected.	*/
+		/*
+		 * Input *size is the maximum allowed bytestring
+		 * length; for empty-payload messages we pin it to
+		 * 0 so any non-empty bytestring is rejected.
+		 */
 		bsSize = 0;
-		if (cbor_decode_byte_string(NULL, &bsSize, &cursor, &bytesBuffered)
-				== 0)
+		if (cbor_decode_byte_string(NULL, &bsSize, &cursor,
+				    &bytesBuffered) == 0)
 		{
 			return -1;
 		}
 
 		break;
 
-	/*	INIT now carries an optional flag bytestring
-	 *	(0 or 1 byte; payload[0] == 0x01 means stdin-forward).	*/
+	/*
+	 * INIT now carries an optional flag bytestring
+	 * (0 or 1 byte; payload[0] == 0x01 means stdin-forward).
+	 */
 	case BpshMsgInit:
 	case BpshMsgReq:
 	case BpshMsgStdinChunk:
@@ -160,19 +171,21 @@ int bpsh_decode(unsigned char *buf, size_t buflen, BpshFrame *frame)
 	case BpshMsgError:
 	case BpshMsgCwd:
 		bsSize = bytesBuffered;
-		if (cbor_decode_byte_string(NULL, &bsSize, &cursor, &bytesBuffered)
-				== 0)
+		if (cbor_decode_byte_string(NULL, &bsSize, &cursor,
+				    &bytesBuffered) == 0)
 		{
 			return -1;
 		}
 
-		/*	cbor_decode_byte_string with NULL value advances
-		 *	cursor only to the start of the bytes; advance
-		 *	past them manually for correct accounting.  It
-		 *	checked the length against what was left before
-		 *	its own header, not that the bytes are all there,
-		 *	so a frame cut short would put the payload past
-		 *	the end of the bundle.				*/
+		/*
+		 * cbor_decode_byte_string with NULL value advances
+		 * cursor only to the start of the bytes; advance
+		 * past them manually for correct accounting.  It
+		 * checked the length against what was left before
+		 * its own header, not that the bytes are all there,
+		 * so a frame cut short would put the payload past
+		 * the end of the bundle.
+		 */
 		if (bsSize > bytesBuffered)
 		{
 			return -1;
@@ -186,22 +199,22 @@ int bpsh_decode(unsigned char *buf, size_t buflen, BpshFrame *frame)
 
 	case BpshMsgExit:
 		exitArrSize = 2; /* expected EXIT inner array size */
-		if (cbor_decode_array_open(&exitArrSize, &cursor, &bytesBuffered)
-				== 0)
+		if (cbor_decode_array_open(&exitArrSize, &cursor,
+				    &bytesBuffered) == 0)
 		{
 			return -1;
 		}
 
-		if (cbor_decode_signed_int(&exitCode, &cursor, &bytesBuffered)
-				== 0)
+		if (cbor_decode_signed_int(&exitCode, &cursor, &bytesBuffered) ==
+				0)
 		{
 			return -1;
 		}
 
 		frame->exitCode = (int) exitCode;
 
-		if (cbor_decode_integer(&val, CborAny, &cursor, &bytesBuffered)
-				== 0)
+		if (cbor_decode_integer(&val, CborAny, &cursor,
+				    &bytesBuffered) == 0)
 		{
 			return -1;
 		}
@@ -360,9 +373,11 @@ int bpsh_send_frame(BpSAP sap, char *destEid, const BpshFrame *frame)
 
 	MRELEASE(buf);
 
-	/*	With an attendant this blocks until outbound ZCO space is
-	 *	available rather than failing -- giving large output flow
-	 *	control instead of a dropped (and sequence-gapping) frame.	*/
+	/*
+	 * With an attendant this blocks until outbound ZCO space is
+	 * available rather than failing -- giving large output flow
+	 * control instead of a dropped (and sequence-gapping) frame.
+	 */
 	zco = ionCreateZco(ZcoSdrSource, payload, 0, nbytes, BP_STD_PRIORITY, 0,
 			ZcoOutbound, sendAttendant);
 	if (zco == 0 || zco == (Object) ERROR)
@@ -372,8 +387,7 @@ int bpsh_send_frame(BpSAP sap, char *destEid, const BpshFrame *frame)
 	}
 
 	if (bp_send(sap, destEid, NULL, 86400, BP_STD_PRIORITY,
-			    NoCustodyRequested, 0, 0, NULL, zco, &newBundle)
-			<= 0)
+			    NoCustodyRequested, 0, 0, NULL, zco, &newBundle) <= 0)
 	{
 		putErrmsg("bpsh: bp_send failed.", destEid);
 		if (sdr_begin_xn(sdr) >= 0)

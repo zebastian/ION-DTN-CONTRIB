@@ -1,16 +1,18 @@
-/*	zclcodec.c:	wire format, compressor and receive state machine
-			of the zcl compressing tunnel CLA.		*/
+/*
+ * zclcodec.c: wire format, compressor and receive state machine
+ * of the zcl compressing tunnel CLA.
+ */
 
 #include "zclcodec.h"
-
 #include <stdlib.h>
 #include <string.h>
 #include <zstd.h>
 
-static const unsigned char	zclMagic[4] = { 0x5a, 0x43, 0x4c, 0x01 };
+static const unsigned char zclMagic[4] = { 0x5a, 0x43, 0x4c, 0x01 };
 
-/*	*	*	CRC-32C (Castagnoli), reflected	*	*	*/
+/* CRC-32C (Castagnoli), reflected */
 
+// clang-format off
 static const uint32_t	crcTable[256] =
 {
 	0x00000000, 0xf26b8303, 0xe13b70f7, 0x1350f3f4,
@@ -78,8 +80,9 @@ static const uint32_t	crcTable[256] =
 	0x79b737ba, 0x8bdcb4b9, 0x988c474d, 0x6ae7c44e,
 	0xbe2da0a5, 0x4c4623a6, 0x5f16d052, 0xad7d5351
 };
+// clang-format on
 
-uint32_t	zclCrc32c(uint32_t crc, const unsigned char *data, size_t len)
+uint32_t zclCrc32c(uint32_t crc, const unsigned char *data, size_t len)
 {
 	crc = ~crc;
 	while (len-- > 0)
@@ -90,9 +93,9 @@ uint32_t	zclCrc32c(uint32_t crc, const unsigned char *data, size_t len)
 	return ~crc;
 }
 
-/*	*	*	Header	*	*	*	*	*	*/
+/* Header */
 
-static void	put32(unsigned char *p, uint32_t v)
+static void put32(unsigned char *p, uint32_t v)
 {
 	p[0] = (unsigned char) (v >> 24);
 	p[1] = (unsigned char) (v >> 16);
@@ -100,27 +103,27 @@ static void	put32(unsigned char *p, uint32_t v)
 	p[3] = (unsigned char) v;
 }
 
-static void	put64(unsigned char *p, uint64_t v)
+static void put64(unsigned char *p, uint64_t v)
 {
 	put32(p, (uint32_t) (v >> 32));
 	put32(p + 4, (uint32_t) v);
 }
 
-static uint32_t	get32(const unsigned char *p)
+static uint32_t get32(const unsigned char *p)
 {
-	return ((uint32_t) p[0] << 24) | ((uint32_t) p[1] << 16)
-		| ((uint32_t) p[2] << 8) | (uint32_t) p[3];
+	return ((uint32_t) p[0] << 24) | ((uint32_t) p[1] << 16) |
+			((uint32_t) p[2] << 8) | (uint32_t) p[3];
 }
 
-static uint64_t	get64(const unsigned char *p)
+static uint64_t get64(const unsigned char *p)
 {
 	return ((uint64_t) get32(p) << 32) | get32(p + 4);
 }
 
-void	zclHeaderPut(unsigned char *out, const ZclHeader *h,
+void zclHeaderPut(unsigned char *out, const ZclHeader *h,
 		const unsigned char *payload)
 {
-	uint32_t	crc;
+	uint32_t crc;
 
 	memcpy(out, zclMagic, 4);
 	out[4] = h->flags;
@@ -134,14 +137,14 @@ void	zclHeaderPut(unsigned char *out, const ZclHeader *h,
 	put32(out + 32, crc);
 }
 
-int	zclHeaderGet(const unsigned char *carrier, size_t len, ZclHeader *h)
+int zclHeaderGet(const unsigned char *carrier, size_t len, ZclHeader *h)
 {
-	uint32_t	crc;
+	uint32_t crc;
 
-	if (len < ZCL_HDR_LEN || len - ZCL_HDR_LEN > ZCL_MAX_CARRIER
-	|| memcmp(carrier, zclMagic, 4) != 0
-	|| (carrier[4] & ~ZCL_FLAG_END) != 0
-	|| carrier[5] != 0 || carrier[6] != 0 || carrier[7] != 0)
+	if (len < ZCL_HDR_LEN || len - ZCL_HDR_LEN > ZCL_MAX_CARRIER ||
+			memcmp(carrier, zclMagic, 4) != 0 ||
+			(carrier[4] & ~ZCL_FLAG_END) != 0 || carrier[5] != 0 ||
+			carrier[6] != 0 || carrier[7] != 0)
 	{
 		return -1;
 	}
@@ -161,11 +164,11 @@ int	zclHeaderGet(const unsigned char *carrier, size_t len, ZclHeader *h)
 	return crc == get32(carrier + 32) ? 0 : -1;
 }
 
-/*	*	*	Compressor	*	*	*	*	*/
+/* Compressor */
 
-int	zclEncInit(ZclEnc *enc, int level, int windowLog, uint64_t streamId)
+int zclEncInit(ZclEnc *enc, int level, int windowLog, uint64_t streamId)
 {
-	ZSTD_CCtx	*cctx;
+	ZSTD_CCtx *cctx;
 
 	memset(enc, 0, sizeof(ZclEnc));
 	cctx = ZSTD_createCCtx();
@@ -174,12 +177,14 @@ int	zclEncInit(ZclEnc *enc, int level, int windowLog, uint64_t streamId)
 		return -1;
 	}
 
-	if (ZSTD_isError(ZSTD_CCtx_setParameter(cctx,
-			ZSTD_c_compressionLevel, level))
-	|| ZSTD_isError(ZSTD_CCtx_setParameter(cctx,
-			ZSTD_c_checksumFlag, 1))
-	|| (windowLog > 0 && ZSTD_isError(ZSTD_CCtx_setParameter(cctx,
-			ZSTD_c_windowLog, windowLog))))
+	if (ZSTD_isError(ZSTD_CCtx_setParameter(cctx, ZSTD_c_compressionLevel,
+			    level)) ||
+			ZSTD_isError(ZSTD_CCtx_setParameter(cctx,
+					ZSTD_c_checksumFlag, 1)) ||
+			(windowLog > 0 &&
+					ZSTD_isError(ZSTD_CCtx_setParameter(cctx,
+							ZSTD_c_windowLog,
+							windowLog))))
 	{
 		ZSTD_freeCCtx(cctx);
 		return -1;
@@ -190,17 +195,17 @@ int	zclEncInit(ZclEnc *enc, int level, int windowLog, uint64_t streamId)
 	return 0;
 }
 
-void	zclEncFree(ZclEnc *enc)
+void zclEncFree(ZclEnc *enc)
 {
 	ZSTD_freeCCtx((ZSTD_CCtx *) enc->cctx);
 	free(enc->out);
 	memset(enc, 0, sizeof(ZclEnc));
 }
 
-static int	growOut(ZclEnc *enc, size_t want)
+static int growOut(ZclEnc *enc, size_t want)
 {
-	size_t		cap = enc->outCap ? enc->outCap : 64 * 1024;
-	unsigned char	*out;
+	size_t	       cap = enc->outCap ? enc->outCap : 64 * 1024;
+	unsigned char *out;
 
 	while (cap < want)
 	{
@@ -223,15 +228,17 @@ static int	growOut(ZclEnc *enc, size_t want)
 	return 0;
 }
 
-/*	Runs the compressor over 'data' with 'directive', appending what
- *	it emits behind the header room.  For flush and end it runs until
- *	zstd reports nothing left to emit.				*/
-static int	compress(ZclEnc *enc, const void *data, size_t len,
-			ZSTD_EndDirective directive)
+/*
+ * Runs the compressor over 'data' with 'directive', appending what
+ * it emits behind the header room.  For flush and end it runs until
+ * zstd reports nothing left to emit.
+ */
+static int compress(ZclEnc *enc, const void *data, size_t len,
+		ZSTD_EndDirective directive)
 {
-	ZSTD_inBuffer	in = { data, len, 0 };
-	ZSTD_outBuffer	out;
-	size_t		ret;
+	ZSTD_inBuffer  in = { data, len, 0 };
+	ZSTD_outBuffer out;
+	size_t	       ret;
 
 	if (enc->out == NULL)
 	{
@@ -245,8 +252,9 @@ static int	compress(ZclEnc *enc, const void *data, size_t len,
 
 	while (1)
 	{
-		if (enc->outCap - enc->outLen < ZSTD_CStreamOutSize()
-		&& growOut(enc, enc->outLen + ZSTD_CStreamOutSize()) < 0)
+		if (enc->outCap - enc->outLen < ZSTD_CStreamOutSize() &&
+				growOut(enc, enc->outLen + ZSTD_CStreamOutSize()) <
+						0)
 		{
 			return -1;
 		}
@@ -269,9 +277,9 @@ static int	compress(ZclEnc *enc, const void *data, size_t len,
 	}
 }
 
-int	zclEncAdd(ZclEnc *enc, const unsigned char *bundle, size_t len)
+int zclEncAdd(ZclEnc *enc, const unsigned char *bundle, size_t len)
 {
-	unsigned char	recHdr[ZCL_REC_HDR_LEN];
+	unsigned char recHdr[ZCL_REC_HDR_LEN];
 
 	if (len == 0 || len > 0xffffffffu)
 	{
@@ -279,8 +287,8 @@ int	zclEncAdd(ZclEnc *enc, const unsigned char *bundle, size_t len)
 	}
 
 	put32(recHdr, (uint32_t) len);
-	if (compress(enc, recHdr, sizeof recHdr, ZSTD_e_continue) < 0
-	|| compress(enc, bundle, len, ZSTD_e_continue) < 0)
+	if (compress(enc, recHdr, sizeof recHdr, ZSTD_e_continue) < 0 ||
+			compress(enc, bundle, len, ZSTD_e_continue) < 0)
 	{
 		return -1;
 	}
@@ -291,10 +299,9 @@ int	zclEncAdd(ZclEnc *enc, const unsigned char *bundle, size_t len)
 	return 0;
 }
 
-int	zclEncCut(ZclEnc *enc, int endChunk, unsigned char **carrier,
-		size_t *len)
+int zclEncCut(ZclEnc *enc, int endChunk, unsigned char **carrier, size_t *len)
 {
-	ZclHeader	h;
+	ZclHeader h;
 
 	if (!enc->inChunk || (enc->pendingIn == 0 && !endChunk))
 	{
@@ -308,7 +315,7 @@ int	zclEncCut(ZclEnc *enc, int endChunk, unsigned char **carrier,
 
 	if (enc->outLen - ZCL_HDR_LEN > ZCL_MAX_CARRIER)
 	{
-		return -1;	/*	The receiver would refuse it.	*/
+		return -1; /* The receiver would refuse it. */
 	}
 
 	h.flags = endChunk ? ZCL_FLAG_END : 0;
@@ -334,15 +341,17 @@ int	zclEncCut(ZclEnc *enc, int endChunk, unsigned char **carrier,
 	return 1;
 }
 
-void	zclEncAbort(ZclEnc *enc)
+void zclEncAbort(ZclEnc *enc)
 {
 	ZSTD_CCtx_reset((ZSTD_CCtx *) enc->cctx, ZSTD_reset_session_only);
 	free(enc->out);
 	enc->out = NULL;
 	enc->outLen = enc->outCap = 0;
 
-	/*	A chunk nothing was sent of may keep its number; one that
-	 *	is partly out must not be continued under it.		*/
+	/*
+	 * A chunk nothing was sent of may keep its number; one that
+	 * is partly out must not be continued under it.
+	 */
 
 	if (enc->seq > 0)
 	{
@@ -355,30 +364,34 @@ void	zclEncAbort(ZclEnc *enc)
 	enc->pendingIn = 0;
 }
 
-/*	*	*	Bundle inspection	*	*	*	*/
+/* Bundle inspection */
 
-/*	Just enough CBOR (RFC 8949) to walk a BPv7 bundle: item heads,
- *	and skipping whatever is not looked at.  Every read is bounded
- *	by the end of the input; nesting by CBOR_MAX_DEPTH.		*/
+/*
+ * Just enough CBOR (RFC 8949) to walk a BPv7 bundle: item heads,
+ * and skipping whatever is not looked at.  Every read is bounded
+ * by the end of the input; nesting by CBOR_MAX_DEPTH.
+ */
 
-#define	CBOR_MAX_DEPTH	16
-#define	CBOR_INDEFINITE	(-1)
+#define CBOR_MAX_DEPTH	16
+#define CBOR_INDEFINITE (-1)
 
 typedef struct
 {
-	const unsigned char	*p;
-	const unsigned char	*end;
+	const unsigned char *p;
+	const unsigned char *end;
 } Cbor;
 
-/*	Reads one item head: major type, and argument or length.
- *	*indefinite is set for an indefinite length (and for a break,
- *	major 7).  -1 on a malformed or truncated head.			*/
-static int	cborHead(Cbor *c, int *major, uint64_t *arg, int *indefinite)
+/*
+ * Reads one item head: major type, and argument or length.
+ * *indefinite is set for an indefinite length (and for a break,
+ * major 7).  -1 on a malformed or truncated head.
+ */
+static int cborHead(Cbor *c, int *major, uint64_t *arg, int *indefinite)
 {
-	unsigned char	ib;
-	int		ai;
-	int		n;
-	int		i;
+	unsigned char ib;
+	int	      ai;
+	int	      n;
+	int	      i;
 
 	if (c->p >= c->end)
 	{
@@ -427,13 +440,13 @@ static int	cborHead(Cbor *c, int *major, uint64_t *arg, int *indefinite)
 	return 0;
 }
 
-static int	cborSkip(Cbor *c, int depth);
+static int cborSkip(Cbor *c, int depth);
 
-/*	Skips the content of an item whose head has been read.		*/
-static int	cborSkipBody(Cbor *c, int major, uint64_t arg, int indefinite,
-			int depth)
+/* Skips the content of an item whose head has been read. */
+static int cborSkipBody(Cbor *c, int major, uint64_t arg, int indefinite,
+		int depth)
 {
-	uint64_t	i;
+	uint64_t i;
 
 	if (depth > CBOR_MAX_DEPTH)
 	{
@@ -445,17 +458,17 @@ static int	cborSkipBody(Cbor *c, int major, uint64_t arg, int indefinite,
 	case 0:
 	case 1:
 	case 7:
-		return indefinite ? -1 : 0;	/*	Lone break: bad.	*/
+		return indefinite ? -1 : 0; /* Lone break: bad. */
 
 	case 2:
 	case 3:
 		if (indefinite)
 		{
-			for (;;)		/*	Definite chunks.	*/
+			for (;;) /* Definite chunks. */
 			{
-				int		m;
-				uint64_t	a;
-				int		ind;
+				int	 m;
+				uint64_t a;
+				int	 ind;
 
 				if (cborHead(c, &m, &a, &ind) < 0)
 				{
@@ -467,8 +480,8 @@ static int	cborSkipBody(Cbor *c, int major, uint64_t arg, int indefinite,
 					return 0;
 				}
 
-				if (m != major || ind
-				|| a > (uint64_t) (c->end - c->p))
+				if (m != major || ind ||
+						a > (uint64_t) (c->end - c->p))
 				{
 					return -1;
 				}
@@ -502,16 +515,20 @@ static int	cborSkipBody(Cbor *c, int major, uint64_t arg, int indefinite,
 					return 0;
 				}
 
-				if (cborSkip(c, depth + 1) < 0
-				|| (major == 5 && cborSkip(c, depth + 1) < 0))
+				if (cborSkip(c, depth + 1) < 0 ||
+						(major == 5 &&
+								cborSkip(c, depth + 1) <
+										0))
 				{
 					return -1;
 				}
 			}
 		}
 
-		/*	Each item takes at least one byte, which bounds a
-		 *	length a peer could inflate.			*/
+		/*
+		 * Each item takes at least one byte, which bounds a
+		 * length a peer could inflate.
+		 */
 
 		if (arg > (uint64_t) (c->end - c->p))
 		{
@@ -528,16 +545,16 @@ static int	cborSkipBody(Cbor *c, int major, uint64_t arg, int indefinite,
 
 		return 0;
 
-	default:			/*	6: tag, then one item.	*/
+	default: /* 6: tag, then one item. */
 		return cborSkip(c, depth + 1);
 	}
 }
 
-static int	cborSkip(Cbor *c, int depth)
+static int cborSkip(Cbor *c, int depth)
 {
-	int		major;
-	uint64_t	arg;
-	int		indefinite;
+	int	 major;
+	uint64_t arg;
+	int	 indefinite;
 
 	if (cborHead(c, &major, &arg, &indefinite) < 0)
 	{
@@ -547,10 +564,10 @@ static int	cborSkip(Cbor *c, int depth)
 	return cborSkipBody(c, major, arg, indefinite, depth);
 }
 
-static int	cborUint(Cbor *c, uint64_t *value)
+static int cborUint(Cbor *c, uint64_t *value)
 {
-	int	major;
-	int	indefinite;
+	int major;
+	int indefinite;
 
 	if (cborHead(c, &major, value, &indefinite) < 0 || major != 0)
 	{
@@ -560,14 +577,14 @@ static int	cborUint(Cbor *c, uint64_t *value)
 	return 0;
 }
 
-/*	A definite array head of n items, n within [min, max].		*/
-static int	cborArray(Cbor *c, uint64_t min, uint64_t max, uint64_t *n)
+/* A definite array head of n items, n within [min, max]. */
+static int cborArray(Cbor *c, uint64_t min, uint64_t max, uint64_t *n)
 {
-	int	major;
-	int	indefinite;
+	int major;
+	int indefinite;
 
-	if (cborHead(c, &major, n, &indefinite) < 0 || major != 4
-	|| indefinite || *n < min || *n > max)
+	if (cborHead(c, &major, n, &indefinite) < 0 || major != 4 ||
+			indefinite || *n < min || *n > max)
 	{
 		return -1;
 	}
@@ -575,11 +592,10 @@ static int	cborArray(Cbor *c, uint64_t min, uint64_t max, uint64_t *n)
 	return 0;
 }
 
-/*	The data of an age block: one unsigned integer.			*/
-static void	readAge(const unsigned char *data, size_t len,
-			ZclBundleInfo *info)
+/* The data of an age block: one unsigned integer. */
+static void readAge(const unsigned char *data, size_t len, ZclBundleInfo *info)
 {
-	Cbor	c;
+	Cbor c;
 
 	c.p = data;
 	c.end = data + len;
@@ -589,54 +605,56 @@ static void	readAge(const unsigned char *data, size_t len,
 	}
 }
 
-/*	The data of ION's QoS block: [flags, class of service, ordinal,
- *	data label]; ION's class of service is the bundle's priority.	*/
-static void	readQos(const unsigned char *data, size_t len,
-			ZclBundleInfo *info)
+/*
+ * The data of ION's QoS block: [flags, class of service, ordinal,
+ * data label]; ION's class of service is the bundle's priority.
+ */
+static void readQos(const unsigned char *data, size_t len, ZclBundleInfo *info)
 {
-	Cbor		c;
-	uint64_t	n;
-	uint64_t	flags;
-	uint64_t	cos;
+	Cbor	 c;
+	uint64_t n;
+	uint64_t flags;
+	uint64_t cos;
 
 	c.p = data;
 	c.end = data + len;
-	if (cborArray(&c, 4, 4, &n) == 0 && cborUint(&c, &flags) == 0
-	&& cborUint(&c, &cos) == 0 && cos <= 2)
+	if (cborArray(&c, 4, 4, &n) == 0 && cborUint(&c, &flags) == 0 &&
+			cborUint(&c, &cos) == 0 && cos <= 2)
 	{
 		info->priority = (int) cos;
 	}
 }
 
-int	zclBundleInfo(const unsigned char *bundle, size_t len,
-		ZclBundleInfo *info)
+int zclBundleInfo(const unsigned char *bundle, size_t len, ZclBundleInfo *info)
 {
-	Cbor		c;
-	uint64_t	n;
-	uint64_t	v;
-	uint64_t	i;
-	int		k;
+	Cbor	 c;
+	uint64_t n;
+	uint64_t v;
+	uint64_t i;
+	int	 k;
 
 	memset(info, 0, sizeof *info);
 	info->priority = -1;
 	if (bundle == NULL || len < 2 || bundle[0] != 0x9f)
 	{
-		return -1;	/*	A bundle is an indefinite array.	*/
+		return -1; /* A bundle is an indefinite array. */
 	}
 
 	c.p = bundle + 1;
 	c.end = bundle + len;
 
-	/*	Primary block: version, flags, CRC type, destination,
-	 *	source, report-to, creation timestamp, lifetime, then
-	 *	fragment fields and CRC as the flags and CRC type say.	*/
+	/*
+	 * Primary block: version, flags, CRC type, destination,
+	 * source, report-to, creation timestamp, lifetime, then
+	 * fragment fields and CRC as the flags and CRC type say.
+	 */
 
 	if (cborArray(&c, 8, 11, &n) < 0 || cborUint(&c, &v) < 0 || v != 7)
 	{
 		return -1;
 	}
 
-	for (k = 0; k < 5; k++)		/*	flags .. report-to	*/
+	for (k = 0; k < 5; k++) /* flags .. report-to */
 	{
 		if (cborSkip(&c, 0) < 0)
 		{
@@ -644,8 +662,9 @@ int	zclBundleInfo(const unsigned char *bundle, size_t len,
 		}
 	}
 
-	if (cborArray(&c, 2, 2, &v) < 0 || cborUint(&c, &info->creationMs) < 0
-	|| cborUint(&c, &v) < 0 || cborUint(&c, &info->lifetimeMs) < 0)
+	if (cborArray(&c, 2, 2, &v) < 0 || cborUint(&c, &info->creationMs) < 0 ||
+			cborUint(&c, &v) < 0 ||
+			cborUint(&c, &info->lifetimeMs) < 0)
 	{
 		return -1;
 	}
@@ -658,23 +677,25 @@ int	zclBundleInfo(const unsigned char *bundle, size_t len,
 		}
 	}
 
-	/*	Canonical blocks: type, number, flags, CRC type, data,
-	 *	optional CRC; up to the break that ends the bundle.	*/
+	/*
+	 * Canonical blocks: type, number, flags, CRC type, data,
+	 * optional CRC; up to the break that ends the bundle.
+	 */
 
 	while (c.p < c.end && *c.p != 0xff)
 	{
-		uint64_t	type;
-		int		major;
-		int		indefinite;
-		uint64_t	dataLen;
-		const unsigned char	*data;
+		uint64_t	     type;
+		int		     major;
+		int		     indefinite;
+		uint64_t	     dataLen;
+		const unsigned char *data;
 
-		if (cborArray(&c, 5, 6, &n) < 0 || cborUint(&c, &type) < 0
-		|| cborSkip(&c, 0) < 0 || cborSkip(&c, 0) < 0
-		|| cborSkip(&c, 0) < 0
-		|| cborHead(&c, &major, &dataLen, &indefinite) < 0
-		|| major != 2 || indefinite
-		|| dataLen > (uint64_t) (c.end - c.p))
+		if (cborArray(&c, 5, 6, &n) < 0 || cborUint(&c, &type) < 0 ||
+				cborSkip(&c, 0) < 0 || cborSkip(&c, 0) < 0 ||
+				cborSkip(&c, 0) < 0 ||
+				cborHead(&c, &major, &dataLen, &indefinite) < 0 ||
+				major != 2 || indefinite ||
+				dataLen > (uint64_t) (c.end - c.p))
 		{
 			return -1;
 		}
@@ -696,63 +717,63 @@ int	zclBundleInfo(const unsigned char *bundle, size_t len,
 		}
 	}
 
-	return c.p < c.end ? 0 : -1;		/*	Break present?	*/
+	return c.p < c.end ? 0 : -1; /* Break present? */
 }
 
-/*	*	*	Receiver	*	*	*	*	*/
+/* Receiver */
 
 typedef struct pending
 {
-	struct pending	*next;
+	struct pending *next;
 	uint64_t	chunk;
 	uint32_t	seq;
 	int		end;
-	uint64_t	at;		/*	arrival, ms		*/
+	uint64_t	at; /* arrival, ms */
 	size_t		len;
 	unsigned char	data[];
 } Pending;
 
 typedef struct
 {
-	int		used;
-	uint64_t	id;
-	uint64_t	lastUse;
+	int	 used;
+	uint64_t id;
+	uint64_t lastUse;
 
-	int		synced;
-	uint64_t	cur;		/*	chunk being decoded	*/
-	uint32_t	next;		/*	seq expected next	*/
-	int		haveDone;
-	uint64_t	done;		/*	chunks <= done are over	*/
+	int	 synced;
+	uint64_t cur;  /* chunk being decoded */
+	uint32_t next; /* seq expected next */
+	int	 haveDone;
+	uint64_t done; /* chunks <= done are over */
 
-	ZSTD_DCtx	*dctx;
-	int		frameDone;
-	uint64_t	chunkOut;
+	ZSTD_DCtx *dctx;
+	int	   frameDone;
+	uint64_t   chunkOut;
 
-	unsigned char	lenBuf[ZCL_REC_HDR_LEN];
-	unsigned int	lenHave;
-	size_t		recLen;
-	unsigned char	*rec;
-	size_t		recHave;
-	size_t		recCap;
+	unsigned char  lenBuf[ZCL_REC_HDR_LEN];
+	unsigned int   lenHave;
+	size_t	       recLen;
+	unsigned char *rec;
+	size_t	       recHave;
+	size_t	       recCap;
 
-	Pending		*buf;		/*	sorted by (chunk, seq)	*/
-	unsigned int	bufCount;
-	size_t		bufBytes;
+	Pending	    *buf; /* sorted by (chunk, seq) */
+	unsigned int bufCount;
+	size_t	     bufBytes;
 } ZclStream;
 
 struct ZclRx
 {
-	ZclRxLimits	limits;
-	ZclEmitFn	emit;
-	void		*ctx;
-	ZclStream	*streams;
-	uint64_t	useClock;
-	unsigned char	*tmp;
-	size_t		tmpLen;
-	ZclRxStats	stats;
+	ZclRxLimits    limits;
+	ZclEmitFn      emit;
+	void	      *ctx;
+	ZclStream     *streams;
+	uint64_t       useClock;
+	unsigned char *tmp;
+	size_t	       tmpLen;
+	ZclRxStats     stats;
 };
 
-void	zclRxDefaults(ZclRxLimits *limits)
+void zclRxDefaults(ZclRxLimits *limits)
 {
 	limits->maxBundle = 64 * 1024 * 1024;
 	limits->maxChunkOut = (uint64_t) 1024 * 1024 * 1024;
@@ -763,9 +784,9 @@ void	zclRxDefaults(ZclRxLimits *limits)
 	limits->maxStreams = 16;
 }
 
-ZclRx	*zclRxNew(const ZclRxLimits *limits, ZclEmitFn emit, void *ctx)
+ZclRx *zclRxNew(const ZclRxLimits *limits, ZclEmitFn emit, void *ctx)
 {
-	ZclRx	*rx;
+	ZclRx *rx;
 
 	if (limits->maxStreams == 0 || limits->maxBundle == 0)
 	{
@@ -795,9 +816,9 @@ ZclRx	*zclRxNew(const ZclRxLimits *limits, ZclEmitFn emit, void *ctx)
 	return rx;
 }
 
-static void	dropPending(ZclRx *rx, ZclStream *s, Pending **link)
+static void dropPending(ZclRx *rx, ZclStream *s, Pending **link)
 {
-	Pending	*p = *link;
+	Pending *p = *link;
 
 	*link = p->next;
 	s->bufCount--;
@@ -806,8 +827,8 @@ static void	dropPending(ZclRx *rx, ZclStream *s, Pending **link)
 	rx->stats.carriersDropped++;
 }
 
-/*	Drops the buffered carriers of chunks below 'chunk'.		*/
-static void	dropBelow(ZclRx *rx, ZclStream *s, uint64_t chunk)
+/* Drops the buffered carriers of chunks below 'chunk'. */
+static void dropBelow(ZclRx *rx, ZclStream *s, uint64_t chunk)
 {
 	while (s->buf && s->buf->chunk < chunk)
 	{
@@ -815,7 +836,7 @@ static void	dropBelow(ZclRx *rx, ZclStream *s, uint64_t chunk)
 	}
 }
 
-static void	resetChunk(ZclStream *s)
+static void resetChunk(ZclStream *s)
 {
 	ZSTD_DCtx_reset(s->dctx, ZSTD_reset_session_only);
 	s->frameDone = 0;
@@ -831,11 +852,11 @@ static void	resetChunk(ZclStream *s)
 	}
 }
 
-static void	freeStream(ZclStream *s)
+static void freeStream(ZclStream *s)
 {
 	while (s->buf)
 	{
-		Pending	*p = s->buf;
+		Pending *p = s->buf;
 
 		s->buf = p->next;
 		free(p);
@@ -846,9 +867,9 @@ static void	freeStream(ZclStream *s)
 	memset(s, 0, sizeof(ZclStream));
 }
 
-void	zclRxFree(ZclRx *rx)
+void zclRxFree(ZclRx *rx)
 {
-	unsigned int	i;
+	unsigned int i;
 
 	if (rx == NULL)
 	{
@@ -865,16 +886,16 @@ void	zclRxFree(ZclRx *rx)
 	free(rx);
 }
 
-void	zclRxGetStats(const ZclRx *rx, ZclRxStats *stats)
+void zclRxGetStats(const ZclRx *rx, ZclRxStats *stats)
 {
 	*stats = rx->stats;
 }
 
-static ZclStream	*findStream(ZclRx *rx, uint64_t id)
+static ZclStream *findStream(ZclRx *rx, uint64_t id)
 {
-	ZclStream	*s;
-	ZclStream	*victim = NULL;
-	unsigned int	i;
+	ZclStream   *s;
+	ZclStream   *victim = NULL;
+	unsigned int i;
 
 	for (i = 0; i < rx->limits.maxStreams; i++)
 	{
@@ -885,8 +906,8 @@ static ZclStream	*findStream(ZclRx *rx, uint64_t id)
 			return s;
 		}
 
-		if (victim == NULL || !s->used
-		|| (victim->used && s->lastUse < victim->lastUse))
+		if (victim == NULL || !s->used ||
+				(victim->used && s->lastUse < victim->lastUse))
 		{
 			victim = s;
 		}
@@ -900,9 +921,10 @@ static ZclStream	*findStream(ZclRx *rx, uint64_t id)
 	}
 
 	victim->dctx = ZSTD_createDCtx();
-	if (victim->dctx == NULL
-	|| ZSTD_isError(ZSTD_DCtx_setParameter(victim->dctx,
-			ZSTD_d_windowLogMax, rx->limits.windowLogMax)))
+	if (victim->dctx == NULL ||
+			ZSTD_isError(ZSTD_DCtx_setParameter(victim->dctx,
+					ZSTD_d_windowLogMax,
+					rx->limits.windowLogMax)))
 	{
 		ZSTD_freeDCtx(victim->dctx);
 		victim->dctx = NULL;
@@ -915,12 +937,14 @@ static ZclStream	*findStream(ZclRx *rx, uint64_t id)
 	return victim;
 }
 
-/*	Takes decompressed bytes into records; complete ones are emitted.
- *	-1 if the chunk is corrupt.					*/
-static int	takeRecords(ZclRx *rx, ZclStream *s, const unsigned char *data,
-			size_t len)
+/*
+ * Takes decompressed bytes into records; complete ones are emitted.
+ * -1 if the chunk is corrupt.
+ */
+static int takeRecords(ZclRx *rx, ZclStream *s, const unsigned char *data,
+		size_t len)
 {
-	size_t	take;
+	size_t take;
 
 	if (len > rx->limits.maxChunkOut - s->chunkOut)
 	{
@@ -938,8 +962,8 @@ static int	takeRecords(ZclRx *rx, ZclStream *s, const unsigned char *data,
 			{
 				s->recLen = get32(s->lenBuf);
 				s->recHave = 0;
-				if (s->recLen == 0
-				|| s->recLen > rx->limits.maxBundle)
+				if (s->recLen == 0 ||
+						s->recLen > rx->limits.maxBundle)
 				{
 					return -1;
 				}
@@ -954,13 +978,15 @@ static int	takeRecords(ZclRx *rx, ZclStream *s, const unsigned char *data,
 			take = len;
 		}
 
-		/*	Grow with the data, not with the claimed length,
-		 *	so a header alone cannot make us allocate.	*/
+		/*
+		 * Grow with the data, not with the claimed length,
+		 * so a header alone cannot make us allocate.
+		 */
 
 		if (s->recHave + take > s->recCap)
 		{
-			size_t		cap = s->recCap ? s->recCap : 4096;
-			unsigned char	*rec;
+			size_t	       cap = s->recCap ? s->recCap : 4096;
+			unsigned char *rec;
 
 			while (cap < s->recHave + take)
 			{
@@ -1007,17 +1033,19 @@ static int	takeRecords(ZclRx *rx, ZclStream *s, const unsigned char *data,
 	return 0;
 }
 
-/*	Decodes the next carrier of the current chunk.  -1 if the chunk
- *	is corrupt.							*/
-static int	decodeCarrier(ZclRx *rx, ZclStream *s, const Pending *p)
+/*
+ * Decodes the next carrier of the current chunk.  -1 if the chunk
+ * is corrupt.
+ */
+static int decodeCarrier(ZclRx *rx, ZclStream *s, const Pending *p)
 {
-	ZSTD_inBuffer	in = { p->data, p->len, 0 };
-	ZSTD_outBuffer	out;
-	size_t		ret;
+	ZSTD_inBuffer  in = { p->data, p->len, 0 };
+	ZSTD_outBuffer out;
+	size_t	       ret;
 
 	if (s->frameDone)
 	{
-		return -1;	/*	Data after the end of a frame.	*/
+		return -1; /* Data after the end of a frame. */
 	}
 
 	rx->stats.bytesIn += p->len;
@@ -1027,8 +1055,7 @@ static int	decodeCarrier(ZclRx *rx, ZclStream *s, const Pending *p)
 		out.size = rx->tmpLen;
 		out.pos = 0;
 		ret = ZSTD_decompressStream(s->dctx, &out, &in);
-		if (ZSTD_isError(ret)
-		|| takeRecords(rx, s, rx->tmp, out.pos) < 0)
+		if (ZSTD_isError(ret) || takeRecords(rx, s, rx->tmp, out.pos) < 0)
 		{
 			return -1;
 		}
@@ -1047,7 +1074,7 @@ static int	decodeCarrier(ZclRx *rx, ZclStream *s, const Pending *p)
 
 	if (p->end)
 	{
-		/*	The chunk must end on a frame and a record.	*/
+		/* The chunk must end on a frame and a record. */
 
 		if (!s->frameDone || s->lenHave != 0)
 		{
@@ -1056,14 +1083,14 @@ static int	decodeCarrier(ZclRx *rx, ZclStream *s, const Pending *p)
 	}
 	else if (s->frameDone)
 	{
-		return -1;	/*	Frame ended before END.		*/
+		return -1; /* Frame ended before END. */
 	}
 
 	return 0;
 }
 
-/*	Ends the current chunk; what is buffered for it goes too.	*/
-static void	endChunk(ZclRx *rx, ZclStream *s)
+/* Ends the current chunk; what is buffered for it goes too. */
+static void endChunk(ZclRx *rx, ZclStream *s)
 {
 	s->synced = 0;
 	s->haveDone = 1;
@@ -1072,7 +1099,7 @@ static void	endChunk(ZclRx *rx, ZclStream *s)
 	resetChunk(s);
 }
 
-static void	syncTo(ZclRx *rx, ZclStream *s, uint64_t chunk)
+static void syncTo(ZclRx *rx, ZclStream *s, uint64_t chunk)
 {
 	dropBelow(rx, s, chunk);
 	s->synced = 1;
@@ -1081,21 +1108,23 @@ static void	syncTo(ZclRx *rx, ZclStream *s, uint64_t chunk)
 	resetChunk(s);
 }
 
-/*	Decodes everything that is next in line.			*/
-static void	drain(ZclRx *rx, ZclStream *s)
+/* Decodes everything that is next in line. */
+static void drain(ZclRx *rx, ZclStream *s)
 {
-	Pending	*p;
+	Pending *p;
 
 	while ((p = s->buf) != NULL)
 	{
 		if (!s->synced)
 		{
-			Pending	*start;
+			Pending *start;
 
-			/*	Start on chunk done+1 at once - on chunk 0
-			 *	for a stream not seen before; any other
-			 *	chunk start waits for the timeout, in case
-			 *	the chunks between are still on the way.	*/
+			/*
+			 * Start on chunk done+1 at once - on chunk 0
+			 * for a stream not seen before; any other
+			 * chunk start waits for the timeout, in case
+			 * the chunks between are still on the way.
+			 */
 
 			for (start = s->buf; start; start = start->next)
 			{
@@ -1105,8 +1134,10 @@ static void	drain(ZclRx *rx, ZclStream *s)
 				}
 			}
 
-			if (start == NULL || start->chunk
-					!= (s->haveDone ? s->done + 1 : 0))
+			if (start == NULL ||
+					start->chunk !=
+							(s->haveDone ? s->done + 1 :
+								       0))
 			{
 				break;
 			}
@@ -1142,10 +1173,10 @@ static void	drain(ZclRx *rx, ZclStream *s)
 	}
 }
 
-/*	Gives up waiting for what is missing at the head of the buffer.	*/
-static void	resolveGap(ZclRx *rx, ZclStream *s)
+/* Gives up waiting for what is missing at the head of the buffer. */
+static void resolveGap(ZclRx *rx, ZclStream *s)
 {
-	Pending	*p;
+	Pending *p;
 
 	if (s->synced)
 	{
@@ -1163,26 +1194,30 @@ static void	resolveGap(ZclRx *rx, ZclStream *s)
 		}
 	}
 
-	/*	No chunk start buffered: the lowest chunk's start is lost.	*/
+	/* No chunk start buffered: the lowest chunk's start is lost. */
 
 	s->haveDone = 1;
 	s->done = s->buf->chunk;
 	dropBelow(rx, s, s->done + 1);
 }
 
-/*	Decodes what it can and gives up the gaps that have lasted.
- *	What is missing at a gap was sent before the carrier now at the
- *	head of the buffer, so the gap is given up once that carrier has
- *	waited the reorder timeout since it arrived.  Measuring each gap
- *	from the carrier behind it, not from when the receiver began to
- *	wait for it, lets gaps that queued up behind one another be given
- *	up together.							*/
-static void	settle(ZclRx *rx, ZclStream *s, uint64_t nowMs)
+/*
+ * Decodes what it can and gives up the gaps that have lasted.
+ * What is missing at a gap was sent before the carrier now at the
+ * head of the buffer, so the gap is given up once that carrier has
+ * waited the reorder timeout since it arrived.  Measuring each gap
+ * from the carrier behind it, not from when the receiver began to
+ * wait for it, lets gaps that queued up behind one another be given
+ * up together.
+ */
+static void settle(ZclRx *rx, ZclStream *s, uint64_t nowMs)
 {
-	int	rounds;
+	int rounds;
 
-	/*	Every round drains or drops something, so the bound is
-	 *	only a guard.						*/
+	/*
+	 * Every round drains or drops something, so the bound is
+	 * only a guard.
+	 */
 
 	for (rounds = 0; rounds < 1000000 && s->buf; rounds++)
 	{
@@ -1192,10 +1227,11 @@ static void	settle(ZclRx *rx, ZclStream *s, uint64_t nowMs)
 			break;
 		}
 
-		if (s->bufCount > rx->limits.maxCarriers
-		|| s->bufBytes > rx->limits.maxBufBytes
-		|| (nowMs >= s->buf->at
-			&& nowMs - s->buf->at >= rx->limits.reorderMs))
+		if (s->bufCount > rx->limits.maxCarriers ||
+				s->bufBytes > rx->limits.maxBufBytes ||
+				(nowMs >= s->buf->at &&
+						nowMs - s->buf->at >=
+								rx->limits.reorderMs))
 		{
 			resolveGap(rx, s);
 			continue;
@@ -1205,13 +1241,13 @@ static void	settle(ZclRx *rx, ZclStream *s, uint64_t nowMs)
 	}
 }
 
-int	zclRxCarrier(ZclRx *rx, const unsigned char *carrier, size_t len,
+int zclRxCarrier(ZclRx *rx, const unsigned char *carrier, size_t len,
 		uint64_t nowMs)
 {
-	ZclHeader	h;
-	ZclStream	*s;
-	Pending		**link;
-	Pending		*p;
+	ZclHeader  h;
+	ZclStream *s;
+	Pending	 **link;
+	Pending	  *p;
 
 	rx->stats.carriersIn++;
 	if (zclHeaderGet(carrier, len, &h) < 0)
@@ -1227,9 +1263,9 @@ int	zclRxCarrier(ZclRx *rx, const unsigned char *carrier, size_t len,
 		return 0;
 	}
 
-	if ((s->haveDone && h.chunkId <= s->done)
-	|| (s->synced && h.chunkId == s->cur && h.seq < s->next)
-	|| (s->synced && h.chunkId < s->cur))
+	if ((s->haveDone && h.chunkId <= s->done) ||
+			(s->synced && h.chunkId == s->cur && h.seq < s->next) ||
+			(s->synced && h.chunkId < s->cur))
 	{
 		rx->stats.carriersStale++;
 		return 0;
@@ -1237,8 +1273,9 @@ int	zclRxCarrier(ZclRx *rx, const unsigned char *carrier, size_t len,
 
 	for (link = &s->buf; *link; link = &(*link)->next)
 	{
-		if ((*link)->chunk > h.chunkId
-		|| ((*link)->chunk == h.chunkId && (*link)->seq >= h.seq))
+		if ((*link)->chunk > h.chunkId ||
+				((*link)->chunk == h.chunkId &&
+						(*link)->seq >= h.seq))
 		{
 			break;
 		}
@@ -1271,9 +1308,9 @@ int	zclRxCarrier(ZclRx *rx, const unsigned char *carrier, size_t len,
 	return 0;
 }
 
-void	zclRxTick(ZclRx *rx, uint64_t nowMs)
+void zclRxTick(ZclRx *rx, uint64_t nowMs)
 {
-	unsigned int	i;
+	unsigned int i;
 
 	for (i = 0; i < rx->limits.maxStreams; i++)
 	{

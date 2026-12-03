@@ -1,61 +1,59 @@
-/*	quotarules_test.c:	unit tests for the quota rules (no ION).	*/
+/* quotarules_test.c: unit tests for the quota rules (no ION). */
 
-#define _POSIX_C_SOURCE 200809L	/*	strdup and friends.	*/
-
-#include "quotarules.h"
+#define _POSIX_C_SOURCE 200809L /* strdup and friends. */
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "quotarules.h"
 
-static int	failures = 0;
+static int failures = 0;
 
-#define CHECK(cond, what)						\
-	do								\
-	{								\
-		if (!(cond))						\
-		{							\
-			printf("FAIL %s:%d: %s\n", __FILE__, __LINE__,	\
-					what);				\
-			failures++;					\
-		}							\
+#define CHECK(cond, what)                                                     \
+	do                                                                    \
+	{                                                                     \
+		if (!(cond))                                                  \
+		{                                                             \
+			printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, what); \
+			failures++;                                           \
+		}                                                             \
 	} while (0)
 
-/*	*	*	Numbers	*	*	*	*	*	*/
+/* Numbers */
 
-static int	countIs(const char *text, uint64_t want)
+static int countIs(const char *text, uint64_t want)
 {
-	uint64_t	v = 0;
+	uint64_t v = 0;
 
 	return quotaParseCount(text, &v) == 0 && v == want;
 }
 
-static int	countBad(const char *text)
+static int countBad(const char *text)
 {
-	uint64_t	v;
+	uint64_t v;
 
 	return quotaParseCount(text, &v) < 0;
 }
 
-static int	periodIs(const char *text, uint32_t want)
+static int periodIs(const char *text, uint32_t want)
 {
-	uint32_t	v = 0;
+	uint32_t v = 0;
 
 	return quotaParsePeriod(text, &v) == 0 && v == want;
 }
 
-static int	periodBad(const char *text)
+static int periodBad(const char *text)
 {
-	uint32_t	v;
+	uint32_t v;
 
 	return quotaParsePeriod(text, &v) < 0;
 }
 
-static void	testNumbers(void)
+static void testNumbers(void)
 {
-	uint64_t	count;
-	uint32_t	period;
-	char		buf[32];
+	uint64_t count;
+	uint32_t period;
+	char	 buf[32];
 
 	CHECK(countIs("0", 0), "0");
 	CHECK(countIs("1500", 1500), "plain");
@@ -86,10 +84,12 @@ static void	testNumbers(void)
 	CHECK(periodBad("1w"), "weeks");
 	CHECK(periodBad("s"), "suffix only");
 
-	CHECK(quotaParseRate("1M/1s", &count, &period) == 0
-			&& count == 1000000 && period == 1, "rate");
-	CHECK(quotaParseRate("50000/1d", &count, &period) == 0
-			&& count == 50000 && period == 86400, "daily rate");
+	CHECK(quotaParseRate("1M/1s", &count, &period) == 0 &&
+					count == 1000000 && period == 1,
+			"rate");
+	CHECK(quotaParseRate("50000/1d", &count, &period) == 0 &&
+					count == 50000 && period == 86400,
+			"daily rate");
 	CHECK(quotaParseRate("0/1s", &count, &period) < 0, "zero count");
 	CHECK(quotaParseRate("1M", &count, &period) < 0, "no timeframe");
 	CHECK(quotaParseRate("/1s", &count, &period) < 0, "no count");
@@ -112,11 +112,11 @@ static void	testNumbers(void)
 	CHECK(strcmp(buf, "2m") == 0, "format m");
 }
 
-/*	*	*	Patterns	*	*	*	*	*/
+/* Patterns */
 
-static int	matches(const char *pattern, const char *eid)
+static int matches(const char *pattern, const char *eid)
 {
-	QuotaPattern	p;
+	QuotaPattern p;
 
 	if (quotaPatternParse(pattern, &p) < 0)
 	{
@@ -127,16 +127,16 @@ static int	matches(const char *pattern, const char *eid)
 	return quotaPatternMatch(&p, eid);
 }
 
-static int	patternBad(const char *text)
+static int patternBad(const char *text)
 {
-	QuotaPattern	p;
+	QuotaPattern p;
 
 	return quotaPatternParse(text, &p) < 0;
 }
 
-static void	testPatterns(void)
+static void testPatterns(void)
 {
-	char	longText[QUOTA_PATTERN_LEN + 2];
+	char longText[QUOTA_PATTERN_LEN + 2];
 
 	CHECK(matches("*", "ipn:7.1") == 1, "* matches ipn");
 	CHECK(matches("*", "dtn://a/b") == 1, "* matches dtn");
@@ -158,7 +158,8 @@ static void	testPatterns(void)
 	CHECK(matches("ipn:*.*", "ipn:1.2.3") == 1, "3-element, any");
 	CHECK(matches("ipn:2.*", "ipn:1.2.3") == 0, "3-element, node");
 	CHECK(matches("ipn:18446744073709551615.*",
-			"ipn:18446744073709551615.0") == 1, "max node");
+			      "ipn:18446744073709551615.0") == 1,
+			"max node");
 
 	CHECK(matches("dtn://host/*", "dtn://host/app") == 1, "prefix");
 	CHECK(matches("dtn://host/*", "dtn://hostile/app") == 0,
@@ -182,15 +183,15 @@ static void	testPatterns(void)
 	CHECK(patternBad(longText), "too long");
 }
 
-/*	*	*	Rules	*	*	*	*	*	*/
+/* Rules */
 
-static int	parse(const char *line, QuotaRule *rule, const char **why)
+static int parse(const char *line, QuotaRule *rule, const char **why)
 {
-	char	buf[1024];
-	char	*argv[32];
-	char	*save = NULL;
-	char	*token;
-	int	argc = 0;
+	char  buf[1024];
+	char *argv[32];
+	char *save = NULL;
+	char *token;
+	int   argc = 0;
 
 	snprintf(buf, sizeof buf, "%s", line);
 	for (token = strtok_r(buf, " ", &save); token && argc < 32;
@@ -202,16 +203,18 @@ static int	parse(const char *line, QuotaRule *rule, const char **why)
 	return quotaParseRule(argc, argv, rule, why);
 }
 
-static void	testRules(void)
+static void testRules(void)
 {
-	QuotaRule	rule;
-	QuotaRule	again;
-	const char	*why;
-	char		text[1024];
+	QuotaRule   rule;
+	QuotaRule   again;
+	const char *why;
+	char	    text[1024];
 
 	memset(&rule, 0, sizeof rule);
 	CHECK(parse("cam quota/20 src ipn:7.* dst ipn:20-29.* prev ipn:30.0 \
-hold 10M stall", &rule, &why) == 0, "full rule");
+hold 10M stall",
+			      &rule, &why) == 0,
+			"full rule");
 	CHECK(strcmp(rule.name, "cam") == 0, "name");
 	CHECK(strcmp(rule.duct, "20") == 0, "duct without prefix");
 	CHECK(strcmp(rule.src, "ipn:7.*") == 0, "src");
@@ -222,8 +225,8 @@ hold 10M stall", &rule, &why) == 0, "full rule");
 
 	quotaFormatRule(&rule, text, sizeof text);
 	memset(&again, 0, sizeof again);
-	CHECK(parse(text, &again, &why) == 0
-			&& memcmp(&rule, &again, sizeof rule) == 0,
+	CHECK(parse(text, &again, &why) == 0 &&
+					memcmp(&rule, &again, sizeof rule) == 0,
 			"format and parse again");
 
 	memset(&rule, 0, sizeof rule);
@@ -234,7 +237,7 @@ hold 10M stall", &rule, &why) == 0, "full rule");
 			"hold defaults to drop");
 	CHECK(rule.src[0] == '\0', "no src");
 
-	/*	A change keeps quotas and serial.			*/
+	/* A change keeps quotas and serial. */
 
 	rule.quotaCount = 1;
 	rule.quotas[0].kind = QuotaBytes;
@@ -242,8 +245,9 @@ hold 10M stall", &rule, &why) == 0, "full rule");
 	rule.quotas[0].periodS = 1;
 	rule.serial = 77;
 	CHECK(parse("all quota/9 src ipn:1.*", &rule, &why) == 0, "change");
-	CHECK(rule.quotaCount == 1 && rule.quotas[0].count == 5
-			&& rule.serial == 77, "change keeps quotas");
+	CHECK(rule.quotaCount == 1 && rule.quotas[0].count == 5 &&
+					rule.serial == 77,
+			"change keeps quotas");
 	CHECK(!rule.hasHold && strcmp(rule.duct, "9") == 0,
 			"change replaces fields");
 	CHECK(quotaFindSpec(&rule, QuotaBytes, 1) == 0, "find quota");
@@ -255,8 +259,8 @@ hold 10M stall", &rule, &why) == 0, "full rule");
 	CHECK(parse("cam quota/", &rule, &why) < 0, "empty duct");
 	CHECK(parse("cam", &rule, &why) < 0, "no duct");
 	CHECK(parse("c:am quota/1", &rule, &why) < 0, "bad name");
-	CHECK(parse("abcdefghijklmnopqrstuvwxyz0123456 quota/1", &rule, &why)
-			< 0, "name too long");
+	CHECK(parse("abcdefghijklmnopqrstuvwxyz0123456 quota/1", &rule, &why) < 0,
+			"name too long");
 	CHECK(parse("cam quota/1 src ipn:1.* src ipn:2.*", &rule, &why) < 0,
 			"src twice");
 	CHECK(parse("cam quota/1 src", &rule, &why) < 0, "missing value");
@@ -271,14 +275,14 @@ hold 10M stall", &rule, &why) == 0, "full rule");
 	CHECK(rule.name[0] == '\0', "failed parse leaves rule alone");
 }
 
-/*	*	*	Buckets	*	*	*	*	*	*/
+/* Buckets */
 
-static void	testBuckets(void)
+static void testBuckets(void)
 {
-	QuotaBucket	b;
-	int		i;
+	QuotaBucket b;
+	int	    i;
 
-	/*	1000 bytes per second, burst 1000.			*/
+	/* 1000 bytes per second, burst 1000. */
 
 	quotaBucketInit(&b, 1000, 1000, 5000);
 	CHECK(quotaBucketFits(&b, 1000), "starts full");
@@ -291,7 +295,7 @@ static void	testBuckets(void)
 	quotaBucketRefill(&b, 99999);
 	CHECK(b.level == 1000 && b.frac == 0, "capped at capacity");
 
-	/*	A clock that went backwards accrues nothing.		*/
+	/* A clock that went backwards accrues nothing. */
 
 	quotaBucketCharge(&b, 1000);
 	quotaBucketRefill(&b, 1000);
@@ -299,8 +303,10 @@ static void	testBuckets(void)
 	quotaBucketRefill(&b, 1010);
 	CHECK(b.level == 10, "accrues from the new stamp");
 
-	/*	Fractions accumulate exactly: 1 token per 3 s, refilled
-	 *	every millisecond.					*/
+	/*
+	 * Fractions accumulate exactly: 1 token per 3 s, refilled
+	 * every millisecond.
+	 */
 
 	quotaBucketInit(&b, 1, 3000, 0);
 	quotaBucketCharge(&b, 1);
@@ -314,7 +320,7 @@ static void	testBuckets(void)
 	quotaBucketRefill(&b, 3000);
 	CHECK(b.level == 1, "exactly one token after 3 s");
 
-	/*	Oversize: passes once full, then debt.			*/
+	/* Oversize: passes once full, then debt. */
 
 	quotaBucketInit(&b, 1000, 1000, 0);
 	CHECK(quotaBucketFits(&b, 5000), "oversize passes when full");
@@ -329,15 +335,16 @@ static void	testBuckets(void)
 	quotaBucketRefill(&b, 4500);
 	CHECK(!quotaBucketFits(&b, 5000), "oversize waits until full");
 
-	/*	Large: 1000G per 366 d, and a long outage.		*/
+	/* Large: 1000G per 366 d, and a long outage. */
 
 	quotaBucketInit(&b, QUOTA_MAX_COUNT,
 			(uint64_t) QUOTA_MAX_PERIOD_S * 1000, 0);
 	quotaBucketCharge(&b, QUOTA_MAX_COUNT);
 	quotaBucketRefill(&b, (uint64_t) QUOTA_MAX_PERIOD_S * 500);
 	CHECK(b.level == (int64_t) (QUOTA_MAX_COUNT / 2), "half a year");
-	CHECK(quotaBucketWaitMs(&b, QUOTA_MAX_COUNT)
-			== (uint64_t) QUOTA_MAX_PERIOD_S * 500, "wait half");
+	CHECK(quotaBucketWaitMs(&b, QUOTA_MAX_COUNT) ==
+					(uint64_t) QUOTA_MAX_PERIOD_S * 500,
+			"wait half");
 	quotaBucketRefill(&b, UINT64_MAX / 2);
 	CHECK(b.level == (int64_t) QUOTA_MAX_COUNT, "huge gap: full");
 
@@ -347,7 +354,7 @@ static void	testBuckets(void)
 	quotaBucketRefill(&b, UINT64_MAX);
 	CHECK(b.level < 0, "deep debt refills partly");
 
-	/*	Resize keeps the level, clipped.			*/
+	/* Resize keeps the level, clipped. */
 
 	quotaBucketInit(&b, 1000, 1000, 0);
 	quotaBucketCharge(&b, 200);
@@ -362,14 +369,14 @@ static void	testBuckets(void)
 	CHECK(b.frac == 1000 && b.periodMs == 2000, "fraction rescaled");
 }
 
-/*	*	*	State file	*	*	*	*	*/
+/* State file */
 
-static void	testState(void)
+static void testState(void)
 {
-	QuotaStateLine	in;
-	QuotaStateLine	out;
-	char		buf[1100];
-	char		longLine[2000];
+	QuotaStateLine in;
+	QuotaStateLine out;
+	char	       buf[1100];
+	char	       longLine[2000];
 
 	memset(&in, 0, sizeof in);
 	in.type = QuotaLineHeader;
@@ -378,8 +385,9 @@ static void	testState(void)
 	in.infoServed = 42;
 	CHECK(quotaFormatStateLine(&in, buf, sizeof buf) > 0, "fmt header");
 	buf[strcspn(buf, "\n")] = '\0';
-	CHECK(quotaParseStateLine(buf, &out) == 0
-			&& memcmp(&in, &out, sizeof in) == 0, "header round");
+	CHECK(quotaParseStateLine(buf, &out) == 0 &&
+					memcmp(&in, &out, sizeof in) == 0,
+			"header round");
 
 	memset(&in, 0, sizeof in);
 	in.type = QuotaLineBucket;
@@ -390,8 +398,9 @@ static void	testState(void)
 	in.frac = 999;
 	CHECK(quotaFormatStateLine(&in, buf, sizeof buf) > 0, "fmt bucket");
 	buf[strcspn(buf, "\n")] = '\0';
-	CHECK(quotaParseStateLine(buf, &out) == 0
-			&& memcmp(&in, &out, sizeof in) == 0, "bucket round");
+	CHECK(quotaParseStateLine(buf, &out) == 0 &&
+					memcmp(&in, &out, sizeof in) == 0,
+			"bucket round");
 
 	memset(&in, 0, sizeof in);
 	in.type = QuotaLineCounters;
@@ -406,24 +415,28 @@ static void	testState(void)
 	in.counters.stalledMs = 8;
 	CHECK(quotaFormatStateLine(&in, buf, sizeof buf) > 0, "fmt counters");
 	buf[strcspn(buf, "\n")] = '\0';
-	CHECK(quotaParseStateLine(buf, &out) == 0
-			&& memcmp(&in, &out, sizeof in) == 0, "counters round");
+	CHECK(quotaParseStateLine(buf, &out) == 0 &&
+					memcmp(&in, &out, sizeof in) == 0,
+			"counters round");
 
-	CHECK(quotaParseStateLine("", &out) == 0
-			&& out.type == QuotaLineOther, "empty line");
-	CHECK(quotaParseStateLine("x future line", &out) == 0
-			&& out.type == QuotaLineOther, "unknown line");
+	CHECK(quotaParseStateLine("", &out) == 0 && out.type == QuotaLineOther,
+			"empty line");
+	CHECK(quotaParseStateLine("x future line", &out) == 0 &&
+					out.type == QuotaLineOther,
+			"unknown line");
 	CHECK(quotaParseStateLine("quota-state 2 d 1 1", &out) < 0,
 			"other version");
-	CHECK(quotaParseStateLine("b cam bytes 0 1 0", &out) < 0,
-			"zero period");
+	CHECK(quotaParseStateLine("b cam bytes 0 1 0", &out) < 0, "zero period");
 	CHECK(quotaParseStateLine("b cam bytes 1 1", &out) < 0, "short");
 	CHECK(quotaParseStateLine("b cam litres 1 1 0", &out) < 0, "kind");
 	CHECK(quotaParseStateLine("b c:m bytes 1 1 0", &out) < 0, "name");
-	CHECK(quotaParseStateLine("b cam bytes 1 99999999999999999999 0",
-			&out) < 0, "level overflow");
+	CHECK(quotaParseStateLine("b cam bytes 1 99999999999999999999 0", &out) <
+					0,
+			"level overflow");
 	CHECK(quotaParseStateLine("b cam bytes 1 -9223372036854775808 0",
-			&out) == 0 && out.level == INT64_MIN, "level minimum");
+			      &out) == 0 &&
+					out.level == INT64_MIN,
+			"level minimum");
 	CHECK(quotaParseStateLine("c cam 1 2 3 4 5 6 7", &out) < 0,
 			"counters short");
 	CHECK(quotaParseStateLine("c cam 1 2 3 4 5 6 7 8 9", &out) < 0,
@@ -432,12 +445,13 @@ static void	testState(void)
 	longLine[sizeof longLine - 1] = '\0';
 	CHECK(quotaParseStateLine(longLine, &out) < 0, "long known line");
 	longLine[0] = 'z';
-	CHECK(quotaParseStateLine(longLine, &out) == 0
-			&& out.type == QuotaLineOther, "long unknown line");
+	CHECK(quotaParseStateLine(longLine, &out) == 0 &&
+					out.type == QuotaLineOther,
+			"long unknown line");
 	CHECK(quotaFormatStateLine(&in, buf, 10) < 0, "buffer too small");
 }
 
-int	main(void)
+int main(void)
 {
 	testNumbers();
 	testPatterns();

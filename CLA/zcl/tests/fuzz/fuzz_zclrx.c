@@ -1,55 +1,54 @@
 /*
-	fuzz_zclrx.c:	libFuzzer target for the zcl receive side.
-
-	The input is a script of operations on one receiver:
-
-	  0 len:2 bytes		a raw carrier, as received
-	  1 ms:1		let time pass (ms * 50) and tick
-	  2 flags stream chunk seq len:2 bytes
-				a carrier with a valid header and CRC
-				around arbitrary zstd data
-	  3 ctl len:1 bytes	compress 'bytes' as a bundle with a real
-				encoder and cut a carrier; ctl bit 0 ends
-				the chunk, bit 1 loses the carrier, bit 2
-				holds it back to arrive after the next one
-
-	so the fuzzer reaches the decoder both with garbage and with
-	streams that are valid but lost, reordered or duplicated.
-									*/
-
-#include "zclcodec.h"
+ * fuzz_zclrx.c: libFuzzer target for the zcl receive side.
+ *
+ * The input is a script of operations on one receiver:
+ *
+ * 0 len:2 bytes         a raw carrier, as received
+ * 1 ms:1                let time pass (ms * 50) and tick
+ * 2 flags stream chunk seq len:2 bytes
+ * a carrier with a valid header and CRC
+ * around arbitrary zstd data
+ * 3 ctl len:1 bytes     compress 'bytes' as a bundle with a real
+ * encoder and cut a carrier; ctl bit 0 ends
+ * the chunk, bit 1 loses the carrier, bit 2
+ * holds it back to arrive after the next one
+ *
+ * so the fuzzer reaches the decoder both with garbage and with
+ * streams that are valid but lost, reordered or duplicated.
+ */
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "zclcodec.h"
 
-#define MAX_BUNDLE	4096
+#define MAX_BUNDLE 4096
 
-static int	emit(void *ctx, const unsigned char *bundle, size_t len)
+static int emit(void *ctx, const unsigned char *bundle, size_t len)
 {
 	(void) ctx;
 	(void) bundle;
 
 	if (len == 0 || len > MAX_BUNDLE)
 	{
-		abort();		/*	Limit not enforced.	*/
+		abort(); /* Limit not enforced. */
 	}
 
 	return 0;
 }
 
-int	LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
+int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 {
-	ZclRxLimits	lim;
-	ZclRx		*rx;
-	ZclEnc		enc;
-	unsigned char	*held = NULL;
-	size_t		heldLen = 0;
-	unsigned char	*carrier;
-	size_t		carrierLen;
-	unsigned char	buf[ZCL_HDR_LEN + 65536];
-	uint64_t	now = 0;
-	size_t		len;
+	ZclRxLimits    lim;
+	ZclRx	      *rx;
+	ZclEnc	       enc;
+	unsigned char *held = NULL;
+	size_t	       heldLen = 0;
+	unsigned char *carrier;
+	size_t	       carrierLen;
+	unsigned char  buf[ZCL_HDR_LEN + 65536];
+	uint64_t       now = 0;
+	size_t	       len;
 
 	zclRxDefaults(&lim);
 	lim.maxBundle = MAX_BUNDLE;
@@ -67,7 +66,7 @@ int	LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 
 	while (size > 0)
 	{
-		unsigned char	op = data[0] % 4;
+		unsigned char op = data[0] % 4;
 
 		data++;
 		size--;
@@ -108,7 +107,7 @@ int	LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 
 		case 2:
 		{
-			ZclHeader	h;
+			ZclHeader h;
 
 			if (size < 6)
 			{
@@ -139,7 +138,7 @@ int	LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 
 		case 3:
 		{
-			unsigned char	ctl;
+			unsigned char ctl;
 
 			if (size < 2)
 			{
@@ -170,13 +169,13 @@ int	LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 
 			if (ctl & 2)
 			{
-				free(carrier);		/*	Lost.	*/
+				free(carrier); /* Lost. */
 				break;
 			}
 
 			if (ctl & 4 && held == NULL)
 			{
-				held = carrier;		/*	Late.	*/
+				held = carrier; /* Late. */
 				heldLen = carrierLen;
 				break;
 			}

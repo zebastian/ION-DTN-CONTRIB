@@ -1,10 +1,10 @@
 /*
-	quiccla.h:	common definitions for the QUIC convergence layer
-			adapter (ngtcp2 + GnuTLS).
-
-	Bundles are carried as XFER_SEGMENT messages on QUIC streams
-	(reliable) or, with -u, as QUIC datagrams (unreliable).
-								*/
+ * quiccla.h: common definitions for the QUIC convergence layer
+ * adapter (ngtcp2 + GnuTLS).
+ *
+ * Bundles are carried as XFER_SEGMENT messages on QUIC streams
+ * (reliable) or, with -u, as QUIC datagrams (unreliable).
+ */
 
 #ifndef QUICCLA_H
 #define QUICCLA_H
@@ -16,18 +16,22 @@
 extern "C" {
 #endif
 
-#define QUIC_DEFAULT_PORT     4560	   /* draft-caini-dtn-quiccl.	*/
-#define QUIC_ALPN	      "quicclav1"  /* ALPN protocol id (QUICCLv1).*/
-#define QUICCLA_BUFSZ	      (256 * 1024) /* Max bundle handled.	*/
-#define QUIC_LEN_PREFIX	      4		   /* uint32 BE per bundle.*/
+#define QUIC_DEFAULT_PORT     4560	   /* draft-caini-dtn-quiccl. */
+#define QUIC_ALPN	      "quicclav1"  /* ALPN protocol id (QUICCLv1). */
+#define QUICCLA_BUFSZ	      (256 * 1024) /* Max bundle handled. */
+#define QUIC_LEN_PREFIX	      4		   /* uint32 BE per bundle. */
 #define QUIC_DEFAULT_IDLE_SEC 30
 
-/*	Each failed dial to a node doubles the wait before the next one, up
- *	to this cap (seconds), as RFC 9174 4.1 has TCPCLv4 do.		*/
+/*
+ * Each failed dial to a node doubles the wait before the next one, up
+ * to this cap (seconds), as RFC 9174 4.1 has TCPCLv4 do.
+ */
 #define QUIC_MAX_RECONNECT    60
 
-/*	The longest a sender waits before taking a bundle again after one
- *	found no session (seconds).					*/
+/*
+ * The longest a sender waits before taking a bundle again after one
+ * found no session (seconds).
+ */
 #define QUIC_RETRY_MAX_SEC    5
 
 #define QUIC_MAX_HOST_LEN     256
@@ -43,16 +47,16 @@ typedef struct
 {
 	char host[QUIC_MAX_HOST_LEN];
 	int  port;
-	char certFile[QUIC_MAX_PATH_LEN]; /* server cert (PEM).	*/
-	char keyFile[QUIC_MAX_PATH_LEN];  /* server key (PEM).	*/
-	char caFile[QUIC_MAX_PATH_LEN];	  /* trust anchors (PEM).	*/
-	int  noVerify;			  /* client: skip verify.	*/
+	char certFile[QUIC_MAX_PATH_LEN]; /* server cert (PEM). */
+	char keyFile[QUIC_MAX_PATH_LEN];  /* server key (PEM). */
+	char caFile[QUIC_MAX_PATH_LEN];	  /* trust anchors (PEM). */
+	int  noVerify;			  /* client: skip verify. */
 	char alpn[QUIC_MAX_ALPN_LEN];
 	int  idleSec;
-	int  unreliable;		  /* use QUIC datagrams, not streams.	*/
-	int  segmentMru; /* advertised Segment MRU; 0 = default.	*/
-	int  rcvBufSize; /* SO_RCVBUF, bytes; 0 = OS default.		*/
-	int  sndBufSize; /* SO_SNDBUF, bytes; 0 = OS default.		*/
+	int  unreliable;		  /* use QUIC datagrams, not streams. */
+	int  segmentMru; /* advertised Segment MRU; 0 = default. */
+	int  rcvBufSize; /* SO_RCVBUF, bytes; 0 = OS default. */
+	int  sndBufSize; /* SO_SNDBUF, bytes; 0 = OS default. */
 } QuicClaConfig;
 
 /*

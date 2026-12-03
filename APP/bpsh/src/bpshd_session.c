@@ -14,16 +14,19 @@
  * command has exited and flushed.)
  */
 
-#include "platform.h"		/*	First: ION's feature-test macros.	*/
+// clang-format off
+#include "platform.h" /* First: ION's feature-test macros. */
+// clang-format on
+
+#include "bpshd_session.h"
 #include <bp.h>
+#include <fcntl.h>
+#include <grp.h>
 #include <sys/select.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
-#include <fcntl.h>
-#include <grp.h>
 #include "bpsh_proto.h"
-#include "bpshd_session.h"
 #include "contribnum.h"
 
 #ifndef PATH_MAX
@@ -34,49 +37,56 @@
 #define LOGIN_NAME_MAX 256
 #endif
 
-#define BPSHD_OUTPUT_LIMIT  (16 * 1024 * 1024)
-#define BPSHD_READ_CHUNK    (16 * 1024)
-/*	Cap on a single output bundle's payload, so one bundle always fits
- *	the outbound ZCO budget (which the attendant blocks against).	*/
-#define BPSHD_MAX_PAYLOAD   (16 * 1024)
-/*	Default wall-clock limit for a single command before it (and its
- *	shell) is killed; overridable via env BPSHD_CMD_TIMEOUT (seconds,
- *	0 disables).							*/
+#define BPSHD_OUTPUT_LIMIT   (16 * 1024 * 1024)
+#define BPSHD_READ_CHUNK     (16 * 1024)
+/*
+ * Cap on a single output bundle's payload, so one bundle always fits
+ * the outbound ZCO budget (which the attendant blocks against).
+ */
+#define BPSHD_MAX_PAYLOAD    (16 * 1024)
+/*
+ * Default wall-clock limit for a single command before it (and its
+ * shell) is killed; overridable via env BPSHD_CMD_TIMEOUT (seconds,
+ * 0 disables).
+ */
 #define BPSHD_CMD_TIMEOUT_MS (300 * 1000)
-/*	Default idle limit: a session with no command activity for this long
- *	is reaped.  Overridable via env BPSHD_IDLE_TIMEOUT (seconds, 0
- *	disables).							*/
+/*
+ * Default idle limit: a session with no command activity for this long
+ * is reaped.  Overridable via env BPSHD_IDLE_TIMEOUT (seconds, 0
+ * disables).
+ */
 #define BPSHD_IDLE_TIMEOUT_S (24 * 60 * 60)
 
 struct BpshSession
 {
-	BpSAP sap;	    /* endpoint replies are sent on		*/
+	BpSAP sap; /* endpoint replies are sent on */
 	char *sourceEid;
 	uvast sessionId;
 
 	pid_t shellPid;
-	int   stdinFd;	    /* parent writes commands here  (child fd 0)	*/
-	int   stdoutFd;	    /* parent reads child stdout    (child fd 1)	*/
-	int   stderrFd;	    /* parent reads child stderr    (child fd 2)	*/
-	int   userStdinFd;  /* parent writes user stdin   -> child fd 3	*/
-	int   ctlFd;	    /* parent reads exit codes from  child fd 4	*/
-	int   userStdinReq; /* client requested stdin forwarding (INIT)	*/
+	int   stdinFd;	     /* parent writes commands here  (child fd 0) */
+	int   stdoutFd;	     /* parent reads child stdout    (child fd 1) */
+	int   stderrFd;	     /* parent reads child stderr    (child fd 2) */
+	int   userStdinFd;   /* parent writes user stdin   -> child fd 3 */
+	int   ctlFd;	     /* parent reads exit codes from  child fd 4 */
+	int   userStdinReq;  /* client requested stdin forwarding (INIT) */
 
-	uvast replySeq;	    /* per-session monotonic outbound seq		*/
-	int   shellAlive;
-	time_t lastActivity; /* wall-clock time of last command; for reaper	*/
+	uvast  replySeq;     /* per-session monotonic outbound seq */
+	int    shellAlive;
+	time_t lastActivity; /* wall-clock time of last command; for reaper */
 };
 
-/*	Optional unprivileged identity each shell drops to before exec
- *	(configured via bpshSessionSetRunAs / bpshd's -u option).	*/
+/*
+ * Optional unprivileged identity each shell drops to before exec
+ * (configured via bpshSessionSetRunAs / bpshd's -u option).
+ */
 static int   runAsSet = 0;
 static uid_t runAsUid;
 static gid_t runAsGid;
 static char  runAsName[LOGIN_NAME_MAX + 1];
 static char  runAsHome[PATH_MAX];
 
-void bpshSessionSetRunAs(uid_t uid, gid_t gid, const char *name,
-		const char *home)
+void bpshSessionSetRunAs(uid_t uid, gid_t gid, const char *name, const char *home)
 {
 	runAsUid = uid;
 	runAsGid = gid;
@@ -93,10 +103,12 @@ void bpshSessionSetRunAs(uid_t uid, gid_t gid, const char *name,
 	runAsSet = 1;
 }
 
-/*	Child-side privilege drop: set supplementary groups, gid, then uid
- *	(gid before uid, since dropping uid first would forfeit the
- *	privilege needed to change gid).  Returns 0, or -1 if any step
- *	fails -- in which case the caller must not exec.		*/
+/*
+ * Child-side privilege drop: set supplementary groups, gid, then uid
+ * (gid before uid, since dropping uid first would forfeit the
+ * privilege needed to change gid).  Returns 0, or -1 if any step
+ * fails -- in which case the caller must not exec.
+ */
 static int dropPrivileges(void)
 {
 	if (!runAsSet)
@@ -104,8 +116,8 @@ static int dropPrivileges(void)
 		return 0;
 	}
 
-	if (initgroups(runAsName, runAsGid) < 0 || setgid(runAsGid) < 0
-			|| setuid(runAsUid) < 0)
+	if (initgroups(runAsName, runAsGid) < 0 || setgid(runAsGid) < 0 ||
+			setuid(runAsUid) < 0)
 	{
 		return -1;
 	}
@@ -174,24 +186,25 @@ BpshSession *bpshSessionOpen(BpSAP sap, const char *sourceEid, uvast sessionId,
 
 	if (pid == 0)
 	{
-		/*	Child: wire pipes to fd 0/1/2, the user-stdin pipe to
-		 *	fd 3 (read via "<&3"), and the control pipe to fd 4
-		 *	(exit codes written via ">&4").  Not interactive: we
-		 *	drive it by writing commands plus an rc printf.
+		/*
+		 * Child: wire pipes to fd 0/1/2, the user-stdin pipe to
+		 * fd 3 (read via "<&3"), and the control pipe to fd 4
+		 * (exit codes written via ">&4").  Not interactive: we
+		 * drive it by writing commands plus an rc printf.
 		 *
-		 *	A pipe made while fds 3 and 4 were free sits on them,
-		 *	so wiring one end there could overwrite another end
-		 *	not yet wired, and closing the pipes after would close
-		 *	what was wired.  So each end to wire moves above fd 4
-		 *	first; then every pipe end that is still above fd 4
-		 *	goes, while those at or below were all replaced.	*/
-		int	wire[5] = { inPipe[0], outPipe[1], errPipe[1],
-				dataPipe[0], ctlPipe[1] };
-		int	ends[10] = { inPipe[0], inPipe[1], outPipe[0],
-				outPipe[1], errPipe[0], errPipe[1],
-				dataPipe[0], dataPipe[1], ctlPipe[0],
-				ctlPipe[1] };
-		int	i;
+		 * A pipe made while fds 3 and 4 were free sits on them,
+		 * so wiring one end there could overwrite another end
+		 * not yet wired, and closing the pipes after would close
+		 * what was wired.  So each end to wire moves above fd 4
+		 * first; then every pipe end that is still above fd 4
+		 * goes, while those at or below were all replaced.
+		 */
+		int wire[5] = { inPipe[0], outPipe[1], errPipe[1], dataPipe[0],
+			ctlPipe[1] };
+		int ends[10] = { inPipe[0], inPipe[1], outPipe[0], outPipe[1],
+			errPipe[0], errPipe[1], dataPipe[0], dataPipe[1],
+			ctlPipe[0], ctlPipe[1] };
+		int i;
 
 		for (i = 0; i < 5; i++)
 		{
@@ -223,13 +236,17 @@ BpshSession *bpshSessionOpen(BpSAP sap, const char *sourceEid, uvast sessionId,
 			close(wire[i]);
 		}
 
-		/*	Lead our own process group so a later kill(-pgid)
-		 *	tears down the shell and whatever command it's
-		 *	running together (used to abort a stalled command
-		 *	when the client reconnects).			*/
+		/*
+		 * Lead our own process group so a later kill(-pgid)
+		 * tears down the shell and whatever command it's
+		 * running together (used to abort a stalled command
+		 * when the client reconnects).
+		 */
 		setpgid(0, 0);
-		/*	Drop to the configured unprivileged user, if any,
-		 *	before handing control to the shell.		*/
+		/*
+		 * Drop to the configured unprivileged user, if any,
+		 * before handing control to the shell.
+		 */
 		if (dropPrivileges() < 0)
 		{
 			_exit(127);
@@ -239,16 +256,18 @@ BpshSession *bpshSessionOpen(BpSAP sap, const char *sourceEid, uvast sessionId,
 		_exit(127);
 	}
 
-	/*	Parent: keep the ends we'll use, close the rest.	*/
+	/* Parent: keep the ends we'll use, close the rest. */
 	close(inPipe[0]);
 	close(outPipe[1]);
 	close(errPipe[1]);
 	close(dataPipe[0]);
 	close(ctlPipe[1]);
 
-	/*	If client did not request stdin forwarding, close our
-	 *	write end so the child sees EOF on fd 3 immediately
-	 *	(prevents stdin-reading commands from hanging in REPL).	*/
+	/*
+	 * If client did not request stdin forwarding, close our
+	 * write end so the child sees EOF on fd 3 immediately
+	 * (prevents stdin-reading commands from hanging in REPL).
+	 */
 	if (!wantStdin)
 	{
 		close(dataPipe[1]);
@@ -292,8 +311,10 @@ BpshSession *bpshSessionOpen(BpSAP sap, const char *sourceEid, uvast sessionId,
 		return NULL;
 	}
 
-	/*	Read stdout/stderr non-blocking so we can drain them to
-	 *	empty once the command's rc arrives on the control pipe.	*/
+	/*
+	 * Read stdout/stderr non-blocking so we can drain them to
+	 * empty once the command's rc arrives on the control pipe.
+	 */
 	oK(fcntl(outPipe[0], F_SETFL, O_NONBLOCK));
 	oK(fcntl(errPipe[0], F_SETFL, O_NONBLOCK));
 
@@ -355,7 +376,7 @@ void bpshSessionClose(BpshSession *s)
 	if (s->shellPid > 0)
 	{
 		kill(s->shellPid, SIGTERM);
-		/*	Brief wait, then SIGKILL if still alive.	*/
+		/* Brief wait, then SIGKILL if still alive. */
 		for (i = 0; i < 50; i++)
 		{
 			if (waitpid(s->shellPid, &status, WNOHANG) != 0)
@@ -381,10 +402,12 @@ void bpshSessionSendCwd(BpshSession *s)
 	char	path[PATH_MAX];
 	ssize_t n;
 
-	/*	The shell process's cwd reflects any "cd" it has run.  Read
-	 *	it via /proc (Linux: .../cwd; Solaris: .../path/cwd).  If
-	 *	neither is available, silently skip -- the client just
-	 *	won't show a path.					*/
+	/*
+	 * The shell process's cwd reflects any "cd" it has run.  Read
+	 * it via /proc (Linux: .../cwd; Solaris: .../path/cwd).  If
+	 * neither is available, silently skip -- the client just
+	 * won't show a path.
+	 */
 	isprintf(proc, sizeof proc, "/proc/%d/cwd", (int) s->shellPid);
 	n = readlink(proc, path, sizeof path - 1);
 	if (n < 0)
@@ -404,8 +427,10 @@ void bpshSessionSendCwd(BpshSession *s)
 			s->replySeq++, (unsigned char *) path, (size_t) n);
 }
 
-/*	writeAll: write the full buffer or fail.  Returns 0 on success,
- *	-1 on error (including EPIPE if the shell died).		*/
+/*
+ * writeAll: write the full buffer or fail.  Returns 0 on success,
+ * -1 on error (including EPIPE if the shell died).
+ */
 static int writeAll(int fd, const char *buf, size_t len)
 {
 	while (len > 0)
@@ -428,7 +453,7 @@ static int writeAll(int fd, const char *buf, size_t len)
 	return 0;
 }
 
-/*	Monotonic clock, milliseconds, for the command timeout.	*/
+/* Monotonic clock, milliseconds, for the command timeout. */
 static long monoMs(void)
 {
 	struct timespec ts;
@@ -437,11 +462,13 @@ static long monoMs(void)
 	return (long) (ts.tv_sec * 1000 + ts.tv_nsec / 1000000);
 }
 
-/*	While a command is running we still need to service incoming
- *	bundles -- STDIN_CHUNK / STDIN_EOF for this session are handled
- *	inline (written to / closed on userStdinFd); anything else is
- *	handed to the daemon's defer callback for replay once the command
- *	returns.							*/
+/*
+ * While a command is running we still need to service incoming
+ * bundles -- STDIN_CHUNK / STDIN_EOF for this session are handled
+ * inline (written to / closed on userStdinFd); anything else is
+ * handed to the daemon's defer callback for replay once the command
+ * returns.
+ */
 static int pollIncoming(BpshSession *s, const int *running, BpshDeferFn defer,
 		void *ctx)
 {
@@ -470,10 +497,12 @@ static int pollIncoming(BpshSession *s, const int *running, BpshDeferFn defer,
 			continue;
 		}
 
-		/*	Inline handling for stdin frames belonging to this
-		 *	session.					*/
-		if (frame.sessionId == s->sessionId
-				&& strcmp(srcEid, s->sourceEid) == 0)
+		/*
+		 * Inline handling for stdin frames belonging to this
+		 * session.
+		 */
+		if (frame.sessionId == s->sessionId &&
+				strcmp(srcEid, s->sourceEid) == 0)
 		{
 			if (frame.msgType == BpshMsgStdinChunk)
 			{
@@ -481,8 +510,7 @@ static int pollIncoming(BpshSession *s, const int *running, BpshDeferFn defer,
 				{
 					if (writeAll(s->userStdinFd,
 							    (const char *) frame.payload,
-							    frame.payloadLen)
-							< 0)
+							    frame.payloadLen) < 0)
 					{
 						closeFd(&s->userStdinFd);
 					}
@@ -500,19 +528,21 @@ static int pollIncoming(BpshSession *s, const int *running, BpshDeferFn defer,
 			}
 		}
 
-		/*	A fresh INIT from the same client while a command is
-		 *	still running here means the client is reconnecting --
-		 *	typically to recover from a stalled command.  Kill the
-		 *	shell's process group so this runCommand unwinds; the
-		 *	INIT, deferred below, then replaces the session.	*/
-		if (frame.msgType == BpshMsgInit
-				&& strcmp(srcEid, s->sourceEid) == 0
-				&& s->shellPid > 0)
+		/*
+		 * A fresh INIT from the same client while a command is
+		 * still running here means the client is reconnecting --
+		 * typically to recover from a stalled command.  Kill the
+		 * shell's process group so this runCommand unwinds; the
+		 * INIT, deferred below, then replaces the session.
+		 */
+		if (frame.msgType == BpshMsgInit &&
+				strcmp(srcEid, s->sourceEid) == 0 &&
+				s->shellPid > 0)
 		{
 			kill(-s->shellPid, SIGKILL);
 		}
 
-		/*	Anything else is the daemon's to route.		*/
+		/* Anything else is the daemon's to route. */
 		if (defer != NULL)
 		{
 			defer(ctx, bytes, bytesLen, srcEid);
@@ -524,11 +554,13 @@ static int pollIncoming(BpshSession *s, const int *running, BpshDeferFn defer,
 	return -1;
 }
 
-/*	Send buf[0..len) to the client as one or more frames of the given
- *	type, each no larger than BPSHD_MAX_PAYLOAD.  The sequence number
- *	is advanced only after a frame is actually sent, so a failed send
- *	never leaves a gap that would stall the client's in-order reorder
- *	buffer.  Returns 0 if all bytes were sent, -1 otherwise.	*/
+/*
+ * Send buf[0..len) to the client as one or more frames of the given
+ * type, each no larger than BPSHD_MAX_PAYLOAD.  The sequence number
+ * is advanced only after a frame is actually sent, so a failed send
+ * never leaves a gap that would stall the client's in-order reorder
+ * buffer.  Returns 0 if all bytes were sent, -1 otherwise.
+ */
 static int sendStream(BpshSession *s, BpshMsgType type, unsigned char *buf,
 		size_t len)
 {
@@ -544,8 +576,7 @@ static int sendStream(BpshSession *s, BpshMsgType type, unsigned char *buf,
 		}
 
 		if (bpsh_send_bytes(s->sap, s->sourceEid, type, s->sessionId,
-				    s->replySeq, buf + off, n)
-				< 0)
+				    s->replySeq, buf + off, n) < 0)
 		{
 			return -1;
 		}
@@ -557,11 +588,13 @@ static int sendStream(BpshSession *s, BpshMsgType type, unsigned char *buf,
 	return 0;
 }
 
-/*	Read all currently-available bytes from a non-blocking fd and
- *	stream them to the client.  Called once a command's rc has arrived
- *	to flush whatever output is still buffered in the pipe -- the
- *	command has exited, so the pipe holds exactly the remaining output
- *	and nothing more.  Returns 0, or -1 on send error.		*/
+/*
+ * Read all currently-available bytes from a non-blocking fd and
+ * stream them to the client.  Called once a command's rc has arrived
+ * to flush whatever output is still buffered in the pipe -- the
+ * command has exited, so the pipe holds exactly the remaining output
+ * and nothing more.  Returns 0, or -1 on send error.
+ */
 static int drainStream(BpshSession *s, int fd, BpshMsgType type)
 {
 	unsigned char chunk[BPSHD_READ_CHUNK];
@@ -578,8 +611,10 @@ static int drainStream(BpshSession *s, int fd, BpshMsgType type)
 	return 0;
 }
 
-/*	Per-command wall-clock timeout in ms (0 = disabled).  Read once
- *	from BPSHD_CMD_TIMEOUT (seconds), else the compiled-in default.	*/
+/*
+ * Per-command wall-clock timeout in ms (0 = disabled).  Read once
+ * from BPSHD_CMD_TIMEOUT (seconds), else the compiled-in default.
+ */
 static long cmdTimeoutMs(void)
 {
 	static int  inited = 0;
@@ -591,12 +626,14 @@ static long cmdTimeoutMs(void)
 
 		if (e != NULL)
 		{
-			long	s;
+			long s;
 
-			/*	0 or negative disables; text that is not a
-			 *	number leaves the default.		*/
-			if (contribParseLong(e, LONG_MIN / 1000, LONG_MAX / 1000,
-					&s) == 0)
+			/*
+			 * 0 or negative disables; text that is not a
+			 * number leaves the default.
+			 */
+			if (contribParseLong(e, LONG_MIN / 1000,
+					    LONG_MAX / 1000, &s) == 0)
 			{
 				ms = s * 1000;
 			}
@@ -608,8 +645,10 @@ static long cmdTimeoutMs(void)
 	return ms;
 }
 
-/*	Idle-session limit in seconds (0 = disabled).  Read once from
- *	BPSHD_IDLE_TIMEOUT, else the compiled-in default.		*/
+/*
+ * Idle-session limit in seconds (0 = disabled).  Read once from
+ * BPSHD_IDLE_TIMEOUT, else the compiled-in default.
+ */
 static long idleTimeoutSecs(void)
 {
 	static int  inited = 0;
@@ -621,8 +660,10 @@ static long idleTimeoutSecs(void)
 
 		if (e != NULL)
 		{
-			/*	0 or negative disables; text that is not a
-			 *	number leaves the default.		*/
+			/*
+			 * 0 or negative disables; text that is not a
+			 * number leaves the default.
+			 */
 			oK(contribParseLong(e, LONG_MIN, LONG_MAX, &secs));
 		}
 
@@ -644,8 +685,10 @@ int bpshSessionExpired(const BpshSession *s)
 	return (long) (time(NULL) - s->lastActivity) >= limit;
 }
 
-/*	Kill the session's process group (command + shell) and mark it
- *	dead -- used for the timeout and output-cap.			*/
+/*
+ * Kill the session's process group (command + shell) and mark it
+ * dead -- used for the timeout and output-cap.
+ */
 static void killSession(BpshSession *s, BpshExitCause *cause, BpshExitCause why)
 {
 	if (s->shellPid > 0)
@@ -660,18 +703,18 @@ static void killSession(BpshSession *s, BpshExitCause *cause, BpshExitCause why)
 int bpshSessionRun(BpshSession *s, const char *cmdline, const int *running,
 		BpshDeferFn defer, void *ctx)
 {
-	char	      *postscript;
-	size_t	       postCap;
-	int	       postLen;
-	int	       exitCode = 0;
-	BpshExitCause  cause = BpshCauseNormal;
-	int	       outEof = 0, errEof = 0;
-	char	       ctlBuf[32];
-	size_t	       ctlLen = 0;
-	size_t	       totalOut = 0;
-	long	       cmdStartMs;
-	const char    *cmdOpen;
-	const char    *cmdClose;
+	char	     *postscript;
+	size_t	      postCap;
+	int	      postLen;
+	int	      exitCode = 0;
+	BpshExitCause cause = BpshCauseNormal;
+	int	      outEof = 0, errEof = 0;
+	char	      ctlBuf[32];
+	size_t	      ctlLen = 0;
+	size_t	      totalOut = 0;
+	long	      cmdStartMs;
+	const char   *cmdOpen;
+	const char   *cmdClose;
 
 	s->lastActivity = time(NULL);
 
@@ -683,14 +726,16 @@ int bpshSessionRun(BpshSession *s, const char *cmdline, const int *running,
 				s->replySeq++, -1, BpshCauseKilled);
 	}
 
-	/*	Run the command with stdin from the user-stdin pipe (fd 3)
-	 *	and the control pipe (fd 4) closed; snapshot its exit code,
-	 *	echo it to fd 4, then restore $? via "(exit $rc)" so the
-	 *	next command's first "$?" still sees the original code (the
-	 *	echo would otherwise have reset it to 0).  "{ ...; }" in
-	 *	REPL sessions so cd/export persist; "( ... )" (a subshell)
-	 *	when forwarding stdin, so a user "exit N" ends only the
-	 *	subshell, not the driver shell.				*/
+	/*
+	 * Run the command with stdin from the user-stdin pipe (fd 3)
+	 * and the control pipe (fd 4) closed; snapshot its exit code,
+	 * echo it to fd 4, then restore $? via "(exit $rc)" so the
+	 * next command's first "$?" still sees the original code (the
+	 * echo would otherwise have reset it to 0).  "{ ...; }" in
+	 * REPL sessions so cd/export persist; "( ... )" (a subshell)
+	 * when forwarding stdin, so a user "exit N" ends only the
+	 * subshell, not the driver shell.
+	 */
 	cmdOpen = s->userStdinReq ? "( " : "{ ";
 	cmdClose = s->userStdinReq ? " ) <&3 4>&-" : " ; } <&3 4>&-";
 	postLen = snprintf(postscript, postCap,
@@ -700,13 +745,15 @@ int bpshSessionRun(BpshSession *s, const char *cmdline, const int *running,
 			"(exit $__bpsh_rc)\n",
 			cmdOpen, cmdline, cmdClose);
 
-	/*	A postscript that did not fit is not one to run: snprintf
-	 *	reports the length it wanted rather than the length it
-	 *	wrote, so writing that many octets would send the shell
-	 *	whatever lay past the buffer.				*/
+	/*
+	 * A postscript that did not fit is not one to run: snprintf
+	 * reports the length it wanted rather than the length it
+	 * wrote, so writing that many octets would send the shell
+	 * whatever lay past the buffer.
+	 */
 
-	if (postLen <= 0 || (size_t) postLen >= postCap
-			|| writeAll(s->stdinFd, postscript, (size_t) postLen) < 0)
+	if (postLen <= 0 || (size_t) postLen >= postCap ||
+			writeAll(s->stdinFd, postscript, (size_t) postLen) < 0)
 	{
 		MRELEASE(postscript);
 		s->shellAlive = 0;
@@ -746,8 +793,10 @@ int bpshSessionRun(BpshSession *s, const char *cmdline, const int *running,
 			}
 		}
 
-		/*	Wake at least every 100 ms to poll BP and re-check
-		 *	the wall-clock timeout.				*/
+		/*
+		 * Wake at least every 100 ms to poll BP and re-check
+		 * the wall-clock timeout.
+		 */
 		tv.tv_sec = 0;
 		tv.tv_usec = 100 * 1000;
 		nready = select(maxFd + 1, &rfds, NULL, NULL, &tv);
@@ -770,7 +819,7 @@ int bpshSessionRun(BpshSession *s, const char *cmdline, const int *running,
 			break;
 		}
 
-		/*	Stream stdout/stderr verbatim as it arrives.	*/
+		/* Stream stdout/stderr verbatim as it arrives. */
 		if (FD_ISSET(s->stdoutFd, &rfds))
 		{
 			r = read(s->stdoutFd, chunk, sizeof chunk);
@@ -779,7 +828,8 @@ int bpshSessionRun(BpshSession *s, const char *cmdline, const int *running,
 				sendStream(s, BpshMsgStdout, chunk, (size_t) r);
 				totalOut += (size_t) r;
 			}
-			else if (r == 0 || (errno != EAGAIN && errno != EWOULDBLOCK))
+			else if (r == 0 ||
+					(errno != EAGAIN && errno != EWOULDBLOCK))
 			{
 				outEof = 1;
 			}
@@ -793,7 +843,8 @@ int bpshSessionRun(BpshSession *s, const char *cmdline, const int *running,
 				sendStream(s, BpshMsgStderr, chunk, (size_t) r);
 				totalOut += (size_t) r;
 			}
-			else if (r == 0 || (errno != EAGAIN && errno != EWOULDBLOCK))
+			else if (r == 0 ||
+					(errno != EAGAIN && errno != EWOULDBLOCK))
 			{
 				errEof = 1;
 			}
@@ -805,8 +856,10 @@ int bpshSessionRun(BpshSession *s, const char *cmdline, const int *running,
 			break;
 		}
 
-		/*	The command's exit code arriving on fd 4 is the
-		 *	command boundary.				*/
+		/*
+		 * The command's exit code arriving on fd 4 is the
+		 * command boundary.
+		 */
 		if (s->ctlFd >= 0 && FD_ISSET(s->ctlFd, &rfds))
 		{
 			r = read(s->ctlFd, ctlBuf + ctlLen,
@@ -827,8 +880,10 @@ int bpshSessionRun(BpshSession *s, const char *cmdline, const int *running,
 			}
 		}
 
-		/*	Both data streams closing without an rc means the
-		 *	driver shell itself exited (e.g. the user ran "exit").	*/
+		/*
+		 * Both data streams closing without an rc means the
+		 * driver shell itself exited (e.g. the user ran "exit").
+		 */
 		if (outEof && errEof)
 		{
 			s->shellAlive = 0;
@@ -836,18 +891,22 @@ int bpshSessionRun(BpshSession *s, const char *cmdline, const int *running,
 			break;
 		}
 
-		/*	Service stdin / interrupt / reconnect bundles.	*/
+		/* Service stdin / interrupt / reconnect bundles. */
 		pollIncoming(s, running, defer, ctx);
 	}
 
-	/*	Drain whatever output is still buffered in the pipes (the
-	 *	command's writes all precede its rc, so this captures the
-	 *	rest), then report EXIT.				*/
+	/*
+	 * Drain whatever output is still buffered in the pipes (the
+	 * command's writes all precede its rc, so this captures the
+	 * rest), then report EXIT.
+	 */
 	drainStream(s, s->stdoutFd, BpshMsgStdout);
 	drainStream(s, s->stderrFd, BpshMsgStderr);
 
-	/*	Report the (possibly changed) cwd before EXIT so the client
-	 *	can refresh its prompt.  Skipped if the shell has died.	*/
+	/*
+	 * Report the (possibly changed) cwd before EXIT so the client
+	 * can refresh its prompt.  Skipped if the shell has died.
+	 */
 	if (s->shellAlive)
 	{
 		bpshSessionSendCwd(s);

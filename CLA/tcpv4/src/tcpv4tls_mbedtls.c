@@ -1,19 +1,13 @@
 /*
-	tcpv4tls_mbedtls.c:	Mbed TLS backend for the TCPCLv4 convergence
-				layer (see tcpv4tls.h).
-									*/
+ * tcpv4tls_mbedtls.c: Mbed TLS backend for the TCPCLv4 convergence
+ * layer (see tcpv4tls.h).
+ */
 
-#include "platform.h"		/*	First: ION's feature-test macros.	*/
-#include "tcpv4tls.h"
-#include "tcpv4x509.h"
-#include "tcpv4tlslock.h"
+// clang-format off
+#include "platform.h" /* First: ION's feature-test macros. */
+// clang-format on
+
 #include <errno.h>
-#include <poll.h>
-#include <stdlib.h>
-#include <string.h>
-#include <time.h>
-#include <sys/socket.h>
-#include <sys/types.h>
 #include <mbedtls/build_info.h>
 #include <mbedtls/error.h>
 #include <mbedtls/net_sockets.h>
@@ -21,20 +15,31 @@
 #include <mbedtls/ssl.h>
 #include <mbedtls/x509_crl.h>
 #include <mbedtls/x509_crt.h>
+#include <poll.h>
 #include <psa/crypto.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/types.h>
+#include <time.h>
+#include "tcpv4tls.h"
+#include "tcpv4tlslock.h"
+#include "tcpv4x509.h"
 #if MBEDTLS_VERSION_MAJOR < 4
 #include <mbedtls/psa_util.h>
 #endif
 
-/*	RFC 9174 4.4.3 requires the handshake to be TLS 1.3, which Mbed TLS
- *	has only from 3.6 on, and only when the build was configured for it.
- *	The convergence layer runs a handshake per session on its own thread
- *	and shares one configuration - credentials, trust anchors - between
- *	them, all drawing on the one PSA random generator, which is what the
- *	threading layer of the library is there to make safe.  Mbed TLS 4
- *	removed the random generator arguments that 3.6 still takes; the
- *	two places that differ say so below, and can go once 3.6 is no
- *	longer maintained (March 2027).					*/
+/*
+ * RFC 9174 4.4.3 requires the handshake to be TLS 1.3, which Mbed TLS
+ * has only from 3.6 on, and only when the build was configured for it.
+ * The convergence layer runs a handshake per session on its own thread
+ * and shares one configuration - credentials, trust anchors - between
+ * them, all drawing on the one PSA random generator, which is what the
+ * threading layer of the library is there to make safe.  Mbed TLS 4
+ * removed the random generator arguments that 3.6 still takes; the
+ * two places that differ say so below, and can go once 3.6 is no
+ * longer maintained (March 2027).
+ */
 
 #if MBEDTLS_VERSION_NUMBER < 0x03060000
 #error "The TCPCLv4 Mbed TLS backend needs Mbed TLS 3.6 or later."
@@ -46,109 +51,123 @@
 #error "The TCPCLv4 Mbed TLS backend needs MBEDTLS_THREADING_C."
 #endif
 
-/*	Mbed TLS has no system trust store of its own: where GnuTLS asks the
- *	platform, this backend has to name the file the platform keeps its
- *	trust anchors in.  These are the usual ones; -C names it outright
- *	where a deployment keeps it somewhere else.			*/
+/*
+ * Mbed TLS has no system trust store of its own: where GnuTLS asks the
+ * platform, this backend has to name the file the platform keeps its
+ * trust anchors in.  These are the usual ones; -C names it outright
+ * where a deployment keeps it somewhere else.
+ */
 
 static const char *systemTrustFiles[] = {
-	"/etc/ssl/certs/ca-certificates.crt",	/* Debian, Ubuntu, Arch	*/
-	"/etc/pki/tls/certs/ca-bundle.crt",	/* Fedora, RHEL		*/
-	"/etc/ssl/ca-bundle.pem",		/* SUSE			*/
-	"/etc/ssl/cert.pem",			/* Alpine, the BSDs	*/
+	"/etc/ssl/certs/ca-certificates.crt", /* Debian, Ubuntu, Arch */
+	"/etc/pki/tls/certs/ca-bundle.crt",   /* Fedora, RHEL */
+	"/etc/ssl/ca-bundle.pem",	      /* SUSE */
+	"/etc/ssl/cert.pem",		      /* Alpine, the BSDs */
 	NULL
 };
 
-#define TCPV4_SYSTEM_TRUST_DIR "/etc/ssl/certs"
+#define TCPV4_SYSTEM_TRUST_DIR	"/etc/ssl/certs"
 
-/*	How long a handshake may take before the connection is abandoned.
- *	The sockets of this CLA are blocking, so without a deadline a peer
- *	that opens a connection and then says nothing would hold a session
- *	slot and its threads for as long as it liked (RFC 9174 7.10).	*/
+/*
+ * How long a handshake may take before the connection is abandoned.
+ * The sockets of this CLA are blocking, so without a deadline a peer
+ * that opens a connection and then says nothing would hold a session
+ * slot and its threads for as long as it liked (RFC 9174 7.10).
+ */
 
-#define TCPV4_TLS_HANDSHAKE_SEC	40
+#define TCPV4_TLS_HANDSHAKE_SEC 40
 
-/*	How long a close_notify may wait for room on the socket.  It is a
- *	courtesy to a peer whose session has already ended cleanly, and is
- *	not worth holding the session's teardown for any longer.	*/
+/*
+ * How long a close_notify may wait for room on the socket.  It is a
+ * courtesy to a peer whose session has already ended cleanly, and is
+ * not worth holding the session's teardown for any longer.
+ */
 
 #define TCPV4_TLS_CLOSE_SEC	5
 
 #ifdef MSG_NOSIGNAL
-#define TCPV4_SEND_FLAGS	(MSG_DONTWAIT | MSG_NOSIGNAL)
+#define TCPV4_SEND_FLAGS (MSG_DONTWAIT | MSG_NOSIGNAL)
 #else
-#define TCPV4_SEND_FLAGS	MSG_DONTWAIT
+#define TCPV4_SEND_FLAGS MSG_DONTWAIT
 #endif
 
-/*	Corked sends are gathered here and written as one record, so that a
- *	segment's header and its payload do not go out as two.  One record's
- *	worth is the most that gathering can save; past that the library
- *	would split the write anyway.					*/
+/*
+ * Corked sends are gathered here and written as one record, so that a
+ * segment's header and its payload do not go out as two.  One record's
+ * worth is the most that gathering can save; past that the library
+ * would split the write anyway.
+ */
 
 #if MBEDTLS_SSL_OUT_CONTENT_LEN < 16384
-#define TCPV4_TLS_CORK_BUFSZ	MBEDTLS_SSL_OUT_CONTENT_LEN
+#define TCPV4_TLS_CORK_BUFSZ MBEDTLS_SSL_OUT_CONTENT_LEN
 #else
-#define TCPV4_TLS_CORK_BUFSZ	16384
+#define TCPV4_TLS_CORK_BUFSZ 16384
 #endif
 
-/*	Ciphersuites named by -P.  TLS 1.3 defines five; the room here is
- *	for the operator who names them all and then some.		*/
+/*
+ * Ciphersuites named by -P.  TLS 1.3 defines five; the room here is
+ * for the operator who names them all and then some.
+ */
 
-#define TCPV4_MAX_SUITES	16
+#define TCPV4_MAX_SUITES 16
 
-/*	RFC 9174 4.4.3 has the handshake follow BCP 195, which asks that
- *	TLS_AES_128_CCM_8_SHA256 - the one TLS 1.3 suite whose
- *	authentication tag is truncated, to 64 bits - not be negotiated
- *	(RFC 9325 4.2).  Mbed TLS offers every suite it was built with
- *	unless it is told otherwise, so this is that list without it, and
- *	is what a node without -P offers.  A suite the library was built
- *	without is skipped rather than refused, so naming them all here
- *	costs a lean build nothing.					*/
+/*
+ * RFC 9174 4.4.3 has the handshake follow BCP 195, which asks that
+ * TLS_AES_128_CCM_8_SHA256 - the one TLS 1.3 suite whose
+ * authentication tag is truncated, to 64 bits - not be negotiated
+ * (RFC 9325 4.2).  Mbed TLS offers every suite it was built with
+ * unless it is told otherwise, so this is that list without it, and
+ * is what a node without -P offers.  A suite the library was built
+ * without is skipped rather than refused, so naming them all here
+ * costs a lean build nothing.
+ */
 
-static const int defaultSuites[] = {
-	MBEDTLS_TLS1_3_AES_256_GCM_SHA384,
+static const int defaultSuites[] = { MBEDTLS_TLS1_3_AES_256_GCM_SHA384,
 	MBEDTLS_TLS1_3_CHACHA20_POLY1305_SHA256,
-	MBEDTLS_TLS1_3_AES_128_GCM_SHA256,
-	MBEDTLS_TLS1_3_AES_128_CCM_SHA256,
-	0
-};
+	MBEDTLS_TLS1_3_AES_128_GCM_SHA256, MBEDTLS_TLS1_3_AES_128_CCM_SHA256, 0 };
 
 struct Tcpv4TlsCreds
 {
-	mbedtls_ssl_config	conf;
-	mbedtls_x509_crt	cert;	/*	Our own chain.		*/
-	mbedtls_pk_context	key;
-	mbedtls_x509_crt	ca;	/*	Trust anchors.		*/
-	mbedtls_x509_crl	crl;
+	mbedtls_ssl_config conf;
+	mbedtls_x509_crt   cert; /* Our own chain. */
+	mbedtls_pk_context key;
+	mbedtls_x509_crt   ca;	 /* Trust anchors. */
+	mbedtls_x509_crl   crl;
 
-	/*	Mbed TLS keeps the list rather than copying it, so it
-	 *	lives as long as the configuration that cites it.	*/
+	/*
+	 * Mbed TLS keeps the list rather than copying it, so it
+	 * lives as long as the configuration that cites it.
+	 */
 
-	int			suites[TCPV4_MAX_SUITES + 1];
+	int suites[TCPV4_MAX_SUITES + 1];
 };
 
-/*	One per connection, and allocated from the process heap rather than
- *	from ION's working memory: it carries a record-sized gathering
- *	buffer, and Mbed TLS allocates its own record buffers from the heap
- *	beside it, so a node at its session limit (-L) would otherwise be
- *	spending a megabyte of a shared resource - sized once at node
- *	start-up - on TLS buffers.					*/
+/*
+ * One per connection, and allocated from the process heap rather than
+ * from ION's working memory: it carries a record-sized gathering
+ * buffer, and Mbed TLS allocates its own record buffers from the heap
+ * beside it, so a node at its session limit (-L) would otherwise be
+ * spending a megabyte of a shared resource - sized once at node
+ * start-up - on TLS buffers.
+ */
 
 struct Tcpv4TlsConn
 {
 	mbedtls_ssl_context ssl;
-	Tcpv4TlsLock	    lock;	/* Every call on ssl; see Records. */
+	Tcpv4TlsLock	    lock;     /* Every call on ssl; see Records. */
 	int		    sock;
 	int		    peerAuthenticated;
-	int		    isServer;	/* We are the passive entity.	*/
+	int		    isServer; /* We are the passive entity. */
 	int		    corked;
 	int		    corkLen;
 	unsigned char	    corkBuf[TCPV4_TLS_CORK_BUFSZ];
 };
 
-/*	Render an Mbed TLS error for putErrmsg.  The codes are negative and
- *	the text is optional in a stripped-down build, so the number is
- *	always given as well.						*/
+/*
+ * Render an Mbed TLS error for putErrmsg.  The codes are negative and
+ * the text is optional in a stripped-down build, so the number is
+ * always given as well.
+ */
 
 static char *tlsErr(int rc, char *into, int cap)
 {
@@ -168,7 +187,7 @@ const char *tcpv4TlsBackend(void)
 	return "Mbed TLS " MBEDTLS_VERSION_STRING;
 }
 
-/*	*	*	Credentials	*	*	*	*	*/
+/* Credentials */
 
 static void credsInit(Tcpv4TlsCreds *creds)
 {
@@ -190,8 +209,10 @@ static void credsDestroy(Tcpv4TlsCreds *creds)
 	MRELEASE(creds);
 }
 
-/*	Load the trust anchors the platform keeps, GnuTLS's system trust
- *	having no equivalent here.  Returns 0 once something was loaded.	*/
+/*
+ * Load the trust anchors the platform keeps, GnuTLS's system trust
+ * having no equivalent here.  Returns 0 once something was loaded.
+ */
 
 static int loadSystemTrust(Tcpv4TlsCreds *creds)
 {
@@ -200,21 +221,23 @@ static int loadSystemTrust(Tcpv4TlsCreds *creds)
 	for (i = 0; systemTrustFiles[i] != NULL; i++)
 	{
 		if (mbedtls_x509_crt_parse_file(&creds->ca,
-				systemTrustFiles[i]) >= 0
-				&& creds->ca.version != 0)
+				    systemTrustFiles[i]) >= 0 &&
+				creds->ca.version != 0)
 		{
 			return 0;
 		}
 
-		/*	A partly read bundle leaves what it did read in
-		 *	place; start the next candidate from nothing.	*/
+		/*
+		 * A partly read bundle leaves what it did read in
+		 * place; start the next candidate from nothing.
+		 */
 
 		mbedtls_x509_crt_free(&creds->ca);
 		mbedtls_x509_crt_init(&creds->ca);
 	}
 
-	if (mbedtls_x509_crt_parse_path(&creds->ca, TCPV4_SYSTEM_TRUST_DIR) >= 0
-			&& creds->ca.version != 0)
+	if (mbedtls_x509_crt_parse_path(&creds->ca, TCPV4_SYSTEM_TRUST_DIR) >= 0 &&
+			creds->ca.version != 0)
 	{
 		return 0;
 	}
@@ -224,8 +247,10 @@ static int loadSystemTrust(Tcpv4TlsCreds *creds)
 	return -1;
 }
 
-/*	Apply -P, which under this backend names ciphersuites rather than
- *	carrying a GnuTLS priority string.  Returns 0 on success.	*/
+/*
+ * Apply -P, which under this backend names ciphersuites rather than
+ * carrying a GnuTLS priority string.  Returns 0 on success.
+ */
 
 static int setCiphersuites(Tcpv4TlsCreds *creds, const char *priority)
 {
@@ -259,8 +284,7 @@ static int setCiphersuites(Tcpv4TlsCreds *creds, const char *priority)
 
 	if (count == 0)
 	{
-		putErrmsg("tcpv4cla: no TLS ciphersuite named.",
-				priority);
+		putErrmsg("tcpv4cla: no TLS ciphersuite named.", priority);
 		return -1;
 	}
 
@@ -283,10 +307,12 @@ Tcpv4TlsCreds *tcpv4TlsCredsNew(const Tcpv4ClaConfig *cfg, int isServer)
 
 	credsInit(creds);
 
-	/*	Mbed TLS does its cryptography through the PSA interface -
-	 *	the random generator included, and from 4.0 on the parsing
-	 *	of keys and certificates as well - which has to be started
-	 *	before any of it is asked for.				*/
+	/*
+	 * Mbed TLS does its cryptography through the PSA interface -
+	 * the random generator included, and from 4.0 on the parsing
+	 * of keys and certificates as well - which has to be started
+	 * before any of it is asked for.
+	 */
 
 	if (psa_crypto_init() != PSA_SUCCESS)
 	{
@@ -296,8 +322,7 @@ Tcpv4TlsCreds *tcpv4TlsCredsNew(const Tcpv4ClaConfig *cfg, int isServer)
 	}
 
 	rc = mbedtls_ssl_config_defaults(&creds->conf,
-			isServer ? MBEDTLS_SSL_IS_SERVER
-				 : MBEDTLS_SSL_IS_CLIENT,
+			isServer ? MBEDTLS_SSL_IS_SERVER : MBEDTLS_SSL_IS_CLIENT,
 			MBEDTLS_SSL_TRANSPORT_STREAM, MBEDTLS_SSL_PRESET_DEFAULT);
 	if (rc != 0)
 	{
@@ -307,14 +332,18 @@ Tcpv4TlsCreds *tcpv4TlsCredsNew(const Tcpv4ClaConfig *cfg, int isServer)
 		return NULL;
 	}
 
-	/*	RFC 9174 4.4.3 requires TLS 1.3, so no earlier version is
-	 *	offered; -P chooses the ciphersuites within it, not the
-	 *	protocol version.  Both entities authenticate with
-	 *	certificates, which is the ephemeral key exchange mode; the
-	 *	pre-shared key modes have no certificates to check.	*/
+	/*
+	 * RFC 9174 4.4.3 requires TLS 1.3, so no earlier version is
+	 * offered; -P chooses the ciphersuites within it, not the
+	 * protocol version.  Both entities authenticate with
+	 * certificates, which is the ephemeral key exchange mode; the
+	 * pre-shared key modes have no certificates to check.
+	 */
 
-	mbedtls_ssl_conf_min_tls_version(&creds->conf, MBEDTLS_SSL_VERSION_TLS1_3);
-	mbedtls_ssl_conf_max_tls_version(&creds->conf, MBEDTLS_SSL_VERSION_TLS1_3);
+	mbedtls_ssl_conf_min_tls_version(&creds->conf,
+			MBEDTLS_SSL_VERSION_TLS1_3);
+	mbedtls_ssl_conf_max_tls_version(&creds->conf,
+			MBEDTLS_SSL_VERSION_TLS1_3);
 	mbedtls_ssl_conf_tls13_key_exchange_modes(&creds->conf,
 			MBEDTLS_SSL_TLS1_3_KEY_EXCHANGE_MODE_EPHEMERAL);
 
@@ -328,8 +357,10 @@ Tcpv4TlsCreds *tcpv4TlsCredsNew(const Tcpv4ClaConfig *cfg, int isServer)
 		return NULL;
 	}
 
-	/*	Mbed TLS 4 always uses the PSA random generator; 3.6 has to
-	 *	be handed one, and is handed that same generator.	*/
+	/*
+	 * Mbed TLS 4 always uses the PSA random generator; 3.6 has to
+	 * be handed one, and is handed that same generator.
+	 */
 
 #if MBEDTLS_VERSION_MAJOR < 4
 	mbedtls_ssl_conf_rng(&creds->conf, mbedtls_psa_get_random,
@@ -342,8 +373,8 @@ Tcpv4TlsCreds *tcpv4TlsCredsNew(const Tcpv4ClaConfig *cfg, int isServer)
 		if (rc < 0 || creds->ca.version == 0)
 		{
 			putErrmsg("tcpv4cla: can't load CA file.",
-					rc < 0 ? tlsErr(rc, err, sizeof err)
-					       : cfg->caFile);
+					rc < 0 ? tlsErr(rc, err, sizeof err) :
+						 cfg->caFile);
 			credsDestroy(creds);
 			return NULL;
 		}
@@ -354,31 +385,35 @@ Tcpv4TlsCreds *tcpv4TlsCredsNew(const Tcpv4ClaConfig *cfg, int isServer)
 		return NULL;
 	}
 
-	/*	RFC 9174 4.4.4.1 has the entity perform the certification
-	 *	path validation of RFC 5280, of which checking whether the
-	 *	issuer has withdrawn the certificate is a part (RFC 5280
-	 *	6.3).  The RFC names OCSP as the way to ask that question
-	 *	and puts the distribution of revocation lists outside its
-	 *	scope (1.1), but a list is a file, and a file is something
-	 *	a disconnected node can be given in advance - or carried
-	 *	one over the DTN itself - where an OCSP responder is
-	 *	something it may have no way to reach.			*/
+	/*
+	 * RFC 9174 4.4.4.1 has the entity perform the certification
+	 * path validation of RFC 5280, of which checking whether the
+	 * issuer has withdrawn the certificate is a part (RFC 5280
+	 * 6.3).  The RFC names OCSP as the way to ask that question
+	 * and puts the distribution of revocation lists outside its
+	 * scope (1.1), but a list is a file, and a file is something
+	 * a disconnected node can be given in advance - or carried
+	 * one over the DTN itself - where an OCSP responder is
+	 * something it may have no way to reach.
+	 */
 
 	if (cfg->crlFile[0] != '\0')
 	{
 		rc = mbedtls_x509_crl_parse_file(&creds->crl, cfg->crlFile);
 
-		/*	An operator who asked for revocation checking has
-		 *	to be told when it is not happening: a file that
-		 *	cannot be read, or that holds no list, leaves the
-		 *	node believing it checks revocation when it does
-		 *	not.  So this is fatal rather than a warning.	*/
+		/*
+		 * An operator who asked for revocation checking has
+		 * to be told when it is not happening: a file that
+		 * cannot be read, or that holds no list, leaves the
+		 * node believing it checks revocation when it does
+		 * not.  So this is fatal rather than a warning.
+		 */
 
 		if (rc != 0 || creds->crl.version == 0)
 		{
 			putErrmsg("tcpv4cla: can't load CRL file.",
-					rc != 0 ? tlsErr(rc, err, sizeof err)
-						: cfg->crlFile);
+					rc != 0 ? tlsErr(rc, err, sizeof err) :
+						  cfg->crlFile);
 			credsDestroy(creds);
 			return NULL;
 		}
@@ -390,10 +425,12 @@ Tcpv4TlsCreds *tcpv4TlsCredsNew(const Tcpv4ClaConfig *cfg, int isServer)
 		mbedtls_ssl_conf_ca_chain(&creds->conf, &creds->ca, NULL);
 	}
 
-	/*	RFC 9174 4.4.3: the passive entity supplies a certificate
-	 *	and the active entity supplies one in response to the
-	 *	passive entity's certificate request, so both roles load
-	 *	the same end-entity credentials.			*/
+	/*
+	 * RFC 9174 4.4.3: the passive entity supplies a certificate
+	 * and the active entity supplies one in response to the
+	 * passive entity's certificate request, so both roles load
+	 * the same end-entity credentials.
+	 */
 
 	if (cfg->certFile[0] != '\0' && cfg->keyFile[0] != '\0')
 	{
@@ -431,12 +468,14 @@ Tcpv4TlsCreds *tcpv4TlsCredsNew(const Tcpv4ClaConfig *cfg, int isServer)
 		return NULL;
 	}
 
-	/*	RFC 9174 4.4.3: "the passive entity SHALL request a
-	 *	client-side certificate", which Mbed TLS does for any
-	 *	authentication mode but NONE.  Without -n the peer must also
-	 *	present one that validates, in either role - which checkPeer
-	 *	decides rather than the handshake, for the reason given at
-	 *	TCPV4_TLS_OUR_VERDICT.					*/
+	/*
+	 * RFC 9174 4.4.3: "the passive entity SHALL request a
+	 * client-side certificate", which Mbed TLS does for any
+	 * authentication mode but NONE.  Without -n the peer must also
+	 * present one that validates, in either role - which checkPeer
+	 * decides rather than the handshake, for the reason given at
+	 * TCPV4_TLS_OUR_VERDICT.
+	 */
 
 	mbedtls_ssl_conf_authmode(&creds->conf, MBEDTLS_SSL_VERIFY_OPTIONAL);
 	return creds;
@@ -452,13 +491,15 @@ void tcpv4TlsCredsFree(Tcpv4TlsCreds *creds)
 	credsDestroy(creds);
 }
 
-/*	*	*	Transport	*	*	*	*	*/
+/* Transport */
 
-/*	Mbed TLS reads and writes the session engine's socket through these.
- *	The socket is blocking, and stays so for the engine's sake; each
- *	call here asks for that one call not to block instead, and one that
- *	would have blocked says so, so that its caller can wait without
- *	holding the connection's lock (see Records).			*/
+/*
+ * Mbed TLS reads and writes the session engine's socket through these.
+ * The socket is blocking, and stays so for the engine's sake; each
+ * call here asks for that one call not to block instead, and one that
+ * would have blocked says so, so that its caller can wait without
+ * holding the connection's lock (see Records).
+ */
 
 static int connSend(void *ctx, const unsigned char *from, size_t len)
 {
@@ -494,7 +535,7 @@ static int connRecv(void *ctx, unsigned char *into, size_t len)
 		n = recv(conn->sock, into, len, MSG_DONTWAIT);
 		if (n >= 0)
 		{
-			return (int) n; /* 0 == end of stream.		*/
+			return (int) n; /* 0 == end of stream. */
 		}
 
 		if (errno == EINTR)
@@ -516,9 +557,11 @@ static int connRecv(void *ctx, unsigned char *into, size_t len)
 	}
 }
 
-/*	Wait up to timeoutMs (-1: for ever) for the socket to be ready for
- *	events.  Returns 0 when it is - or has failed, which the next call
- *	on it reports - and -1 on timeout.				*/
+/*
+ * Wait up to timeoutMs (-1: for ever) for the socket to be ready for
+ * events.  Returns 0 when it is - or has failed, which the next call
+ * on it reports - and -1 on timeout.
+ */
 
 static int waitFor(int sock, short events, int timeoutMs)
 {
@@ -544,39 +587,45 @@ static time_t monotonicSec(void)
 	return now.tv_sec;
 }
 
-/*	The waiting a call that could not proceed asks for: the socket to
- *	have something to read, or room to write.			*/
+/*
+ * The waiting a call that could not proceed asks for: the socket to
+ * have something to read, or room to write.
+ */
 
 static short eventsFor(int rc)
 {
 	return rc == MBEDTLS_ERR_SSL_WANT_WRITE ? POLLOUT : POLLIN;
 }
 
-/*	*	*	Handshake	*	*	*	*	*/
+/* Handshake */
 
-/*	Mbed TLS applies the web PKI's rule to the peer's extended key
- *	usage - id-kp-serverAuth of a server, id-kp-clientAuth of a client,
- *	and nothing else will do.  RFC 9174 4.4.2 asks for something
- *	different: a TCPCL certificate SHOULD carry id-kp-bundleSecurity
- *	and MAY carry the TLS purposes, so the very profile 4.4.5
- *	recommends names no TLS purpose at all, and that rule would refuse
- *	it.  The verdict on this one extension is therefore taken back
- *	from the library and left to tcpv4TlsCheckKeyPurpose below, which
- *	the session engine applies together with the -B policy; every
- *	other fault the library found still refuses the peer.
+/*
+ * Mbed TLS applies the web PKI's rule to the peer's extended key
+ * usage - id-kp-serverAuth of a server, id-kp-clientAuth of a client,
+ * and nothing else will do.  RFC 9174 4.4.2 asks for something
+ * different: a TCPCL certificate SHOULD carry id-kp-bundleSecurity
+ * and MAY carry the TLS purposes, so the very profile 4.4.5
+ * recommends names no TLS purpose at all, and that rule would refuse
+ * it.  The verdict on this one extension is therefore taken back
+ * from the library and left to tcpv4TlsCheckKeyPurpose below, which
+ * the session engine applies together with the -B policy; every
+ * other fault the library found still refuses the peer.
  *
- *	Taking it back means verifying alongside the handshake rather than
- *	within it, so a peer this node refuses completes a handshake
- *	before its connection is closed (RFC 9174 4.4.3).  Nothing but
- *	certificates, which are public, is exchanged in that handshake,
- *	and no TCPCL message follows one this node refuses.		*/
+ * Taking it back means verifying alongside the handshake rather than
+ * within it, so a peer this node refuses completes a handshake
+ * before its connection is closed (RFC 9174 4.4.3).  Nothing but
+ * certificates, which are public, is exchanged in that handshake,
+ * and no TCPCL message follows one this node refuses.
+ */
 
 #define TCPV4_TLS_OUR_VERDICT MBEDTLS_X509_BADCERT_EXT_KEY_USAGE
 
-/*	Say which of the checks of RFC 9174 4.4.4 refused the peer.  "TLS
- *	handshake failed" tells an operator nothing about that, and a
- *	withdrawn certificate in particular is a fact about the peer rather
- *	than about this node's configuration.				*/
+/*
+ * Say which of the checks of RFC 9174 4.4.4 refused the peer.  "TLS
+ * handshake failed" tells an operator nothing about that, and a
+ * withdrawn certificate in particular is a fact about the peer rather
+ * than about this node's configuration.
+ */
 
 static void reportVerdict(uint32_t flags, const char *hostName)
 {
@@ -587,7 +636,7 @@ static void reportVerdict(uint32_t flags, const char *hostName)
 	{
 		writeMemoNote("[?] tcpv4cla: peer's certificate has been"
 			      " revoked by its issuer;",
-			      (char *) (uintptr_t) hostName);
+				(char *) (uintptr_t) hostName);
 	}
 
 	if (mbedtls_x509_crt_verify_info(info, sizeof info, "", flags) < 1)
@@ -595,8 +644,10 @@ static void reportVerdict(uint32_t flags, const char *hostName)
 		return;
 	}
 
-	/*	The rendering is one line per fault; ion.log takes one
-	 *	line per note.						*/
+	/*
+	 * The rendering is one line per fault; ion.log takes one
+	 * line per note.
+	 */
 
 	for (cursor = info; *cursor != '\0'; cursor++)
 	{
@@ -609,10 +660,12 @@ static void reportVerdict(uint32_t flags, const char *hostName)
 	writeMemoNote("[?] tcpv4cla: peer's certificate was refused;", info);
 }
 
-/*	The peer's certificate, as this node judges it once the handshake
- *	is over.  Returns 0 when the peer is authenticated, -1 when it is
- *	refused - in which case the caller closes the connection, there
- *	being no session yet to terminate (RFC 9174 4.4.3).		*/
+/*
+ * The peer's certificate, as this node judges it once the handshake
+ * is over.  Returns 0 when the peer is authenticated, -1 when it is
+ * refused - in which case the caller closes the connection, there
+ * being no session yet to terminate (RFC 9174 4.4.3).
+ */
 
 static int checkPeer(Tcpv4TlsConn *conn, const char *hostName)
 {
@@ -620,17 +673,18 @@ static int checkPeer(Tcpv4TlsConn *conn, const char *hostName)
 
 	if (mbedtls_ssl_get_peer_cert(&conn->ssl) == NULL)
 	{
-		putErrmsg("tcpv4cla: peer supplied no certificate.",
-				hostName);
+		putErrmsg("tcpv4cla: peer supplied no certificate.", hostName);
 		return -1;
 	}
 
-	/*	The result is (uint32_t) -1 when no verification result is
-	 *	available, which after a completed handshake means the
-	 *	certificate was never weighed.  Every bit is then set, the
-	 *	revocation bit included, so it is reported as the failure it
-	 *	is rather than handed to reportVerdict, which would name a
-	 *	revocation that never happened.				*/
+	/*
+	 * The result is (uint32_t) -1 when no verification result is
+	 * available, which after a completed handshake means the
+	 * certificate was never weighed.  Every bit is then set, the
+	 * revocation bit included, so it is reported as the failure it
+	 * is rather than handed to reportVerdict, which would name a
+	 * revocation that never happened.
+	 */
 
 	flags = mbedtls_ssl_get_verify_result(&conn->ssl);
 	if (flags == (uint32_t) -1)
@@ -657,9 +711,8 @@ static void connFree(Tcpv4TlsConn *conn)
 	free(conn);
 }
 
-Tcpv4TlsConn *tcpv4TlsHandshake(const Tcpv4ClaConfig *cfg,
-		Tcpv4TlsCreds *creds, int sock, int isServer,
-		const char *hostName)
+Tcpv4TlsConn *tcpv4TlsHandshake(const Tcpv4ClaConfig *cfg, Tcpv4TlsCreds *creds,
+		int sock, int isServer, const char *hostName)
 {
 	Tcpv4TlsConn *conn;
 	char	      err[192];
@@ -695,16 +748,19 @@ Tcpv4TlsConn *tcpv4TlsHandshake(const Tcpv4ClaConfig *cfg,
 
 	if (!isServer)
 	{
-		/*	RFC 9174 4.4.3: the ClientHello carries the passive
-		 *	entity's DNS name as server_name (never its node
-		 *	ID), and that name is what the certificate is
-		 *	checked against.  Saying so explicitly, NULL and
-		 *	all, is what Mbed TLS asks of a client that means
-		 *	to verify at all.				*/
+		/*
+		 * RFC 9174 4.4.3: the ClientHello carries the passive
+		 * entity's DNS name as server_name (never its node
+		 * ID), and that name is what the certificate is
+		 * checked against.  Saying so explicitly, NULL and
+		 * all, is what Mbed TLS asks of a client that means
+		 * to verify at all.
+		 */
 
 		rc = mbedtls_ssl_set_hostname(&conn->ssl,
-				(hostName != NULL && *hostName != '\0')
-				? hostName : NULL);
+				(hostName != NULL && *hostName != '\0') ?
+						hostName :
+						NULL);
 		if (rc != 0)
 		{
 			putErrmsg("tcpv4cla: can't set TLS server name.",
@@ -716,10 +772,12 @@ Tcpv4TlsConn *tcpv4TlsHandshake(const Tcpv4ClaConfig *cfg,
 
 	mbedtls_ssl_set_bio(&conn->ssl, conn, connSend, connRecv, NULL);
 
-	/*	The handshake is this connection's only user until it
-	 *	returns, so it takes no lock; a peer that stops talking part
-	 *	way through one must not hold the session's threads for
-	 *	ever.							*/
+	/*
+	 * The handshake is this connection's only user until it
+	 * returns, so it takes no lock; a peer that stops talking part
+	 * way through one must not hold the session's threads for
+	 * ever.
+	 */
 
 	deadline = monotonicSec() + TCPV4_TLS_HANDSHAKE_SEC;
 	for (;;)
@@ -727,15 +785,14 @@ Tcpv4TlsConn *tcpv4TlsHandshake(const Tcpv4ClaConfig *cfg,
 		time_t left;
 
 		rc = mbedtls_ssl_handshake(&conn->ssl);
-		if (rc != MBEDTLS_ERR_SSL_WANT_READ
-				&& rc != MBEDTLS_ERR_SSL_WANT_WRITE)
+		if (rc != MBEDTLS_ERR_SSL_WANT_READ &&
+				rc != MBEDTLS_ERR_SSL_WANT_WRITE)
 		{
 			break;
 		}
 
 		left = deadline - monotonicSec();
-		if (left <= 0 || waitFor(sock, eventsFor(rc),
-				(int) left * 1000) < 0)
+		if (left <= 0 || waitFor(sock, eventsFor(rc), (int) left * 1000) < 0)
 		{
 			rc = MBEDTLS_ERR_SSL_TIMEOUT;
 			break;
@@ -744,14 +801,17 @@ Tcpv4TlsConn *tcpv4TlsHandshake(const Tcpv4ClaConfig *cfg,
 
 	if (rc != 0)
 	{
-		uint32_t flags = cfg->noVerify ? 0
-				: mbedtls_ssl_get_verify_result(&conn->ssl);
+		uint32_t flags = cfg->noVerify ?
+				0 :
+				mbedtls_ssl_get_verify_result(&conn->ssl);
 
-		/*	Every bit is set when there is no verification
-		 *	result at all - a handshake that failed before the
-		 *	peer's certificate was ever weighed - so without
-		 *	this guard any handshake failure whatever would
-		 *	report the peer as revoked.			*/
+		/*
+		 * Every bit is set when there is no verification
+		 * result at all - a handshake that failed before the
+		 * peer's certificate was ever weighed - so without
+		 * this guard any handshake failure whatever would
+		 * report the peer as revoked.
+		 */
 
 		if (flags != 0 && flags != (uint32_t) -1)
 		{
@@ -764,8 +824,10 @@ Tcpv4TlsConn *tcpv4TlsHandshake(const Tcpv4ClaConfig *cfg,
 		return NULL;
 	}
 
-	/*	Verification ran alongside the handshake rather than
-	 *	stopping it, so the verdict is passed here.		*/
+	/*
+	 * Verification ran alongside the handshake rather than
+	 * stopping it, so the verdict is passed here.
+	 */
 
 	conn->peerAuthenticated = 0;
 	if (!cfg->noVerify)
@@ -782,20 +844,22 @@ Tcpv4TlsConn *tcpv4TlsHandshake(const Tcpv4ClaConfig *cfg,
 	return conn;
 }
 
-/*	*	*	Records		*	*	*	*	*/
+/* Records */
 
-/*	A session reads on one thread while its senders write on others (see
- *	tcpv4io.c), and Mbed TLS asks that a context be used by one thread
- *	at a time.  Reading and writing mostly keep to fields of their own,
- *	but not always: mbedtls_ssl_read answers a record that fails its
- *	integrity check with an alert, written through the same output
- *	buffer, record counter and cipher state that mbedtls_ssl_write is
- *	using.  So every call on the context is made under the connection's
- *	lock, and the lock is never held across a wait: a thread that finds
- *	the socket not ready lets go of it and polls, and a sender stuck on
- *	a full socket cannot keep the receiver from reading.  The lock
- *	serves its takers in turn (tcpv4tlslock.h), so neither can a
- *	receiver reading record after record keep the senders out.	*/
+/*
+ * A session reads on one thread while its senders write on others (see
+ * tcpv4io.c), and Mbed TLS asks that a context be used by one thread
+ * at a time.  Reading and writing mostly keep to fields of their own,
+ * but not always: mbedtls_ssl_read answers a record that fails its
+ * integrity check with an alert, written through the same output
+ * buffer, record counter and cipher state that mbedtls_ssl_write is
+ * using.  So every call on the context is made under the connection's
+ * lock, and the lock is never held across a wait: a thread that finds
+ * the socket not ready lets go of it and polls, and a sender stuck on
+ * a full socket cannot keep the receiver from reading.  The lock
+ * serves its takers in turn (tcpv4tlslock.h), so neither can a
+ * receiver reading record after record keep the senders out.
+ */
 
 static int writeAll(Tcpv4TlsConn *conn, const unsigned char *from, int len)
 {
@@ -814,8 +878,10 @@ static int writeAll(Tcpv4TlsConn *conn, const unsigned char *from, int len)
 			continue;
 		}
 
-		/*	A write that could not proceed is retried with the
-		 *	same octets, which is what Mbed TLS requires.	*/
+		/*
+		 * A write that could not proceed is retried with the
+		 * same octets, which is what Mbed TLS requires.
+		 */
 
 		if (n == MBEDTLS_ERR_SSL_WANT_WRITE)
 		{
@@ -829,10 +895,12 @@ static int writeAll(Tcpv4TlsConn *conn, const unsigned char *from, int len)
 
 		if (n == MBEDTLS_ERR_SSL_WANT_READ)
 		{
-			/*	Not something a TLS 1.3 write after the
-			 *	handshake asks for.  Whatever arrives is the
-			 *	receiver's to read, so this only gives it
-			 *	the chance to.				*/
+			/*
+			 * Not something a TLS 1.3 write after the
+			 * handshake asks for.  Whatever arrives is the
+			 * receiver's to read, so this only gives it
+			 * the chance to.
+			 */
 
 			oK(waitFor(conn->sock, POLLIN, 50));
 			continue;
@@ -896,8 +964,10 @@ int tcpv4TlsSend(Tcpv4TlsConn *conn, const void *data, int len)
 	return len;
 }
 
-/*	Mbed TLS has no record corking of its own, so the pieces are
- *	gathered here and written as one.				*/
+/*
+ * Mbed TLS has no record corking of its own, so the pieces are
+ * gathered here and written as one.
+ */
 
 void tcpv4TlsCork(Tcpv4TlsConn *conn)
 {
@@ -933,8 +1003,8 @@ int tcpv4TlsRecv(Tcpv4TlsConn *conn, void *into, int len)
 			return n;
 		}
 
-		if (n == MBEDTLS_ERR_SSL_WANT_READ
-				|| n == MBEDTLS_ERR_SSL_WANT_WRITE)
+		if (n == MBEDTLS_ERR_SSL_WANT_READ ||
+				n == MBEDTLS_ERR_SSL_WANT_WRITE)
 		{
 			if (waitFor(conn->sock, eventsFor(n), -1) < 0)
 			{
@@ -944,9 +1014,11 @@ int tcpv4TlsRecv(Tcpv4TlsConn *conn, void *into, int len)
 			continue;
 		}
 
-		/*	A TLS 1.3 peer may send a session ticket at any
-		 *	time; it is not application data, and not an
-		 *	error either.					*/
+		/*
+		 * A TLS 1.3 peer may send a session ticket at any
+		 * time; it is not application data, and not an
+		 * error either.
+		 */
 
 		if (n == MBEDTLS_ERR_SSL_RECEIVED_NEW_SESSION_TICKET)
 		{
@@ -955,12 +1027,12 @@ int tcpv4TlsRecv(Tcpv4TlsConn *conn, void *into, int len)
 
 		if (n == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY)
 		{
-			return 0; /* Orderly shutdown.			*/
+			return 0; /* Orderly shutdown. */
 		}
 
 		if (n == MBEDTLS_ERR_SSL_CONN_EOF)
 		{
-			return 0; /* Peer vanished; treat as EOF.	*/
+			return 0; /* Peer vanished; treat as EOF. */
 		}
 
 		return -1;
@@ -972,15 +1044,19 @@ int tcpv4TlsPeerAuthenticated(Tcpv4TlsConn *conn)
 	return conn == NULL ? 0 : conn->peerAuthenticated;
 }
 
-/*	*	*	Certificate profile	*	*	*	*/
+/* Certificate profile */
 
-/*	id-kp-bundleSecurity, the PKIX Extended Key Purpose RFC 9174 8.11
- *	registers for a certificate usable with TCPCL security, and which
- *	4.4.5 recommends requiring of one that carries an EKU at all.	*/
+/*
+ * id-kp-bundleSecurity, the PKIX Extended Key Purpose RFC 9174 8.11
+ * registers for a certificate usable with TCPCL security, and which
+ * 4.4.5 recommends requiring of one that carries an EKU at all.
+ */
 #define TCPV4_OID_BUNDLE_SECURITY MBEDTLS_OID_KP "\x23"
 
-/*	The peer's end-entity certificate, which is the one whose extensions
- *	govern this handshake, or NULL when there is none.		*/
+/*
+ * The peer's end-entity certificate, which is the one whose extensions
+ * govern this handshake, or NULL when there is none.
+ */
 
 static const mbedtls_x509_crt *peerCert(Tcpv4TlsConn *conn)
 {
@@ -1001,17 +1077,21 @@ int tcpv4TlsCheckKeyPurpose(Tcpv4TlsConn *conn)
 		return TCPV4_EKU_ERROR;
 	}
 
-	/*	An absent extension restricts nothing (RFC 5280 4.2.1.12);
-	 *	Mbed TLS leaves the list empty in that case.		*/
+	/*
+	 * An absent extension restricts nothing (RFC 5280 4.2.1.12);
+	 * Mbed TLS leaves the list empty in that case.
+	 */
 
 	if (crt->ext_key_usage.buf.p == NULL)
 	{
 		return TCPV4_EKU_ABSENT;
 	}
 
-	/*	RFC 9174 4.4.3 makes the active entity the TLS client and
-	 *	the passive entity the TLS server, so the purpose wanted of
-	 *	the peer is the one for the role opposite ours.		*/
+	/*
+	 * RFC 9174 4.4.3 makes the active entity the TLS client and
+	 * the passive entity the TLS server, so the purpose wanted of
+	 * the peer is the one for the role opposite ours.
+	 */
 
 	if (conn->isServer)
 	{
@@ -1024,8 +1104,7 @@ int tcpv4TlsCheckKeyPurpose(Tcpv4TlsConn *conn)
 		tlsPurposeLen = MBEDTLS_OID_SIZE(MBEDTLS_OID_SERVER_AUTH);
 	}
 
-	for (cursor = &crt->ext_key_usage; cursor != NULL;
-			cursor = cursor->next)
+	for (cursor = &crt->ext_key_usage; cursor != NULL; cursor = cursor->next)
 	{
 		const mbedtls_x509_buf *oid = &cursor->buf;
 
@@ -1034,12 +1113,13 @@ int tcpv4TlsCheckKeyPurpose(Tcpv4TlsConn *conn)
 			break;
 		}
 
-		/*	anyExtendedKeyUsage leaves the certificate usable
-		 *	for every purpose (RFC 5280 4.2.1.12), this one
-		 *	included.					*/
+		/*
+		 * anyExtendedKeyUsage leaves the certificate usable
+		 * for every purpose (RFC 5280 4.2.1.12), this one
+		 * included.
+		 */
 
-		if (MBEDTLS_OID_CMP(MBEDTLS_OID_ANY_EXTENDED_KEY_USAGE, oid)
-				== 0)
+		if (MBEDTLS_OID_CMP(MBEDTLS_OID_ANY_EXTENDED_KEY_USAGE, oid) == 0)
 		{
 			usable = 1;
 			forBundles = 1;
@@ -1053,9 +1133,8 @@ int tcpv4TlsCheckKeyPurpose(Tcpv4TlsConn *conn)
 			continue;
 		}
 
-		if (oid->len == tlsPurposeLen
-				&& memcmp(oid->p, tlsPurpose, tlsPurposeLen)
-					== 0)
+		if (oid->len == tlsPurposeLen &&
+				memcmp(oid->p, tlsPurpose, tlsPurposeLen) == 0)
 		{
 			usable = 1;
 		}
@@ -1078,31 +1157,38 @@ int tcpv4TlsCheckKeyUsage(Tcpv4TlsConn *conn)
 		return TCPV4_KU_ERROR;
 	}
 
-	/*	mbedtls_x509_crt_check_key_usage answers "is this use
-	 *	permitted", and an absent extension permits everything
-	 *	(RFC 5280 4.2.1.3), so the two are told apart by asking the
-	 *	certificate whether it carries the extension at all.	*/
+	/*
+	 * mbedtls_x509_crt_check_key_usage answers "is this use
+	 * permitted", and an absent extension permits everything
+	 * (RFC 5280 4.2.1.3), so the two are told apart by asking the
+	 * certificate whether it carries the extension at all.
+	 */
 
 	if (!tcpv4X509HasExtension(crt->v3_ext.p, crt->v3_ext.len,
-			(const unsigned char *) MBEDTLS_OID_KEY_USAGE,
-			MBEDTLS_OID_SIZE(MBEDTLS_OID_KEY_USAGE)))
+			    (const unsigned char *) MBEDTLS_OID_KEY_USAGE,
+			    MBEDTLS_OID_SIZE(MBEDTLS_OID_KEY_USAGE)))
 	{
 		return TCPV4_KU_ABSENT;
 	}
 
-	/*	RFC 9174 4.4.2 asks for digitalSignature, which is the bit
-	 *	a TLS 1.3 handshake uses: every cipher suite it offers
-	 *	authenticates the peer by a signature.			*/
+	/*
+	 * RFC 9174 4.4.2 asks for digitalSignature, which is the bit
+	 * a TLS 1.3 handshake uses: every cipher suite it offers
+	 * authenticates the peer by a signature.
+	 */
 
 	return mbedtls_x509_crt_check_key_usage(crt,
-			MBEDTLS_X509_KU_DIGITAL_SIGNATURE) == 0
-			? TCPV4_KU_OK : TCPV4_KU_WRONG;
+			       MBEDTLS_X509_KU_DIGITAL_SIGNATURE) == 0 ?
+			TCPV4_KU_OK :
+			TCPV4_KU_WRONG;
 }
 
-/*	*	*	NODE-ID authentication	*	*	*	*/
+/* NODE-ID authentication */
 
-/*	id-on-bundleEID, the PKIX Other Name Form RFC 9174 8.10 registers
- *	for a bundle endpoint ID.					*/
+/*
+ * id-on-bundleEID, the PKIX Other Name Form RFC 9174 8.10 registers
+ * for a bundle endpoint ID.
+ */
 #define TCPV4_OID_BUNDLE_EID MBEDTLS_OID_PKIX "\x08\x0b"
 
 int tcpv4TlsMatchNodeId(Tcpv4TlsConn *conn, const char *nodeId)
@@ -1116,8 +1202,10 @@ int tcpv4TlsMatchNodeId(Tcpv4TlsConn *conn, const char *nodeId)
 		return TCPV4_NODEID_ERROR;
 	}
 
-	/*	Only the end-entity certificate identifies the entity
-	 *	(RFC 9174 4.4.4.3).					*/
+	/*
+	 * Only the end-entity certificate identifies the entity
+	 * (RFC 9174 4.4.4.3).
+	 */
 
 	crt = peerCert(conn);
 	if (crt == NULL)
@@ -1139,15 +1227,18 @@ int tcpv4TlsMatchNodeId(Tcpv4TlsConn *conn, const char *nodeId)
 			break;
 		}
 
-		/*	A GeneralName is stored with its context tag; an
-		 *	otherName is [0], and its content is the type OID
-		 *	followed by the [0] EXPLICIT value (RFC 5280
-		 *	4.2.1.6).					*/
+		/*
+		 * A GeneralName is stored with its context tag; an
+		 * otherName is [0], and its content is the type OID
+		 * followed by the [0] EXPLICIT value (RFC 5280
+		 * 4.2.1.6).
+		 */
 
-		if ((cursor->buf.tag & (MBEDTLS_ASN1_TAG_CLASS_MASK
-					| MBEDTLS_ASN1_TAG_VALUE_MASK))
-				!= (MBEDTLS_ASN1_CONTEXT_SPECIFIC
-					| MBEDTLS_X509_SAN_OTHER_NAME))
+		if ((cursor->buf.tag &
+				    (MBEDTLS_ASN1_TAG_CLASS_MASK |
+						    MBEDTLS_ASN1_TAG_VALUE_MASK)) !=
+				(MBEDTLS_ASN1_CONTEXT_SPECIFIC |
+						MBEDTLS_X509_SAN_OTHER_NAME))
 		{
 			continue;
 		}
@@ -1162,21 +1253,21 @@ int tcpv4TlsMatchNodeId(Tcpv4TlsConn *conn, const char *nodeId)
 		oidLen = value[1];
 		if (oidLen > 0x7F || valueLen < 2 + oidLen)
 		{
-			continue; /* Not an OID short enough to be this one.*/
+			continue; /* Not an OID short enough to be this one. */
 		}
 
-		if (oidLen != MBEDTLS_OID_SIZE(TCPV4_OID_BUNDLE_EID)
-				|| memcmp(value + 2, TCPV4_OID_BUNDLE_EID,
-					oidLen) != 0)
+		if (oidLen != MBEDTLS_OID_SIZE(TCPV4_OID_BUNDLE_EID) ||
+				memcmp(value + 2, TCPV4_OID_BUNDLE_EID,
+						oidLen) != 0)
 		{
 			continue;
 		}
 
 		off = 2 + oidLen;
 		if (tcpv4X509BundleEid(value + off, valueLen - off, uri,
-				sizeof uri) < 0)
+				    sizeof uri) < 0)
 		{
-			continue; /* Malformed; not a NODE-ID we can use.*/
+			continue; /* Malformed; not a NODE-ID we can use. */
 		}
 
 		if (!tcpv4X509IsNodeId(uri))
@@ -1194,8 +1285,10 @@ int tcpv4TlsMatchNodeId(Tcpv4TlsConn *conn, const char *nodeId)
 	return found ? TCPV4_NODEID_FAILURE : TCPV4_NODEID_ABSENT;
 }
 
-/*	The session's threads have been joined by the time it is closed
- *	(see freeConn in tcpv4session.c), so the lock is not taken here.	*/
+/*
+ * The session's threads have been joined by the time it is closed
+ * (see freeConn in tcpv4session.c), so the lock is not taken here.
+ */
 
 void tcpv4TlsClose(Tcpv4TlsConn *conn, int graceful)
 {
@@ -1213,15 +1306,16 @@ void tcpv4TlsClose(Tcpv4TlsConn *conn, int graceful)
 			int    rc = mbedtls_ssl_close_notify(&conn->ssl);
 			time_t left;
 
-			if (rc != MBEDTLS_ERR_SSL_WANT_READ
-					&& rc != MBEDTLS_ERR_SSL_WANT_WRITE)
+			if (rc != MBEDTLS_ERR_SSL_WANT_READ &&
+					rc != MBEDTLS_ERR_SSL_WANT_WRITE)
 			{
-				break;	/*	Sent, or not to be.	*/
+				break; /* Sent, or not to be. */
 			}
 
 			left = deadline - monotonicSec();
-			if (left <= 0 || waitFor(conn->sock, eventsFor(rc),
-					(int) left * 1000) < 0)
+			if (left <= 0 ||
+					waitFor(conn->sock, eventsFor(rc),
+							(int) left * 1000) < 0)
 			{
 				break;
 			}
