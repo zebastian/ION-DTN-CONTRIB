@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// SPDX-FileCopyrightText: 2026 Sebastian Jennen
+
 /* mailcurl.c: libcurl SMTP/POP3 transport for the mail CLA. */
 
 // clang-format off

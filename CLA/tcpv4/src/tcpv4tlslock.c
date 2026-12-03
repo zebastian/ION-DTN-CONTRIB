@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// SPDX-FileCopyrightText: 2026 Sebastian Jennen
+
 /*
  * tcpv4tlslock.c: a lock that serves its waiters in turn; see
  * tcpv4tlslock.h.

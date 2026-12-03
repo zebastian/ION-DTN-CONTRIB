@@ -1,4 +1,6 @@
 #!/bin/sh
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 Sebastian Jennen
 #
 # Network fuzz test for the TCPCLv4 CLA: several clients at once open
 # sessions to a live tcpv4cla and feed each a corrupted RFC 9174 stream

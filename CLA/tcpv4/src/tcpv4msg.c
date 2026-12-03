@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// SPDX-FileCopyrightText: 2026 Sebastian Jennen
+
 /* tcpv4msg.c: TCPCLv4 wire-message codec (see tcpv4msg.h). */
 
 #include "tcpv4msg.h"

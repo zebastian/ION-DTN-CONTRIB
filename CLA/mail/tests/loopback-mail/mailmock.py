@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 Sebastian Jennen
 """Minimal SMTP + POP3 mock backing the mail CLA loopback test.
 
 Accepts mail on the SMTP port into a single in-memory mailbox and serves

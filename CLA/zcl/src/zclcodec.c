@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// SPDX-FileCopyrightText: 2026 Sebastian Jennen
+
 /*
  * zclcodec.c: wire format, compressor and receive state machine
  * of the zcl compressing tunnel CLA.

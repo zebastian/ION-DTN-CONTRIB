@@ -1,4 +1,6 @@
 #!/bin/sh
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 Sebastian Jennen
 #
 # Two-node test of bpdemux: node 2 (B) knows only ipn:1.1 on node 1
 # (A) and sends with stock bpsendfile, a data label in its class of

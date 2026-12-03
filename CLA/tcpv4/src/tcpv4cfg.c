@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// SPDX-FileCopyrightText: 2026 Sebastian Jennen
+
 /*
  * tcpv4cfg.c: configuration parsing for the TCPCLv4 convergence
  * layer adapter.

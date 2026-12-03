@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// SPDX-FileCopyrightText: 2026 Sebastian Jennen
+
 /*
  * tcpv4tls_openssl.c: OpenSSL backend for the TCPCLv4 convergence
  * layer (see tcpv4tls.h).

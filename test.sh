@@ -1,4 +1,6 @@
 #!/bin/sh
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 Sebastian Jennen
 # test.sh — run the test suites bundled with the ION-DTN-CONTRIB contributions.
 #
 # Exercises each selected contribution's tests/ folder, running every test

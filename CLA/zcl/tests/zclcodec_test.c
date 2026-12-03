@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// SPDX-FileCopyrightText: 2026 Sebastian Jennen
+
 /* zclcodec_test.c: unit tests for the zcl codec (no ION). */
 
 #include <stdint.h>

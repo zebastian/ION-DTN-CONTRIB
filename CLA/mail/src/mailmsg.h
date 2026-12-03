@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// SPDX-FileCopyrightText: 2026 Sebastian Jennen
+
 /*
  * mailmsg.h: encoding/framing core for the mail CLA (no ION,
  * no libcurl deps; unit-tested standalone).

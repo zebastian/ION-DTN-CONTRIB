@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 Sebastian Jennen
 """vgreport.py - sort the findings of a vgcheck run by whose code they lie in.
 
 usage: vgreport.py --root DIR [--root DIR ...] LOGDIR

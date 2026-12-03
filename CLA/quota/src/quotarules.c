@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// SPDX-FileCopyrightText: 2026 Sebastian Jennen
+
 /*
  * quotarules.c: rules, EID patterns, token buckets and the state
  * file format of the quota CLA (see quotarules.h).

@@ -1,4 +1,6 @@
 #!/bin/sh
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 Sebastian Jennen
 #
 # Two nodes through the broker configuration this CLA ships,
 # doc/broker/dtn.conf and dtn.acl: TLS with one client certificate per

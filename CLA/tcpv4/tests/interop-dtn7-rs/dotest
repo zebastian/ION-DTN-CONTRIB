@@ -1,4 +1,6 @@
 #!/bin/sh
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 Sebastian Jennen
 #
 # Inter-project TCPCLv4 interop test: ION-DTN (tcpv4cla) <-> dtn7-rs.
 #

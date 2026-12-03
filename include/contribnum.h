@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// SPDX-FileCopyrightText: 2026 Sebastian Jennen
+
 /*
  * contribnum.h: numbers from operator input, parsed without the
  * blind spots of atoi: the text must be a decimal

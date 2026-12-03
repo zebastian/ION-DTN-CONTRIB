@@ -1,4 +1,6 @@
 #!/bin/sh
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 Sebastian Jennen
 #
 # Protocol-behaviour tests for the TCPCLv4 CLA, driven by a synthetic
 # peer (peer.py) that speaks RFC 9174 directly.

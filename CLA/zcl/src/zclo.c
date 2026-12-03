@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// SPDX-FileCopyrightText: 2026 Sebastian Jennen
+
 /*
  * zclo.c: zcl convergence-layer output daemon.  Compresses the
  * bundles queued on its outduct into a zstd stream and sends

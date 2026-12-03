@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// SPDX-FileCopyrightText: 2026 Sebastian Jennen
+
 /*
  * ionmemexit.c: preloaded by vgcheck's "ionmem" wrappers, so that
  * the report can tell a process that ended normally

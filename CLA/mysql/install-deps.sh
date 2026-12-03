@@ -1,4 +1,6 @@
 #!/bin/sh
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 Sebastian Jennen
 # install-deps.sh — prerequisites for the MySQL CLA.
 #   (default)  build deps: MariaDB client dev library (MySQL C API).
 #   test       test deps:  a local MariaDB server + client for the loopback

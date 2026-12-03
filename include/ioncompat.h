@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// SPDX-FileCopyrightText: 2026 Sebastian Jennen
+
 /*
  * ioncompat.h -- the few pieces of ION's public API that the
  * contributions use and that ION releases before 4.1.4 do not

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// SPDX-FileCopyrightText: 2026 Sebastian Jennen
+
 /*
  * quiccla.c: BP QUIC convergence-layer daemon (draft-caini-dtn-quiccl).
  *

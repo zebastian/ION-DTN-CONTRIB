@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 Sebastian Jennen
 # analyze - static checks of the contributions' code, and a build with ION's
 # own compiler flags; fail on any finding that is not in the baseline.
 #

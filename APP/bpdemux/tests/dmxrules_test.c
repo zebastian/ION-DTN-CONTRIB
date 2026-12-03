@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// SPDX-FileCopyrightText: 2026 Sebastian Jennen
+
 /* dmxrules_test.c: unit tests for bpdemux's rules (no ION). */
 
 #include <stdint.h>

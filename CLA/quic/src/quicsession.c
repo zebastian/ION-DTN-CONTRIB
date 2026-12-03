@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// SPDX-FileCopyrightText: 2026 Sebastian Jennen
+
 /*
  * quicsession.c: ngtcp2 QUIC engine for the QUICCL convergence layer.
  * Accepts and initiates connections on one bound UDP

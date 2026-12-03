@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// SPDX-FileCopyrightText: 2026 Sebastian Jennen
+
 /*
  * fuzz_quicmsg.c: fuzz target for the QUICCL wire-message codec.
  *

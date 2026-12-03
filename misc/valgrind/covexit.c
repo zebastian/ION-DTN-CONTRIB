@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// SPDX-FileCopyrightText: 2026 Sebastian Jennen
+
 /*
  * covexit.c: preloaded by vgcheck's "coverage" wrappers, so that a
  * program that SIGTERM, SIGINT or SIGHUP would end

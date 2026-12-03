@@ -1,4 +1,6 @@
 #!/bin/sh
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 Sebastian Jennen
 # A run in private namespaces takes its broker and nodes with it when it
 # ends; only a run on the host (which leaves hostrun behind) has any to stop.
 export ION_NODE_LIST_DIR="$PWD"

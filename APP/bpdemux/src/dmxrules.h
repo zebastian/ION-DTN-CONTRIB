@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// SPDX-FileCopyrightText: 2026 Sebastian Jennen
+
 /*
  * dmxrules.h: the demux rules of bpdemux: a bundle's data label
  * picks the local service it is delivered to.  Plain

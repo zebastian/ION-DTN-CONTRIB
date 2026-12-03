@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// SPDX-FileCopyrightText: 2026 Sebastian Jennen
+
 /*
  * tcpv4cla.h: common definitions for the TCPCLv4 convergence
  * layer adapter (RFC 9174, TLS 1.3 via GnuTLS or

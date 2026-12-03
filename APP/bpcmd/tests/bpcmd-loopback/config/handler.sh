@@ -1,4 +1,6 @@
 #!/bin/sh
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 Sebastian Jennen
 # bpcmdd loopback test handler.  In the new model the bundle payload IS the
 # command line, so bpcmdd execs this script directly (empty stdin) with the
 # payload's remaining tokens as our arguments.

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// SPDX-FileCopyrightText: 2026 Sebastian Jennen
+
 /*
  * bpP.h -- selects the vendored copy of ION's private Bundle Protocol
  * header that matches the installed ION-DTN (see README in this

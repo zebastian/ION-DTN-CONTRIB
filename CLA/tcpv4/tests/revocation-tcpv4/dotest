@@ -1,4 +1,6 @@
 #!/bin/sh
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 Sebastian Jennen
 #
 # Certificate revocation test for the TCPCLv4 CLA (RFC 9174 4.4.4.1).
 #

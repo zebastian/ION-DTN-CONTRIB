@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 Sebastian Jennen
 #
 # Build a BPv7 bundle (RFC 9171) carrying a file, and hand it to a dtn7-rs
 # node through its HTTP API (POST /insert), which routes and forwards it as

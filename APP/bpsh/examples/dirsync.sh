@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 Sebastian Jennen
 # bpsh example: two-roundtrip directory sync over the Bundle Protocol.
 #
 # Mirrors the top-level files of a local directory onto a remote bpshd node

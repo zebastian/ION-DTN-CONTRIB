@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// SPDX-FileCopyrightText: 2026 Sebastian Jennen
+
 /* mailmsg_test.c: round-trip tests for the mail CLA core. */
 
 #include <stdio.h>

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// SPDX-FileCopyrightText: 2026 Sebastian Jennen
+
 /*
  * tcpv4nodeid.c: node ID handling for the TCPCLv4 convergence layer.
  * See tcpv4nodeid.h.

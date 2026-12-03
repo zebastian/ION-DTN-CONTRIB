@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// SPDX-FileCopyrightText: 2026 Sebastian Jennen
+
 /* quotarules_test.c: unit tests for the quota rules (no ION). */
 
 #define _POSIX_C_SOURCE 200809L /* strdup and friends. */

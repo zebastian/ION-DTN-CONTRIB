@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// SPDX-FileCopyrightText: 2026 Sebastian Jennen
+
 /*
  * mailcli.c: BP mail (POP3) convergence-layer input daemon.
  * Polls a mailbox, extracts bundles from each

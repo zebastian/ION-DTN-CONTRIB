@@ -1,4 +1,6 @@
 #!/bin/sh
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 Sebastian Jennen
 # A run in private namespaces takes its node with it when it ends; only a
 # run on the host (which leaves hostrun behind) has one to stop here.
 if [ -f hostrun ]; then

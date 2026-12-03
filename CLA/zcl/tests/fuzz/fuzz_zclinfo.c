@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// SPDX-FileCopyrightText: 2026 Sebastian Jennen
+
 /*
  * fuzz_zclinfo.c: libFuzzer target for zclBundleInfo, which reads
  * the bundles zclo is handed - built by other

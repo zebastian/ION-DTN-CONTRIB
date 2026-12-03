@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// SPDX-FileCopyrightText: 2026 Sebastian Jennen
+
 /*
  * quiccla.h: common definitions for the QUIC convergence layer
  * adapter (ngtcp2 + GnuTLS).

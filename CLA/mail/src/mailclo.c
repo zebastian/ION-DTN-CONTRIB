@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// SPDX-FileCopyrightText: 2026 Sebastian Jennen
+
 /*
  * mailclo.c: BP mail (SMTP) convergence-layer output daemon.
  * Sends each outbound bundle to a peer mailbox; an

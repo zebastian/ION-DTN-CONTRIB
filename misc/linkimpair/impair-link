@@ -1,4 +1,6 @@
 #!/bin/sh
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 Sebastian Jennen
 # impair-link - feed one UDP port's traffic to linkimpair, and stop doing so.
 #
 #   impair-link start <port> [queue]

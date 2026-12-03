@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// SPDX-FileCopyrightText: 2026 Sebastian Jennen
+
 /*
  * fuzz_mailmsg.c: fuzz target for the mail CLA's message codec.
  *

@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 Sebastian Jennen
 """A structure-aware network fuzzer for tcpv4cla (RFC 9174, plaintext).
 
 Each session it opens speaks enough TCPCLv4 to get somewhere - a contact

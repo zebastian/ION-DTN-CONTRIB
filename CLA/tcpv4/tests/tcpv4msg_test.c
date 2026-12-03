@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// SPDX-FileCopyrightText: 2026 Sebastian Jennen
+
 /*
  * tcpv4msg_test.c: round-trip unit tests for the TCPCLv4 codec.
  * Built and run via `make check`.

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// SPDX-FileCopyrightText: 2026 Sebastian Jennen
+
 /*
  * bptun_route_test.c: unit test of bptun's route table.  Needs no
  * ION; run by "make check".

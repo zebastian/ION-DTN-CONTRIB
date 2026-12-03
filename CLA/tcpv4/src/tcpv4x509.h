@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// SPDX-FileCopyrightText: 2026 Sebastian Jennen
+
 /*
  * tcpv4x509.h: certificate decoding shared by the TLS backends of
  * the TCPCLv4 convergence layer.

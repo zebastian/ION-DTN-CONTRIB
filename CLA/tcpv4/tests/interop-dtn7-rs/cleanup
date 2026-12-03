@@ -1,4 +1,6 @@
 #!/bin/sh
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 Sebastian Jennen
 # dtnd is the dtn7-rs daemon only when it says so (IBR-DTN and DTNME install
 # a dtnd too), and then only the one serving this test's web port.
 for pid in $(pgrep -x dtnd 2>/dev/null); do

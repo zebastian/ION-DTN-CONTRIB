@@ -1,4 +1,6 @@
 #!/bin/sh
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 Sebastian Jennen
 # install-deps.sh — prerequisites for the mail CLA.
 #   (default)  build deps: libcurl development headers (SMTP + POP3).
 #   test       test deps:  Python 3 (the loopback test uses a bundled

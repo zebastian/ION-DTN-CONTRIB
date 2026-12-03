@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// SPDX-FileCopyrightText: 2026 Sebastian Jennen
+
 /*
  * dmxrecv.c: test receiver for bpdemux's integration test.  Opens
  * an endpoint and prints one line per bundle:

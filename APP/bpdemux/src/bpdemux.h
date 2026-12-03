@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// SPDX-FileCopyrightText: 2026 Sebastian Jennen
+
 /*
  * bpdemux.h: definitions shared by bpdemuxd and bpdemuxadmin.
  *

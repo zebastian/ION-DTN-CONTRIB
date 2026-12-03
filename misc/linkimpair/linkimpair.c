@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// SPDX-FileCopyrightText: 2026 Sebastian Jennen
+
 /*
  * linkimpair.c - NFQUEUE link impairment daemon for ION-DTN benchmarks.
  *

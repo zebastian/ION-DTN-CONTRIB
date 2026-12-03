@@ -1,4 +1,6 @@
 #!/bin/sh
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 Sebastian Jennen
 # bpcmdd example handler: onboard computer health snapshot.
 #
 #   health.sh        one-line status: uptime, load, memory, CPU temp

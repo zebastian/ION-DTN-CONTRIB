@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// SPDX-FileCopyrightText: 2026 Sebastian Jennen
+
 /* zclcla.h: common definitions for the zcl CLA daemons. */
 
 #ifndef ZCLCLA_H

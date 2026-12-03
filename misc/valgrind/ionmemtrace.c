@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// SPDX-FileCopyrightText: 2026 Sebastian Jennen
+
 /*
  * ionmemtrace.c: start, or report, ION's allocation traces for
  * vgcheck's "ionmem" tool.

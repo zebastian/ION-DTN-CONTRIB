@@ -1,4 +1,6 @@
 #!/bin/sh
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 Sebastian Jennen
 # install-deps.sh — prerequisites for the MQTT CLA.
 #   (default)  build deps: Eclipse Paho MQTT C client (TLS-capable) + headers.
 #   test       test deps:  a local mosquitto broker + clients for the

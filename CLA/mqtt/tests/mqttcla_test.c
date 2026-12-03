@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// SPDX-FileCopyrightText: 2026 Sebastian Jennen
+
 /*
  * mqttcla_test.c: tests of the MQTT CLA's command-line and duct
  * name handling (src/mqttcla.h).

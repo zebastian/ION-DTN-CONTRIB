@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// SPDX-FileCopyrightText: 2026 Sebastian Jennen
+
 /*
  * zcli.c: zcl convergence-layer input daemon.  Receives the carrier
  * bundles sent to the endpoint that names its induct,

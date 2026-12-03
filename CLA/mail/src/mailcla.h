@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// SPDX-FileCopyrightText: 2026 Sebastian Jennen
+
 /* mailcla.h: common definitions for the mail CLA daemons. */
 
 #ifndef MAILCLA_H

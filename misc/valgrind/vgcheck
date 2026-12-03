@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 Sebastian Jennen
 # vgcheck - run the contributions' unit tests and tests/ folders under
 # valgrind (memcheck, helgrind, drd), the compiler's sanitizers (tsan:
 # ThreadSanitizer; asan: AddressSanitizer with UBSan and LeakSanitizer) and

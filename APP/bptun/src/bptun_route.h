@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// SPDX-FileCopyrightText: 2026 Sebastian Jennen
+
 /*
  * bptun_route.h: the route table of bptun, mapping the destination
  * address of an IP packet to the endpoint ID of the

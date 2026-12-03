@@ -1,4 +1,6 @@
 #!/bin/sh
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 Sebastian Jennen
 # Cleanup script for MQTT CLA loopback test
 pkill -9 -f "mqttcli" 2>/dev/null
 pkill -9 -f "mqttclo" 2>/dev/null

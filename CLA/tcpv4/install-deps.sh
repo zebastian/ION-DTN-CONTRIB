@@ -1,4 +1,6 @@
 #!/bin/sh
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 Sebastian Jennen
 # install-deps.sh — prerequisites for the TCPCLv4 CLA.
 #   (default)  build deps: OpenSSL dev, the TLS 1.3 backend configure
 #              picks first (RFC 9174 4.4.3); the backend needs OpenSSL 3.0.

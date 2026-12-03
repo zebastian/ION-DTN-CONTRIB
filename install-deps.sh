@@ -1,4 +1,6 @@
 #!/bin/sh
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 Sebastian Jennen
 # install-deps.sh — install prerequisites for ION-DTN-CONTRIB.
 #
 # Build mode (default) installs the general toolchain plus each selected

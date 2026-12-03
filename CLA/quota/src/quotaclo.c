@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// SPDX-FileCopyrightText: 2026 Sebastian Jennen
+
 /*
  * quotaclo.c: quota convergence-layer output daemon.  Shapes the
  * bundles bpclm queues on its outduct by the rules

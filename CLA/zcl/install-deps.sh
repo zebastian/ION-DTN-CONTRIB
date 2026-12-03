@@ -1,4 +1,6 @@
 #!/bin/sh
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 Sebastian Jennen
 # install-deps.sh — prerequisites for the zcl CLA.
 #   (default)  build deps: libzstd development headers.
 #   test       test deps:  none beyond ION's own udpcli/udpclo, which

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// SPDX-FileCopyrightText: 2026 Sebastian Jennen
+
 /*
  * tcpv4cla.c: BP TCPCLv4 convergence-layer daemon (RFC 9174).
  *

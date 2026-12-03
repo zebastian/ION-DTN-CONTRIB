@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// SPDX-FileCopyrightText: 2026 Sebastian Jennen
+
 /*
  * tcpv4nodeid_test.c: unit tests for node ID comparison.
  * Built and run via `make check`.

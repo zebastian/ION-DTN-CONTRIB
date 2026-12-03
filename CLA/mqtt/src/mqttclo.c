@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// SPDX-FileCopyrightText: 2026 Sebastian Jennen
+
 /*
  * mqttclo.c: BP MQTT-based convergence-layer output
  * daemon.  Publishes bundles to an MQTT broker

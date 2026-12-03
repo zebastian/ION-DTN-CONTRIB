@@ -1,4 +1,6 @@
 #!/bin/sh
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 Sebastian Jennen
 # install-deps.sh — prerequisites for bpsh / bpshd.
 #   (default)  build deps: none beyond the general toolchain.
 #   test       test deps:  rsync, exercised by the loopback test's sync case.

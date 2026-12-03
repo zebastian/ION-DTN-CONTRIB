@@ -1,4 +1,6 @@
 #!/bin/sh
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 Sebastian Jennen
 # install-deps.sh — prerequisites for the QUIC CLA (ngtcp2 + GnuTLS).
 #   (default)  build deps: ngtcp2 core + GnuTLS crypto backend + GnuTLS dev.
 #   test       test deps:  none beyond the build deps (loopback uses the

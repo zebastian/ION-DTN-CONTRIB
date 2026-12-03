@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// SPDX-FileCopyrightText: 2026 Sebastian Jennen
+
 /* quicmsg.c: QUICCL wire-message codec (see quicmsg.h). */
 
 #include "quicmsg.h"

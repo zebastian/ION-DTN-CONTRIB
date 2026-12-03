@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// SPDX-FileCopyrightText: 2026 Sebastian Jennen
+
 /*
  * quicmsg_test.c: round-trip unit tests for the QUICCL codec.
  * Built and run via `make check`.

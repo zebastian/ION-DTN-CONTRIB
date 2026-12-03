@@ -1,4 +1,6 @@
 #!/bin/sh
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 Sebastian Jennen
 for f in bptunA.pid bptunB.pid nsA.pid nsB.pid server.pid; do
     [ -f "$f" ] && kill "$(cat "$f")" >/dev/null 2>&1
 done

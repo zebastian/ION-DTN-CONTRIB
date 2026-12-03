@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// SPDX-FileCopyrightText: 2026 Sebastian Jennen
+
 /*
  * quicudp.c: UDP GSO/GRO offload for the QUICCL convergence layer
  * (see quicudp.h).

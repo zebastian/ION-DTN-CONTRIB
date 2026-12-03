@@ -1,4 +1,6 @@
 #!/bin/sh
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 Sebastian Jennen
 # install-deps.sh — prerequisites for bptun.
 #   (default)  build deps: none beyond the general toolchain (Linux headers).
 #   test       test deps:  util-linux (unshare, nsenter), iproute2,

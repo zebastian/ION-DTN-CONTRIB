@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 Sebastian Jennen
 """summarize.py - collect what analyze's tools reported about the
 contributions' code, and compare it with the baseline.
 

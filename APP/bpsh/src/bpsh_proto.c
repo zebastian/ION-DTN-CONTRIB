@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// SPDX-FileCopyrightText: 2026 Sebastian Jennen
+
 /*
  * bpsh_proto.c: CBOR encode/decode for the bpsh wire format, plus the
  * shared frame send/receive helpers used by bpsh and bpshd.

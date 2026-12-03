@@ -1,4 +1,6 @@
 #!/bin/sh
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 Sebastian Jennen
 # bpcmdd example handler: spacecraft-style UTC time reference, wired to ION.
 #
 # ION tracks UTC as a correction to the free-running onboard clock:

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// SPDX-FileCopyrightText: 2026 Sebastian Jennen
+
 /*
  * bpdemuxd.c: demux daemon.  Owns one local ipn endpoint and moves
  * every bundle delivered to it on to the local

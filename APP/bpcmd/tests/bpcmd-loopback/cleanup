@@ -1,4 +1,6 @@
 #!/bin/sh
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 Sebastian Jennen
 killm f >/dev/null 2>&1
 pkill -f "bpcmdd ipn:1.5" >/dev/null 2>&1
 pkill -f "bpcmdd -n ipn:1.7" >/dev/null 2>&1

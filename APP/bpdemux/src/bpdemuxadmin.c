@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// SPDX-FileCopyrightText: 2026 Sebastian Jennen
+
 /*
  * bpdemuxadmin.c: administration of bpdemux's rules, in the manner
  * of ION's other admin programs: commands from a

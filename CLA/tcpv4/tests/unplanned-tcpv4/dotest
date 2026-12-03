@@ -1,4 +1,6 @@
 #!/bin/sh
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 Sebastian Jennen
 #
 # Test of a tcpv4 outduct that no plan cites, as a shaper or tunnel CLA
 # hands its bundles on to (quotaclo; zclo -T): neither can have its target

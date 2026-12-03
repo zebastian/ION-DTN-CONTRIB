@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 Sebastian Jennen
 """A synthetic TCPCLv4 (RFC 9174) peer, for driving tcpv4cla's error paths.
 
 The standard BP tools can exercise a convergence layer's happy path but

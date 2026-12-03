@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// SPDX-FileCopyrightText: 2026 Sebastian Jennen
+
 /*
  * quicsession.h: ngtcp2 + GnuTLS QUIC engine for the QUICCL
  * convergence layer.

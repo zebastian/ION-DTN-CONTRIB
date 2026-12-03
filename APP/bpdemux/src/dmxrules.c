@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// SPDX-FileCopyrightText: 2026 Sebastian Jennen
+
 /* dmxrules.c: demux rules of bpdemux (see dmxrules.h). */
 
 #include "dmxrules.h"

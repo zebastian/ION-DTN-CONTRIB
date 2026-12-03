@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// SPDX-FileCopyrightText: 2026 Sebastian Jennen
+
 /*
  * mqttcli.c: BP MQTT-based convergence-layer input
  * daemon.  Subscribes to an MQTT broker topic

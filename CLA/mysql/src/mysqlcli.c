@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// SPDX-FileCopyrightText: 2026 Sebastian Jennen
+
 /*
  * mysqlcli.c: BP MySQL-based convergence-layer input daemon.
  * Reads bundles addressed to this node (dst_eid =

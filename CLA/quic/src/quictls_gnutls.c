@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// SPDX-FileCopyrightText: 2026 Sebastian Jennen
+
 /*
  * quictls_gnutls.c: GnuTLS backend for the QUIC convergence
  * layer (see quictls.h).

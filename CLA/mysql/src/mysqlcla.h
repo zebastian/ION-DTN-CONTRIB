@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// SPDX-FileCopyrightText: 2026 Sebastian Jennen
+
 /*
  * mysqlcla.h: common definitions for the MySQL convergence
  * layer adapter modules.

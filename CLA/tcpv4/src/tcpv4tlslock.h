@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// SPDX-FileCopyrightText: 2026 Sebastian Jennen
+
 /*
  * tcpv4tlslock.h: a lock that serves its waiters in turn, for the TLS
  * backends of the TCPCLv4 convergence layer whose
