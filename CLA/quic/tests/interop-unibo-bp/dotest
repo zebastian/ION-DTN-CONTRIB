@@ -1,4 +1,4 @@
-#!/usr/bin/env bash
+#!/bin/sh
 #
 # Inter-project QUIC CLA interop test: ION-DTN <-> Unibo-BP.
 #
@@ -23,6 +23,9 @@
 # UNIBO_BP_BIN_DIR to an install bin dir if they live elsewhere).  The test
 # SKIPs (exit 2) when either stack, or openssl, is unavailable.
 #
+
+# Tear ION down on every exit path, a skip or a failure included.
+trap 'killm f >/dev/null 2>&1' EXIT
 
 ION_PORT="${ION_PORT:-4570}"      # ION quiccla induct (unibo outduct target)
 UNIBO_PORT="${UNIBO_PORT:-4571}"  # Unibo-BP quiccl induct (ION outduct target)
@@ -56,141 +59,140 @@ fail() { echo "FAILURE: $1"; FAIL=1; }
 ubp() { ( cd "$UNIBODIR" && unset UNIBO_BP && "$@" ); }
 
 if [ -n "$UNIBO_BP_BIN_DIR" ]; then
-	PATH="$UNIBO_BP_BIN_DIR:$PATH"
+    PATH="$UNIBO_BP_BIN_DIR:$PATH"
 fi
 
 for t in quiccla ionadmin bpadmin bpsendfile bprecvfile openssl; do
-	if ! command -v "$t" >/dev/null 2>&1; then
-		echo "SKIP: ION tool '$t' not found."
-		exit 2
-	fi
+    if ! command -v "$t" >/dev/null 2>&1; then
+        echo "SKIP: ION tool '$t' not found."
+        exit 2
+    fi
 done
 
 for t in unibo-bp unibo-bp-admin unibo-bp-quiccl unibo-bp-sink \
-	unibo-bp-send unibo-bp-utility; do
-	if ! command -v "$t" >/dev/null 2>&1; then
-		echo "SKIP: Unibo-BP tool '$t' not found"
-		echo "      (set UNIBO_BP_BIN_DIR to the Unibo-BP install bin dir)."
-		exit 2
-	fi
+    unibo-bp-send unibo-bp-utility; do
+    if ! command -v "$t" >/dev/null 2>&1; then
+        echo "SKIP: Unibo-BP tool '$t' not found"
+        echo "      (set UNIBO_BP_BIN_DIR to the Unibo-BP install bin dir)."
+        exit 2
+    fi
 done
 
 kill_everything() {
-	pkill -9 -f "quiccla" 2>/dev/null
-	( cd "$UNIBODIR" 2>/dev/null && unset UNIBO_BP && unibo-bp-admin stop ) \
-		>/dev/null 2>&1
-	pkill -9 -f "unibo-bp start" 2>/dev/null
-	pkill -9 -f "unibo-bp-quiccl" 2>/dev/null
-	pkill -9 -f "unibo-bp-sink" 2>/dev/null
-	ionstop >/dev/null 2>&1
-	killm >/dev/null 2>&1
+    pkill -9 -f "quiccla" 2>/dev/null
+    ( cd "$UNIBODIR" 2>/dev/null && unset UNIBO_BP && unibo-bp-admin stop ) \
+        >/dev/null 2>&1
+    pkill -9 -f "unibo-bp start" 2>/dev/null
+    pkill -9 -f "unibo-bp-quiccl" 2>/dev/null
+    pkill -9 -f "unibo-bp-sink" 2>/dev/null
+    ionstop >/dev/null 2>&1
+    killm f >/dev/null 2>&1
 }
 
 # --- ION node lifecycle -------------------------------------------------
 ion_start() {
-	echo "  Starting ION node (ipn:1)..."
-	ionadmin "${CONFIGDIR}/interop.ionrc" >/dev/null 2>&1
-	sleep 1
-	bpadmin "${CONFIGDIR}/interop_runtime.bprc" >/dev/null 2>&1
-	for i in 1 2 3 4 5 6 7 8 9 10; do
-		pgrep -f "quiccla" >/dev/null && break
-		sleep 1
-	done
-	sleep 1
-	if ! pgrep -f "quiccla" >/dev/null; then
-		echo "  ERROR: ION QUIC CLA daemon did not start."
-		tail -20 ion.log 2>/dev/null
-		return 1
-	fi
-	return 0
+    echo "  Starting ION node (ipn:1)..."
+    ionadmin "${CONFIGDIR}/interop.ionrc" >/dev/null 2>&1
+    sleep 1
+    bpadmin "${CONFIGDIR}/interop_runtime.bprc" >/dev/null 2>&1
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+        pgrep -f "quiccla" >/dev/null && break
+        sleep 1
+    done
+    sleep 1
+    if ! pgrep -f "quiccla" >/dev/null; then
+        echo "  ERROR: ION QUIC CLA daemon did not start."
+        tail -20 ion.log 2>/dev/null
+        return 1
+    fi
+    return 0
 }
 
 ion_stop() {
-	pkill -9 -f "quiccla" 2>/dev/null
-	ionstop >/dev/null 2>&1
-	sleep 1
-	killm >/dev/null 2>&1
+    pkill -9 -f "quiccla" 2>/dev/null
+    ionstop >/dev/null 2>&1
+    sleep 1
+    killm f >/dev/null 2>&1
 }
 
 # --- Unibo-BP node lifecycle --------------------------------------------
 # $1 = 1 to also add a Unibo outduct toward ION (phase 2), 0 for none.
 unibo_start() {
-	local add_outduct="$1"
-	local reftime
+    _us_add_outduct="$1"
 
-	rm -rf "$UNIBODIR"
-	mkdir -p "$UNIBODIR"
-	cp "$CERT" "$UNIBODIR/cert.pem"
-	cp "$KEY" "$UNIBODIR/key.pem"
+    rm -rf "$UNIBODIR"
+    mkdir -p "$UNIBODIR"
+    cp "$CERT" "$UNIBODIR/cert.pem"
+    cp "$KEY" "$UNIBODIR/key.pem"
 
-	echo "  Starting Unibo-BP node (ipn:2)..."
-	ubp unibo-bp start --set-storage-size 50000000 \
-		--dtn-admin dtn://node2.dtn/ --ipn-admin ipn:2.0 --daemon \
-		>/dev/null 2>&1
-	sleep 3
-	if ! pgrep -f "unibo-bp start" >/dev/null; then
-		echo "  SKIP: Unibo-BP node failed to start."
-		return 2
-	fi
+    echo "  Starting Unibo-BP node (ipn:2)..."
+    ubp unibo-bp start --set-storage-size 50000000 \
+        --dtn-admin dtn://node2.dtn/ --ipn-admin ipn:2.0 --daemon \
+        >/dev/null 2>&1
+    sleep 3
+    if ! pgrep -f "unibo-bp start" >/dev/null; then
+        echo "  SKIP: Unibo-BP node failed to start."
+        return 2
+    fi
 
-	# Debug logging surfaces Unibo's per-bundle QUICCLA receive events.
-	ubp unibo-bp-admin logger --set-log-level debug >/dev/null 2>&1
-	reftime=$(unibo-bp-utility --get-utc-time +0 2>/dev/null)
-	ubp unibo-bp-admin region home --register-node ipn:1.0 >/dev/null 2>&1
-	ubp unibo-bp-admin region home --register-node ipn:2.0 >/dev/null 2>&1
-	ubp unibo-bp-admin routing cgr --set-reference-time "$reftime" \
-		>/dev/null 2>&1
-	ubp unibo-bp-admin range add --start-time +0 --end-time +86400 \
-		--sender ipn:1.0 --receiver ipn:2.0 --owlt 0 \
-		--reference-time "$reftime" >/dev/null 2>&1
-	ubp unibo-bp-admin range add --start-time +0 --end-time +86400 \
-		--sender ipn:2.0 --receiver ipn:1.0 --owlt 0 \
-		--reference-time "$reftime" >/dev/null 2>&1
-	ubp unibo-bp-admin contact add --start-time +0 --end-time +86400 \
-		--sender ipn:1.0 --receiver ipn:2.0 --xmit-rate 1000000 \
-		--reference-time "$reftime" >/dev/null 2>&1
-	ubp unibo-bp-admin contact add --start-time +0 --end-time +86400 \
-		--sender ipn:2.0 --receiver ipn:1.0 --xmit-rate 1000000 \
-		--reference-time "$reftime" >/dev/null 2>&1
+    # Debug logging surfaces Unibo's per-bundle QUICCLA receive events.
+    ubp unibo-bp-admin logger --set-log-level debug >/dev/null 2>&1
+    _us_reftime=$(unibo-bp-utility --get-utc-time +0 2>/dev/null)
+    ubp unibo-bp-admin region home --register-node ipn:1.0 >/dev/null 2>&1
+    ubp unibo-bp-admin region home --register-node ipn:2.0 >/dev/null 2>&1
+    ubp unibo-bp-admin routing cgr --set-reference-time "$_us_reftime" \
+        >/dev/null 2>&1
+    ubp unibo-bp-admin range add --start-time +0 --end-time +86400 \
+        --sender ipn:1.0 --receiver ipn:2.0 --owlt 0 \
+        --reference-time "$_us_reftime" >/dev/null 2>&1
+    ubp unibo-bp-admin range add --start-time +0 --end-time +86400 \
+        --sender ipn:2.0 --receiver ipn:1.0 --owlt 0 \
+        --reference-time "$_us_reftime" >/dev/null 2>&1
+    ubp unibo-bp-admin contact add --start-time +0 --end-time +86400 \
+        --sender ipn:1.0 --receiver ipn:2.0 --xmit-rate 1000000 \
+        --reference-time "$_us_reftime" >/dev/null 2>&1
+    ubp unibo-bp-admin contact add --start-time +0 --end-time +86400 \
+        --sender ipn:2.0 --receiver ipn:1.0 --xmit-rate 1000000 \
+        --reference-time "$_us_reftime" >/dev/null 2>&1
 
-	ubp unibo-bp-quiccl --daemon >/dev/null 2>&1
-	sleep 2
-	ubp unibo-bp-admin quiccl induct add --port "$UNIBO_PORT" >/dev/null 2>&1
-	if [ "$add_outduct" = "1" ]; then
-		ubp unibo-bp-admin quiccl outduct add --peer ipn:1.0 \
-			--hostname 127.0.0.1 --port "$ION_PORT" >/dev/null 2>&1
-	fi
+    ubp unibo-bp-quiccl --daemon >/dev/null 2>&1
+    sleep 2
+    ubp unibo-bp-admin quiccl induct add --port "$UNIBO_PORT" >/dev/null 2>&1
+    if [ "$_us_add_outduct" = "1" ]; then
+        ubp unibo-bp-admin quiccl outduct add --peer ipn:1.0 \
+            --hostname 127.0.0.1 --port "$ION_PORT" >/dev/null 2>&1
+    fi
 
-	# Data sink at ipn:2.7 (no bundle-size limit, unlike the echo service).
-	ubp unibo-bp-sink ipn:2.7 > "$UNIBODIR/sink.out" 2>&1 &
-	sleep 3
+    # Data sink at ipn:2.7 (no bundle-size limit, unlike the echo service).
+    ubp unibo-bp-sink ipn:2.7 > "$UNIBODIR/sink.out" 2>&1 &
+    sleep 3
 
-	if ! pgrep -f "unibo-bp-quiccl" >/dev/null; then
-		echo "  ERROR: Unibo-BP QUIC CLA daemon is not running."
-		grep QUICCLA "$UNIBODIR"/unibo-bp.log 2>/dev/null | tail -8
-		return 1
-	fi
-	return 0
+    if ! pgrep -f "unibo-bp-quiccl" >/dev/null; then
+        echo "  ERROR: Unibo-BP QUIC CLA daemon is not running."
+        grep QUICCLA "$UNIBODIR"/unibo-bp.log 2>/dev/null | tail -8
+        return 1
+    fi
+    return 0
 }
 
 unibo_stop() {
-	( cd "$UNIBODIR" 2>/dev/null && unset UNIBO_BP && \
-		unibo-bp-admin quiccl stop ) >/dev/null 2>&1
-	( cd "$UNIBODIR" 2>/dev/null && unset UNIBO_BP && \
-		unibo-bp-admin stop ) >/dev/null 2>&1
-	sleep 1
-	pkill -9 -f "unibo-bp-sink" 2>/dev/null
-	pkill -9 -f "unibo-bp-quiccl" 2>/dev/null
-	pkill -9 -f "unibo-bp start" 2>/dev/null
+    ( cd "$UNIBODIR" 2>/dev/null && unset UNIBO_BP && \
+        unibo-bp-admin quiccl stop ) >/dev/null 2>&1
+    ( cd "$UNIBODIR" 2>/dev/null && unset UNIBO_BP && \
+        unibo-bp-admin stop ) >/dev/null 2>&1
+    sleep 1
+    pkill -9 -f "unibo-bp-sink" 2>/dev/null
+    pkill -9 -f "unibo-bp-quiccl" 2>/dev/null
+    pkill -9 -f "unibo-bp start" 2>/dev/null
 }
 
 # Did Unibo-BP receive a bundle over QUICCL since its log was (re)created?
 unibo_received() {
-	grep -q "received successfully" "$UNIBODIR"/unibo-bp.log 2>/dev/null
+    grep -q "received successfully" "$UNIBODIR"/unibo-bp.log 2>/dev/null
 }
 
 echo "Killing old ION / Unibo-BP..."
-killm >/dev/null 2>&1
+killm f >/dev/null 2>&1
 kill_everything
 ./cleanup 2>/dev/null
 sleep 1
@@ -199,18 +201,18 @@ rm -rf "$UNIBODIR"
 
 echo "Generating self-signed certificate..."
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
-	-keyout "$KEY" -out "$CERT" -days 1 -nodes -subj "/CN=localhost" \
-	>/dev/null 2>&1
+    -keyout "$KEY" -out "$CERT" -days 1 -nodes -subj "/CN=localhost" \
+    >/dev/null 2>&1
 if [ ! -f "$CERT" ] || [ ! -f "$KEY" ]; then
-	echo "SKIP: could not generate a certificate."
-	exit 2
+    echo "SKIP: could not generate a certificate."
+    exit 2
 fi
 
 sed -e "s|ION_INDUCT|${ION_INDUCT}|g" -e "s|UNIBO_OUTDUCT|${UNIBO_OUTDUCT}|g" \
-	-e "s|CERT|${CERT}|g" -e "s|KEY|${KEY}|g" \
-	"${CONFIGDIR}/interop.bprc" > "${CONFIGDIR}/interop_runtime.bprc"
+    -e "s|CERT|${CERT}|g" -e "s|KEY|${KEY}|g" \
+    "${CONFIGDIR}/interop.bprc" > "${CONFIGDIR}/interop_runtime.bprc"
 sed -e "s|UNIBO_OUTDUCT|${UNIBO_OUTDUCT}|g" \
-	"${CONFIGDIR}/interop.ipnrc" > "${CONFIGDIR}/interop_runtime.ipnrc"
+    "${CONFIGDIR}/interop.ipnrc" > "${CONFIGDIR}/interop_runtime.ipnrc"
 
 # ======================================================================
 # Phase 1: ION is the active peer (ION opens the one connection).
@@ -221,8 +223,8 @@ ion_start || { fail "ION did not start (phase 1)."; kill_everything; exit 1; }
 unibo_start 0
 rc=$?
 if [ "$rc" = "2" ]; then
-	echo "SKIP: Unibo-BP unavailable."
-	kill_everything; rm -rf "$UNIBODIR"; exit 2
+    echo "SKIP: Unibo-BP unavailable."
+    kill_everything; rm -rf "$UNIBODIR"; exit 2
 fi
 [ "$rc" = "0" ] || fail "Unibo-BP did not start (phase 1)."
 
@@ -230,12 +232,13 @@ fi
 echo "Phase 1a: ION (ipn:1.4) -> Unibo-BP sink (ipn:2.7)..."
 head -c 4000 /dev/urandom | base64 | head -c 4000 > payload_i2u
 bpsendfile ipn:1.4 ipn:2.7 payload_i2u >/dev/null 2>&1
-for w in 1 2 3 4 5 6 7 8; do unibo_received && break; sleep 1; done
+for _ in 1 2 3 4 5 6 7 8; do unibo_received && break; sleep 1; done
 if unibo_received; then
-	echo "  PASS: ION bundle delivered to Unibo-BP over QUIC."
+    echo "  PASS: ION bundle delivered to Unibo-BP over QUIC."
 else
-	fail "ION -> Unibo-BP delivery failed."
-	grep QUICCLA "$UNIBODIR"/unibo-bp.log 2>/dev/null | tail -8 | sed 's/^/    /'
+    fail "ION -> Unibo-BP delivery failed."
+    grep QUICCLA "$UNIBODIR"/unibo-bp.log 2>/dev/null | tail -8 |
+        sed 's/^/    /'
 fi
 
 # Unibo -> ION over the SAME connection (Unibo has no outduct to ION, so it
@@ -246,15 +249,15 @@ rm -f testfile*
 bprecvfile ipn:1.2 & RP=$!
 sleep 1
 ubp unibo-bp-send --source ipn:2.9 --destination ipn:1.2 \
-	--payload-file "$(pwd)/payload_u2i" --lifetime 300 >/dev/null 2>&1
-for w in 1 2 3 4 5 6 7 8; do
-	[ -f testfile1 ] && cmp -s payload_u2i testfile1 && break
-	sleep 1
+    --payload-file "$(pwd)/payload_u2i" --lifetime 300 >/dev/null 2>&1
+for _ in 1 2 3 4 5 6 7 8; do
+    [ -f testfile1 ] && cmp -s payload_u2i testfile1 && break
+    sleep 1
 done
 if [ -f testfile1 ] && cmp -s payload_u2i testfile1; then
-	echo "  PASS: Unibo-BP replied to ION over the ION-opened session."
+    echo "  PASS: Unibo-BP replied to ION over the ION-opened session."
 else
-	fail "Unibo-BP -> ION reverse delivery failed."
+    fail "Unibo-BP -> ION reverse delivery failed."
 fi
 kill $RP 2>/dev/null; wait $RP 2>/dev/null
 
@@ -270,41 +273,41 @@ ion_start || { fail "ION did not start (phase 2)."; kill_everything; exit 1; }
 unibo_start 1
 rc=$?
 if [ "$rc" = "0" ]; then
-	# Unibo -> ION: Unibo's outduct opens the connection and sends.
-	echo "Phase 2a: Unibo-BP (ipn:2) -> ION (ipn:1.2)..."
-	head -c 4000 /dev/urandom | base64 | head -c 4000 > payload_u2i
-	rm -f testfile*
-	bprecvfile ipn:1.2 & RP=$!
-	sleep 1
-	ubp unibo-bp-send --source ipn:2.9 --destination ipn:1.2 \
-		--payload-file "$(pwd)/payload_u2i" --lifetime 300 \
-		>/dev/null 2>&1
-	for w in 1 2 3 4 5 6 7 8; do
-		[ -f testfile1 ] && cmp -s payload_u2i testfile1 && break
-		sleep 1
-	done
-	if [ -f testfile1 ] && cmp -s payload_u2i testfile1; then
-		echo "  PASS: Unibo-BP bundle delivered to ION over QUIC."
-	else
-		fail "Unibo-BP -> ION delivery failed (phase 2)."
-	fi
-	kill $RP 2>/dev/null; wait $RP 2>/dev/null
+    # Unibo -> ION: Unibo's outduct opens the connection and sends.
+    echo "Phase 2a: Unibo-BP (ipn:2) -> ION (ipn:1.2)..."
+    head -c 4000 /dev/urandom | base64 | head -c 4000 > payload_u2i
+    rm -f testfile*
+    bprecvfile ipn:1.2 & RP=$!
+    sleep 1
+    ubp unibo-bp-send --source ipn:2.9 --destination ipn:1.2 \
+        --payload-file "$(pwd)/payload_u2i" --lifetime 300 \
+        >/dev/null 2>&1
+    for _ in 1 2 3 4 5 6 7 8; do
+        [ -f testfile1 ] && cmp -s payload_u2i testfile1 && break
+        sleep 1
+    done
+    if [ -f testfile1 ] && cmp -s payload_u2i testfile1; then
+        echo "  PASS: Unibo-BP bundle delivered to ION over QUIC."
+    else
+        fail "Unibo-BP -> ION delivery failed (phase 2)."
+    fi
+    kill $RP 2>/dev/null; wait $RP 2>/dev/null
 
-	# ION -> Unibo over the SAME connection Unibo opened (ION reuses the
-	# accepted session rather than opening its own).
-	echo "Phase 2b: ION (ipn:1.4) -> Unibo-BP sink over the same connection..."
-	head -c 4000 /dev/urandom | base64 | head -c 4000 > payload_i2u
-	bpsendfile ipn:1.4 ipn:2.7 payload_i2u >/dev/null 2>&1
-	for w in 1 2 3 4 5 6 7 8; do unibo_received && break; sleep 1; done
-	if unibo_received; then
-		echo "  PASS: ION replied to Unibo-BP over the Unibo-opened session."
-	else
-		fail "ION -> Unibo-BP reverse delivery failed (phase 2)."
-		grep QUICCLA "$UNIBODIR"/unibo-bp.log 2>/dev/null | tail -8 \
-			| sed 's/^/    /'
-	fi
+    # ION -> Unibo over the SAME connection Unibo opened (ION reuses the
+    # accepted session rather than opening its own).
+    echo "Phase 2b: ION (ipn:1.4) -> Unibo-BP sink over the same connection..."
+    head -c 4000 /dev/urandom | base64 | head -c 4000 > payload_i2u
+    bpsendfile ipn:1.4 ipn:2.7 payload_i2u >/dev/null 2>&1
+    for _ in 1 2 3 4 5 6 7 8; do unibo_received && break; sleep 1; done
+    if unibo_received; then
+        echo "  PASS: ION replied to Unibo-BP over the Unibo-opened session."
+    else
+        fail "ION -> Unibo-BP reverse delivery failed (phase 2)."
+        grep QUICCLA "$UNIBODIR"/unibo-bp.log 2>/dev/null | tail -8 \
+            | sed 's/^/    /'
+    fi
 else
-	echo "SKIP: Unibo-BP unavailable for phase 2."
+    echo "SKIP: Unibo-BP unavailable for phase 2."
 fi
 
 # --- Cleanup ------------------------------------------------------------

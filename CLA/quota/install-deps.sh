@@ -9,7 +9,7 @@ set -eu
 case "${1:-build}" in
 test | build) exit 0 ;;
 *)
-	echo "usage: $0 [test]" >&2
-	exit 1
-	;;
+    echo "usage: $0 [test]" >&2
+    exit 1
+    ;;
 esac

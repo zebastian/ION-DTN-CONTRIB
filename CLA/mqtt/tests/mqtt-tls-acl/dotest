@@ -1,4 +1,4 @@
-#!/usr/bin/env bash
+#!/bin/sh
 #
 # Two nodes through the broker configuration this CLA ships,
 # doc/broker/dtn.conf and dtn.acl: TLS with one client certificate per
@@ -27,23 +27,28 @@
 # Requires mosquitto, openssl, bping, bpecho, bpdriver, bpcounter and
 # bplist.
 
+# Tear ION down on every exit path, a skip or a failure included.
+trap 'killm f >/dev/null 2>&1' EXIT
+
 PORT=19836
 COUNT=500
 HELD=50
 
 if [ -z "${MQTT_TLS_INNER:-}" ] && [ -z "${VGCHECK_LOGDIR:-}" ] \
-		&& command -v unshare >/dev/null 2>&1 \
-		&& unshare --user --map-current-user --net --ipc true \
-			>/dev/null 2>&1; then
-	export MQTT_TLS_INNER=1
-	exec unshare --user --map-current-user --keep-caps --pid --fork \
-		--mount-proc --net --ipc --mount --propagation private -- \
-		bash -c 'mount -t tmpfs tmpfs /dev/shm && ip link set lo up &&
-			exec "$0" "$@"' "$PWD/dotest" "$@"
+        && command -v unshare >/dev/null 2>&1 \
+        && unshare --user --map-current-user --net --ipc true \
+            >/dev/null 2>&1; then
+    export MQTT_TLS_INNER=1
+    # The inner shell expands $0 and $@ itself.
+    # shellcheck disable=SC2016
+    exec unshare --user --map-current-user --keep-caps --pid --fork \
+        --mount-proc --net --ipc --mount --propagation private -- \
+        sh -c 'mount -t tmpfs tmpfs /dev/shm && ip link set lo up &&
+            exec "$0" "$@"' "$PWD/dotest" "$@"
 fi
 
 HERE=$PWD
-export ION_NODE_LIST_DIR=$HERE
+export ION_NODE_LIST_DIR="$HERE"
 
 echo "########################################"
 echo
@@ -62,60 +67,70 @@ fail() { echo "FAILURE: $1"; FAIL=1; }
 # all of them must still arrive.
 SLOW=1
 if [ -n "${VGCHECK_LOGDIR:-}" ]; then
-	SLOW=6
-	COUNT=50
-	echo "Under vgcheck: $COUNT bundles each way, waits ${SLOW} times longer."
+    SLOW=6
+    COUNT=50
+    echo "Under vgcheck: $COUNT bundles each way, waits ${SLOW} times longer."
 fi
 
 for t in mqttcli mqttclo mosquitto openssl bping bpecho bpdriver bpcounter \
-		bplist timeout ionadmin bpadmin ipnadmin; do
-	if ! command -v "$t" >/dev/null 2>&1; then
-		echo "SKIP: '$t' not found."
-		exit 2
-	fi
+        bplist timeout python3 ionadmin bpadmin ipnadmin; do
+    if ! command -v "$t" >/dev/null 2>&1; then
+        echo "SKIP: '$t' not found."
+        exit 2
+    fi
 done
 
 BROKER=""
 
 stop_broker()
 {
-	if [ -n "$BROKER" ]; then
-		kill "$BROKER" 2>/dev/null
-		wait "$BROKER" 2>/dev/null
-		BROKER=""
-	fi
+    if [ -n "$BROKER" ]; then
+        kill "$BROKER" 2>/dev/null
+        wait "$BROKER" 2>/dev/null
+        BROKER=""
+    fi
 }
 
 stop_all()
 {
-	pkill -TERM -x bpecho 2>/dev/null
-	pkill -INT -x bpdriver 2>/dev/null
-	pkill -INT -x bpcounter 2>/dev/null
-	for n in 1 2; do
-		(cd "node$n" && ionstop >/dev/null 2>&1)
-	done
+    pkill -TERM -x bpecho 2>/dev/null
+    pkill -INT -x bpdriver 2>/dev/null
+    pkill -INT -x bpcounter 2>/dev/null
+    for n in 1 2; do
+        (cd "node$n" && ionstop >/dev/null 2>&1)
+    done
 
-	pkill -9 -x bpecho 2>/dev/null
-	pkill -9 -x bping 2>/dev/null
-	pkill -9 -x bpdriver 2>/dev/null
-	pkill -9 -x bpcounter 2>/dev/null
-	pkill -9 -x mqttcli 2>/dev/null
-	pkill -9 -x mqttclo 2>/dev/null
-	killm f >/dev/null 2>&1
-	stop_broker
+    pkill -9 -x bpecho 2>/dev/null
+    pkill -9 -x bping 2>/dev/null
+    pkill -9 -x bpdriver 2>/dev/null
+    pkill -9 -x bpcounter 2>/dev/null
+    pkill -9 -x mqttcli 2>/dev/null
+    pkill -9 -x mqttclo 2>/dev/null
+    killm f >/dev/null 2>&1
+    stop_broker
+}
+
+# True once something accepts connections on TCP port $1 of the loopback.
+port_open()
+{
+    python3 -c 'import socket, sys
+socket.create_connection(("127.0.0.1", int(sys.argv[1])), 1).close()' \
+        "$1" 2>/dev/null
 }
 
 # The broker is up once its port takes a connection.
 start_broker()
 {
-	mosquitto -c "$HERE/mosquitto.conf" >> broker.log 2>&1 &
-	BROKER=$!
-	for _ in $(seq 1 50); do
-		(exec 3<>"/dev/tcp/127.0.0.1/$PORT") 2>/dev/null && return 0
-		sleep 0.1
-	done
+    mosquitto -c "$HERE/mosquitto.conf" >> broker.log 2>&1 &
+    BROKER=$!
+    _sb_n=0
+    while [ "$_sb_n" -lt 50 ]; do
+        _sb_n=$((_sb_n + 1))
+        port_open "$PORT" && return 0
+        sleep 0.1
+    done
 
-	return 1
+    return 1
 }
 
 # mosquitto.conf and dtn.acl from the shipped files: the listener on this
@@ -124,185 +139,193 @@ start_broker()
 # mosquitto.conf.  Each line changed must have been there to change.
 make_broker_conf()
 {
-	local doc=$HERE/../../doc/broker
+    _mb_doc=$HERE/../../doc/broker
 
-	sed -e 's|^acl_file /etc/mosquitto/dtn.acl$|acl_file dtn.acl|' \
-		-e 's|^#persistence true$|persistence true|' \
-		-e 's|^#persistence_location .*$|persistence_location db/|' \
-		-e "s|^listener 8883\$|listener $PORT 127.0.0.1|" \
-		-e 's#^\(cafile\|certfile\|keyfile\) /etc/mosquitto/certs/#\1 #' \
-		"$doc/dtn.conf" > mosquitto.conf || return 1
-	cp "$doc/dtn.acl" dtn.acl && chmod 600 dtn.acl || return 1
-	! grep -v '^#' mosquitto.conf | grep -qE "/etc/|/var/" \
-		&& grep -qx "acl_file dtn.acl" mosquitto.conf \
-		&& grep -qx "persistence true" mosquitto.conf \
-		&& grep -qx "persistence_location db/" mosquitto.conf \
-		&& grep -qx "listener $PORT 127.0.0.1" mosquitto.conf \
-		&& grep -qx "cafile dtn-ca.crt" mosquitto.conf \
-		&& grep -qx "certfile broker.crt" mosquitto.conf \
-		&& grep -qx "keyfile broker.key" mosquitto.conf
+    sed -E -e 's|^acl_file /etc/mosquitto/dtn.acl$|acl_file dtn.acl|' \
+        -e 's|^#persistence true$|persistence true|' \
+        -e 's|^#persistence_location .*$|persistence_location db/|' \
+        -e "s|^listener 8883\$|listener $PORT 127.0.0.1|" \
+        -e 's#^(cafile|certfile|keyfile) /etc/mosquitto/certs/#\1 #' \
+        "$_mb_doc/dtn.conf" > mosquitto.conf || return 1
+    { cp "$_mb_doc/dtn.acl" dtn.acl && chmod 600 dtn.acl; } || return 1
+    ! grep -v '^#' mosquitto.conf | grep -qE "/etc/|/var/" \
+        && grep -qx "acl_file dtn.acl" mosquitto.conf \
+        && grep -qx "persistence true" mosquitto.conf \
+        && grep -qx "persistence_location db/" mosquitto.conf \
+        && grep -qx "listener $PORT 127.0.0.1" mosquitto.conf \
+        && grep -qx "cafile dtn-ca.crt" mosquitto.conf \
+        && grep -qx "certfile broker.crt" mosquitto.conf \
+        && grep -qx "keyfile broker.key" mosquitto.conf
 }
 
 # A CA, the broker's certificate for 127.0.0.1, and one per node whose CN
 # is the node's suffix; a node's daemons take its certificate and key in
 # one PEM file.
+#
+# The key options are split into their words on purpose.
+# shellcheck disable=SC2086
 make_certs()
 {
-	local key=(-newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes)
-	local ext n
+    _mc_key="-newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes"
 
-	openssl req -x509 "${key[@]}" -keyout dtn-ca.key -out dtn-ca.crt \
-		-days 2 -subj /CN=dtn-test-ca || return 1
-	printf 'subjectAltName=IP:127.0.0.1\n' > broker.ext
-	for n in broker node1 node2; do
-		ext=()
-		[ "$n" = broker ] && ext=(-extfile broker.ext)
-		openssl req "${key[@]}" -keyout "$n.key" -out "$n.csr" \
-			-subj "/CN=$n" || return 1
-		openssl x509 -req -in "$n.csr" -CA dtn-ca.crt -CAkey dtn-ca.key \
-			-CAcreateserial -out "$n.crt" -days 2 "${ext[@]}" \
-			|| return 1
-	done
+    openssl req -x509 $_mc_key -keyout dtn-ca.key -out dtn-ca.crt \
+        -days 2 -subj /CN=dtn-test-ca || return 1
+    printf 'subjectAltName=IP:127.0.0.1\n' > broker.ext
+    for _mc_n in broker node1 node2; do
+        set --
+        if [ "$_mc_n" = broker ]; then
+            set -- -extfile broker.ext
+        fi
+        openssl req $_mc_key -keyout "$_mc_n.key" -out "$_mc_n.csr" \
+            -subj "/CN=$_mc_n" || return 1
+        openssl x509 -req -in "$_mc_n.csr" -CA dtn-ca.crt \
+            -CAkey dtn-ca.key -CAcreateserial -out "$_mc_n.crt" -days 2 \
+            "$@" || return 1
+    done
 
-	cat node1.crt node1.key > node1.pem
-	cat node2.crt node2.key > node2.pem
+    cat node1.crt node1.key > node1.pem
+    cat node2.crt node2.key > node2.pem
 }
 
 # A node is up once it says both of its MQTT daemons are.
 await_node()
 {
-	for _ in $(seq 1 $(( 100 * SLOW ))); do
-		grep -q "mqttcli is running" "node$1/ion.log" 2>/dev/null \
-			&& grep -q "mqttclo is running" "node$1/ion.log" \
-			&& return 0
-		sleep 0.1
-	done
+    _an_n=0
+    while [ "$_an_n" -lt $(( 100 * SLOW )) ]; do
+        _an_n=$((_an_n + 1))
+        grep -q "mqttcli is running" "node$1/ion.log" 2>/dev/null \
+            && grep -q "mqttclo is running" "node$1/ion.log" \
+            && return 0
+        sleep 0.1
+    done
 
-	return 1
+    return 1
 }
 
 start_node()
 {
-	(
-		cd "node$1" || exit 1
-		ionadmin node.ionrc >/dev/null 2>&1
-		ionadmin ../global.ionrc >/dev/null 2>&1
-		bpadmin node.bprc >/dev/null 2>&1
-		ipnadmin node.ipnrc >/dev/null 2>&1
-	)
+    (
+        cd "node$1" || exit 1
+        ionadmin node.ionrc >/dev/null 2>&1
+        ionadmin ../global.ionrc >/dev/null 2>&1
+        bpadmin node.bprc >/dev/null 2>&1
+        ipnadmin node.ipnrc >/dev/null 2>&1
+    )
 }
 
 stop_node() { (cd "node$1" && ionstop >/dev/null 2>&1); }
 
 received() { grep -oiE "bundles received: [0-9]+" "$1" 2>/dev/null \
-	| tail -1 | grep -oE "[0-9]+"; }
+    | tail -1 | grep -oE "[0-9]+"; }
 
 # Bundles a node still holds, empty if it can't tell.
 held() { (cd "node$1" && bplist count 2>/dev/null) \
-	| sed -n 's/^Report count is \([0-9]*\)\..*/\1/p'; }
+    | sed -n 's/^Report count is \([0-9]*\)\..*/\1/p'; }
 
 # count_into <node> <endpoint> <count>: starts a bpcounter, sets COUNTER.
 count_into()
 {
-	: > "node$1/counter.out"
-	(cd "node$1" && exec bpcounter "$2" "$3") > "node$1/counter.out" 2>&1 &
-	COUNTER=$!
+    : > "node$1/counter.out"
+    (cd "node$1" && exec bpcounter "$2" "$3") > "node$1/counter.out" 2>&1 &
+    COUNTER=$!
 }
 
 # await_counters <seconds> <pid>...: waits for the counters to end by
 # themselves, then stops any that did not.
 await_counters()
 {
-	local limit=$(( $1 * 10 )) c
-	shift
-	for _ in $(seq 1 "$limit"); do
-		local running=0
-		for c in "$@"; do
-			kill -0 "$c" 2>/dev/null && running=1
-		done
-		[ "$running" -eq 0 ] && break
-		sleep 0.1
-	done
+    _ac_limit=$(( $1 * 10 ))
+    shift
+    _ac_n=0
+    while [ "$_ac_n" -lt "$_ac_limit" ]; do
+        _ac_n=$((_ac_n + 1))
+        _ac_running=0
+        for _ac_c in "$@"; do
+            kill -0 "$_ac_c" 2>/dev/null && _ac_running=1
+        done
+        [ "$_ac_running" -eq 0 ] && break
+        sleep 0.1
+    done
 
-	for c in "$@"; do
-		if kill -0 "$c" 2>/dev/null; then
-			kill -INT "$c" 2>/dev/null
-			sleep 1
-			kill -9 "$c" 2>/dev/null
-		fi
-		wait "$c" 2>/dev/null
-	done
+    for _ac_c in "$@"; do
+        if kill -0 "$_ac_c" 2>/dev/null; then
+            kill -INT "$_ac_c" 2>/dev/null
+            sleep 1
+            kill -9 "$_ac_c" 2>/dev/null
+        fi
+        wait "$_ac_c" 2>/dev/null
+    done
 }
 
 show_logs()
 {
-	tail -15 node1/ion.log node2/ion.log broker.log 2>/dev/null
+    tail -15 node1/ion.log node2/ion.log broker.log 2>/dev/null
 }
 
 # On the host there may be an old node to stop; in namespaces there is
 # none, and the cleanup script is told which it was (hostrun).
 rm -f hostrun
 if [ -z "${MQTT_TLS_INNER:-}" ]; then
-	: > hostrun
-	echo "Killing old ION..."
-	stop_all
-	pkill -f "mosquitto -c $HERE/mosquitto.conf" 2>/dev/null
+    : > hostrun
+    echo "Killing old ION..."
+    stop_all
+    pkill -f "mosquitto -c $HERE/mosquitto.conf" 2>/dev/null
 fi
 rm -rf db
 rm -f ping.out broker.log ion_nodes node*/ion.log node*/ion-first.log \
-	node*/counter.out
+    node*/counter.out
 mkdir db
 
 if ! make_broker_conf; then
-	fail "doc/broker/dtn.conf no longer has a line this test adapts."
-	exit 1
+    fail "doc/broker/dtn.conf no longer has a line this test adapts."
+    exit 1
 fi
 
 echo "Making certificates..."
 if ! make_certs >/dev/null 2>&1; then
-	echo "SKIP: openssl could not make the test certificates."
-	exit 2
+    echo "SKIP: openssl could not make the test certificates."
+    exit 2
 fi
 
 echo "Starting mosquitto on port $PORT..."
 if ! start_broker; then
-	echo "SKIP: mosquitto did not come up on port $PORT."
-	cat broker.log
-	stop_all
-	exit 2
+    echo "SKIP: mosquitto did not come up on port $PORT."
+    cat broker.log
+    stop_all
+    exit 2
 fi
 
 echo "Phase 1: nodes 1 and 2 start with their TLS options..."
 for n in 1 2; do
-	start_node "$n"
-	if ! await_node "$n"; then
-		fail "node $n's MQTT daemons did not start."
-		show_logs
-		stop_all
-		exit 1
-	fi
+    start_node "$n"
+    if ! await_node "$n"; then
+        fail "node $n's MQTT daemons did not start."
+        show_logs
+        stop_all
+        exit 1
+    fi
 done
 echo "  PASS: both nodes' daemons are running."
 
 echo "Phase 2: a daemon given an option without its value..."
 if grep -qF "unknown argument. (-c)" node1/ion.log \
-		&& grep -qF "mqttclo: invalid arguments." node1/ion.log; then
-	echo "  PASS: it stopped, and ion.log says why."
+        && grep -qF "mqttclo: invalid arguments." node1/ion.log; then
+    echo "  PASS: it stopped, and ion.log says why."
 else
-	fail "no word in ion.log of the outduct whose -c has no value."
+    fail "no word in ion.log of the outduct whose -c has no value."
 fi
 
 echo "Phase 3: 10 pings, then $COUNT bundles each way..."
 (cd node2 && exec bpecho ipn:2.4) >/dev/null 2>&1 &
 sleep 1
 (cd node1 && timeout -s INT $(( 20 * SLOW )) bping -c 10 -i 0.1 -q -1 \
-	ipn:1.3 ipn:2.4 2>/dev/null) | grep -c " time=" > ping.out
+    ipn:1.3 ipn:2.4 2>/dev/null) | grep -c " time=" > ping.out
 PINGS=$(cat ping.out)
 if [ "${PINGS:-0}" -eq 10 ]; then
-	echo "  PASS: 10 of 10 pings came back."
+    echo "  PASS: 10 of 10 pings came back."
 else
-	fail "${PINGS:-0} of 10 pings came back."
-	show_logs
+    fail "${PINGS:-0} of 10 pings came back."
+    show_logs
 fi
 
 count_into 2 ipn:2.2 "$COUNT"
@@ -320,10 +343,10 @@ wait "$D1" "$D2" 2>/dev/null
 N2=$(received node2/counter.out)
 N1=$(received node1/counter.out)
 if [ "${N2:-0}" -eq "$COUNT" ] && [ "${N1:-0}" -eq "$COUNT" ]; then
-	echo "  PASS: 1->2 $N2/$COUNT, 2->1 $N1/$COUNT."
+    echo "  PASS: 1->2 $N2/$COUNT, 2->1 $N1/$COUNT."
 else
-	fail "1->2 ${N2:-0}/$COUNT, 2->1 ${N1:-0}/$COUNT."
-	show_logs
+    fail "1->2 ${N2:-0}/$COUNT, 2->1 ${N1:-0}/$COUNT."
+    show_logs
 fi
 
 echo "Phase 4: $HELD bundles wait on the broker through its restart..."
@@ -331,16 +354,18 @@ pkill -TERM -x bpecho 2>/dev/null
 stop_node 2
 (cd node1 && exec bpdriver "$HELD" ipn:1.1 ipn:2.2 -100) >/dev/null 2>&1
 # Node 1 lets go of a bundle once the broker has acknowledged it.
-for _ in $(seq 1 $(( 200 * SLOW ))); do
-	[ "$(held 1)" = "0" ] && break
-	sleep 0.1
+_n=0
+while [ "$_n" -lt $(( 200 * SLOW )) ]; do
+    _n=$((_n + 1))
+    [ "$(held 1)" = "0" ] && break
+    sleep 0.1
 done
 stop_broker
 if ! start_broker; then
-	fail "mosquitto did not come up again."
-	show_logs
-	stop_all
-	exit 1
+    fail "mosquitto did not come up again."
+    show_logs
+    stop_all
+    exit 1
 fi
 
 # Node 2's second start gets a log of its own, so that await_node sees
@@ -348,19 +373,19 @@ fi
 mv node2/ion.log node2/ion-first.log
 start_node 2
 if ! await_node 2; then
-	fail "node 2's MQTT daemons did not start again."
-	show_logs
-	stop_all
-	exit 1
+    fail "node 2's MQTT daemons did not start again."
+    show_logs
+    stop_all
+    exit 1
 fi
 count_into 2 ipn:2.2 "$HELD"
 await_counters $(( 30 * SLOW )) "$COUNTER"
 N2=$(received node2/counter.out)
 if [ "${N2:-0}" -eq "$HELD" ]; then
-	echo "  PASS: $N2 of $HELD arrived after the broker's restart."
+    echo "  PASS: $N2 of $HELD arrived after the broker's restart."
 else
-	fail "${N2:-0} of $HELD arrived after the broker's restart."
-	show_logs
+    fail "${N2:-0} of $HELD arrived after the broker's restart."
+    show_logs
 fi
 
 echo "Cleaning up..."

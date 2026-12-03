@@ -32,8 +32,8 @@
 
 set -u
 
-HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-SRC=$(CDPATH= cd -- "$HERE/../.." && pwd -P)
+HERE=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+SRC=$(CDPATH='' cd -- "$HERE/../.." && pwd -P)
 
 # ION's warning flags (its Makefile.am), without -Werror so that every
 # warning is seen.
@@ -49,76 +49,78 @@ UPDATE=0
 
 usage()
 {
-	sed -n '/^# Usage:/,/^# Exit status/p' "$0" | sed 's/^# \{0,1\}//' >&2
-	exit 2
+    sed -n '/^# Usage:/,/^# Exit status/p' "$0" | sed 's/^# \{0,1\}//' >&2
+    exit 2
 }
 
 while [ $# -gt 0 ]; do
-	case $1 in
-	-t | --tools)      TOOLS=$2; shift 2 ;;
-	-B | --builddir)   B=$2; shift 2 ;;
-	-o | --outdir)     O=$2; shift 2 ;;
-	-j | --jobs)       JOBS=$2; shift 2 ;;
-	--update-baseline) UPDATE=1; shift ;;
-	-h | --help)       usage ;;
-	--)                shift; break ;;
-	-*)                echo "analyze: unknown option $1" >&2; usage ;;
-	*)                 break ;;
-	esac
+    case $1 in
+    -t | --tools)      TOOLS=$2; shift 2 ;;
+    -B | --builddir)   B=$2; shift 2 ;;
+    -o | --outdir)     O=$2; shift 2 ;;
+    -j | --jobs)       JOBS=$2; shift 2 ;;
+    --update-baseline) UPDATE=1; shift ;;
+    -h | --help)       usage ;;
+    --)                shift; break ;;
+    -*)                echo "analyze: unknown option $1" >&2; usage ;;
+    *)                 break ;;
+    esac
 done
 
 [ "$TOOLS" = all ] && TOOLS=fanalyzer,clang-tidy,ionflags
 IFS=, read -r -a tools <<< "$TOOLS"
 for tool in "${tools[@]}"; do
-	case $tool in
-	fanalyzer | clang-tidy | ionflags) ;;
-	*) echo "analyze: unsupported tool '$tool'" >&2; exit 2 ;;
-	esac
+    case $tool in
+    fanalyzer | clang-tidy | ionflags) ;;
+    *) echo "analyze: unsupported tool '$tool'" >&2; exit 2 ;;
+    esac
 done
 
-B=$(CDPATH= cd -- "$B" 2>/dev/null && pwd -P) \
-	|| { echo "analyze: no build tree '$B'" >&2; exit 2; }
+B=$(CDPATH='' cd -- "$B" 2>/dev/null && pwd -P) \
+    || { echo "analyze: no build tree '$B'" >&2; exit 2; }
 [ -f "$B/Makefile" ] \
-	|| { echo "analyze: $B is not configured (no Makefile)" >&2; exit 2; }
+    || { echo "analyze: $B is not configured (no Makefile)" >&2; exit 2; }
 if [ -z "$O" ]; then
-	O=$(mktemp -d "${TMPDIR:-/tmp}/analyze.XXXXXX") || exit 2
+    O=$(mktemp -d "${TMPDIR:-/tmp}/analyze.XXXXXX") || exit 2
 fi
-mkdir -p "$O" && O=$(CDPATH= cd -- "$O" && pwd -P) || exit 2
+mkdir -p "$O" && O=$(CDPATH='' cd -- "$O" && pwd -P) || exit 2
 
 comps=()
 add_comp()
 {
-	if [ ! -f "$B/$1/Makefile" ]; then
-		echo "analyze: $1 is not configured in $B; skipped" >&2
-		return
-	fi
-	comps+=("$1")
+    if [ ! -f "$B/$1/Makefile" ]; then
+        echo "analyze: $1 is not configured in $B; skipped" >&2
+        return
+    fi
+    comps+=("$1")
 }
 
 [ $# -eq 0 ] && set -- ALL
 for arg in "$@"; do
-	case $arg in
-	ALL)
-		for d in "$B"/CLA/*/ "$B"/APP/*/; do
-			[ -f "$d/Makefile" ] && comps+=("${d#"$B"/}")
-		done
-		;;
-	CLA_* | APP_*)
-		add_comp "${arg%%_*}/$(printf '%s' "${arg#*_}" | tr 'A-Z' 'a-z')"
-		;;
-	*)
-		add_comp "${arg%/}"
-		;;
-	esac
+    case $arg in
+    ALL)
+        for d in "$B"/CLA/*/ "$B"/APP/*/; do
+            [ -f "$d/Makefile" ] && comps+=("${d#"$B"/}")
+        done
+        ;;
+    CLA_* | APP_*)
+        add_comp "${arg%%_*}/$(printf '%s' "${arg#*_}" |
+            tr '[:upper:]' '[:lower:]')"
+        ;;
+    *)
+        add_comp "${arg%/}"
+        ;;
+    esac
 done
 comps=("${comps[@]%/}")
 [ ${#comps[@]} -gt 0 ] || { echo "analyze: nothing to check" >&2; exit 2; }
 
+# shellcheck disable=SC2016
 printf 'analyze-print:\n\t@echo $($(ANALYZE_VAR))\n' > "$O/.print.mk"
 makevar()
 {
-	make -s --no-print-directory -C "$B/$1" -f Makefile -f "$O/.print.mk" \
-		analyze-print ANALYZE_VAR="$2" 2>/dev/null
+    make -s --no-print-directory -C "$B/$1" -f Makefile -f "$O/.print.mk" \
+        analyze-print ANALYZE_VAR="$2" 2>/dev/null
 }
 
 # A compiler wrapper that records each compilation for clang-tidy (in the
@@ -128,16 +130,16 @@ cat > "$O/cc-record" <<'EOF'
 src=
 compile=0
 for a in "$@"; do
-	case $a in
-	*.c) src=$a ;;
-	-c) compile=1 ;;
-	esac
+    case $a in
+    *.c) src=$a ;;
+    -c) compile=1 ;;
+    esac
 done
 if [ "$compile" = 1 ] && [ -n "$src" ] && [ -n "${ANALYZE_CDB:-}" ]; then
-	python3 -I -c 'import json, os, sys
+    python3 -I -c 'import json, os, sys
 print(json.dumps({"directory": os.getcwd(), "file": sys.argv[1],
                   "arguments": sys.argv[2:]}))' "$src" "$ANALYZE_CC" "$@" \
-		> "$ANALYZE_CDB/$(date +%s%N).$$.json"
+        > "$ANALYZE_CDB/$(date +%s%N).$$.json"
 fi
 exec "$ANALYZE_CC" "$@"
 EOF
@@ -150,91 +152,91 @@ chmod +x "$O/cc-record"
 # dependency files, with the sources taken from the source tree.)
 build()
 {
-	local tool=$1 c=$2 cflags=$3 record=${4:-} TB=$O/$1-build d dirs cc
-	local progs
-	mkdir -p "$TB/$c" "$O/$tool"
-	find "$B" -maxdepth 1 -type f -exec cp -p {} "$TB/" \;
-	progs="$(makevar "$c" bin_PROGRAMS) $(makevar "$c" check_PROGRAMS)"
-	if [ "$(makevar "$c" srcdir)" = . ]; then
-		cp -a "$B/$c/." "$TB/$c/" || return 1
-		find "$TB/$c" -name '*.o' -delete
-		for d in $progs; do
-			rm -f "${TB:?}/$c/$d"
-		done
-		dirs=(top_srcdir="$B")
-	else
-		cp -p "$B/$c/Makefile" "$TB/$c/"
-		(cd "$B/$c" && find . -type d -name .deps) | while read -r d; do
-			mkdir -p "$TB/$c/$d"
-			cp -p "$B/$c/$d"/* "$TB/$c/$d/" 2>/dev/null
-		done
-		dirs=(top_srcdir="$SRC" srcdir="$SRC/$c" VPATH="$SRC/$c")
-	fi
-	cc=$(makevar "$c" CC)
-	if [ -n "$record" ]; then
-		mkdir -p "$O/cdb/$c/rec"
-		export ANALYZE_CDB=$O/cdb/$c/rec ANALYZE_CC=${cc:-cc}
-		cc=$O/cc-record
-	fi
-	# shellcheck disable=SC2086
-	if ! make -k -j"$JOBS" --no-print-directory -C "$TB/$c" "${dirs[@]}" \
-			CC="${cc:-cc}" CFLAGS="$cflags" $progs \
-			> "$O/$tool/${c//\//_}.log" 2>&1; then
-		# What does not build cannot be analysed: a finding of its
-		# own, which no baseline accepts.
-		echo "analyze: the $tool build of $c failed" \
-			>> "$O/$tool/${c//\//_}.log"
-	fi
-	unset ANALYZE_CDB
-	return 0
+    local tool=$1 c=$2 cflags=$3 record=${4:-} TB=$O/$1-build d dirs cc
+    local progs
+    mkdir -p "$TB/$c" "$O/$tool"
+    find "$B" -maxdepth 1 -type f -exec cp -p {} "$TB/" \;
+    progs="$(makevar "$c" bin_PROGRAMS) $(makevar "$c" check_PROGRAMS)"
+    if [ "$(makevar "$c" srcdir)" = . ]; then
+        cp -a "$B/$c/." "$TB/$c/" || return 1
+        find "$TB/$c" -name '*.o' -delete
+        for d in $progs; do
+            rm -f "${TB:?}/$c/$d"
+        done
+        dirs=(top_srcdir="$B")
+    else
+        cp -p "$B/$c/Makefile" "$TB/$c/"
+        (cd "$B/$c" && find . -type d -name .deps) | while read -r d; do
+            mkdir -p "$TB/$c/$d"
+            cp -p "$B/$c/$d"/* "$TB/$c/$d/" 2>/dev/null
+        done
+        dirs=(top_srcdir="$SRC" srcdir="$SRC/$c" VPATH="$SRC/$c")
+    fi
+    cc=$(makevar "$c" CC)
+    if [ -n "$record" ]; then
+        mkdir -p "$O/cdb/$c/rec"
+        export ANALYZE_CDB=$O/cdb/$c/rec ANALYZE_CC=${cc:-cc}
+        cc=$O/cc-record
+    fi
+    # shellcheck disable=SC2086
+    if ! make -k -j"$JOBS" --no-print-directory -C "$TB/$c" "${dirs[@]}" \
+            CC="${cc:-cc}" CFLAGS="$cflags" $progs \
+            > "$O/$tool/${c//\//_}.log" 2>&1; then
+        # What does not build cannot be analysed: a finding of its
+        # own, which no baseline accepts.
+        echo "analyze: the $tool build of $c failed" \
+            >> "$O/$tool/${c//\//_}.log"
+    fi
+    unset ANALYZE_CDB
+    return 0
 }
 
 have()
 {
-	printf '%s\n' "${tools[@]}" | grep -q -x -- "$1"
+    printf '%s\n' "${tools[@]}" | grep -q -x -- "$1"
 }
 
 for c in "${comps[@]}"; do
-	if have ionflags; then
-		echo "== $c: build with ION's flags"
-		build ionflags "$c" "$ION_FLAGS -g -O2"
-	fi
-	if have clang-tidy; then
-		# clang-tidy sees the code as configured, from the compiler
-		# calls of a normal build.
-		echo "== $c: build for clang-tidy's compilation database"
-		build plain "$c" "$(makevar "$c" CFLAGS)" record
-	fi
-	if have fanalyzer; then
-		echo "== $c: gcc -fanalyzer"
-		build fanalyzer "$c" "-g -O0 -fanalyzer"
-	fi
-	if have clang-tidy; then
-		echo "== $c: clang-tidy"
-		mkdir -p "$O/clang-tidy"
-		(
-			echo '['
-			cat "$O/cdb/$c"/rec/*.json 2>/dev/null | sed '$!s/$/,/'
-			echo ']'
-		) > "$O/cdb/$c/compile_commands.json"
-		python3 -I -c 'import json, sys
+    if have ionflags; then
+        echo "== $c: build with ION's flags"
+        build ionflags "$c" "$ION_FLAGS -g -O2"
+    fi
+    if have clang-tidy; then
+        # clang-tidy sees the code as configured, from the compiler
+        # calls of a normal build.
+        echo "== $c: build for clang-tidy's compilation database"
+        build plain "$c" "$(makevar "$c" CFLAGS)" record
+    fi
+    if have fanalyzer; then
+        echo "== $c: gcc -fanalyzer"
+        build fanalyzer "$c" "-g -O0 -fanalyzer"
+    fi
+    if have clang-tidy; then
+        echo "== $c: clang-tidy"
+        mkdir -p "$O/clang-tidy"
+        (
+            echo '['
+            cat "$O/cdb/$c"/rec/*.json 2>/dev/null | sed '$!s/$/,/'
+            echo ']'
+        ) > "$O/cdb/$c/compile_commands.json"
+        python3 -I -c 'import json, sys
 for e in json.load(open(sys.argv[1])):
     if "/tests/" not in "/" + e["file"]:
         print(e["directory"] + "/" + e["file"])' \
-			"$O/cdb/$c/compile_commands.json" | sort -u \
-			| xargs -r -P "$JOBS" -n 1 clang-tidy --quiet \
-				--config-file="$HERE/clang-tidy.yaml" \
-				-p "$O/cdb/$c" \
-				--extra-arg=-Wno-unknown-warning-option \
-			> "$O/clang-tidy/${c//\//_}.log" 2>/dev/null
-	fi
+            "$O/cdb/$c/compile_commands.json" | sort -u \
+            | xargs -r -P "$JOBS" -n 1 clang-tidy --quiet \
+                --config-file="$HERE/clang-tidy.yaml" \
+                -p "$O/cdb/$c" \
+                --extra-arg=-Wno-unknown-warning-option \
+            > "$O/clang-tidy/${c//\//_}.log" 2>/dev/null
+    fi
 done
 
 args=(--src "$SRC" --out "$O" --baseline "$HERE/baseline.tsv")
 [ "$UPDATE" -eq 1 ] && args+=(--update-baseline)
 for tool in "${tools[@]}"; do
-	args+=(--tool "$tool")
+    args+=(--tool "$tool")
 done
 python3 -I "$HERE/summarize.py" "${args[@]}" "${comps[@]}" \
-	| tee "$O/report.txt"
+    | tee "$O/report.txt"
 exit "${PIPESTATUS[0]}"

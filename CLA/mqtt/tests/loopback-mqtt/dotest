@@ -1,4 +1,4 @@
-#!/usr/bin/env bash
+#!/bin/sh
 #
 # MQTT CLA Loopback Test
 #
@@ -15,6 +15,10 @@
 #
 
 # documentation boilerplate
+
+# Tear ION down on every exit path, a skip or a failure included.
+trap 'killm f >/dev/null 2>&1' EXIT
+
 CONFIGFILES=" \
 ./config/loopback.ionrc \
 ./config/loopback.bprc \
@@ -31,7 +35,7 @@ echo
 for N in $CONFIGFILES
 do
     echo "$N:"
-    cat $N
+    cat "$N"
     echo "# EOF"
     echo
 done
@@ -65,7 +69,7 @@ MQTT_PORT=19833
 BROKER="127.0.0.1:${MQTT_PORT}"
 
 echo "Killing old ION..."
-killm
+killm f
 pkill -9 -f "mqttcli" 2>/dev/null
 pkill -9 -f "mqttclo" 2>/dev/null
 pkill -f "mosquitto.*${MQTT_PORT}" 2>/dev/null
@@ -78,11 +82,11 @@ rm -f ion.log testfile2
 
 echo "Starting mosquitto broker on port ${MQTT_PORT}..."
 mosquitto -p ${MQTT_PORT} -d 2>/dev/null
-MOSQUITTO_PID=$!
 sleep 1
 
 # Verify broker is running
-if ! mosquitto_pub -h 127.0.0.1 -p ${MQTT_PORT} -t "ion/test" -m "ping" 2>/dev/null; then
+if ! mosquitto_pub -h 127.0.0.1 -p "${MQTT_PORT}" -t "ion/test" -m "ping" \
+        2>/dev/null; then
     echo "SKIP: Could not connect to mosquitto broker on port ${MQTT_PORT}."
     pkill -f "mosquitto.*${MQTT_PORT}" 2>/dev/null
     exit 2
@@ -139,7 +143,7 @@ if [ $FAIL -ne 0 ]; then
     echo "Aborting test due to startup failure."
     pkill -f "mosquitto.*${MQTT_PORT}" 2>/dev/null
     ionstop
-    killm
+    killm f
     exit $FAIL
 fi
 
@@ -180,7 +184,7 @@ sleep 1
 
 ionstop
 sleep 1
-killm
+killm f
 
 pkill -f "mosquitto.*${MQTT_PORT}" 2>/dev/null
 

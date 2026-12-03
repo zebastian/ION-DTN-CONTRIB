@@ -6,4 +6,4 @@
 # Proof of exec + env propagation: record "<source EID>|<args>" to
 # $BPCMD_MARKER.  Reply path: echo the arguments back upper-cased on stdout.
 printf '%s|%s\n' "$BP_SOURCE_EID" "$*" > "${BPCMD_MARKER:-/dev/null}"
-printf '%s' "$*" | tr 'a-z' 'A-Z'
+printf '%s' "$*" | tr '[:lower:]' '[:upper:]'

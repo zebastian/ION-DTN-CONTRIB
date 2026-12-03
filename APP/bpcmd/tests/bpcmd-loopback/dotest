@@ -1,4 +1,4 @@
-#!/usr/bin/env bash
+#!/bin/sh
 trap 'killm f >/dev/null 2>&1' EXIT
 #
 # Loopback test for bpcmdd (Bundle Protocol command daemon).
@@ -31,10 +31,10 @@ echo
 echo "CONFIG: single-node loopback"
 echo
 for N in $CONFIGFILES; do
-	echo "$N:"
-	cat "$N"
-	echo "# EOF"
-	echo
+    echo "$N:"
+    cat "$N"
+    echo "# EOF"
+    echo
 done
 echo "########################################"
 
@@ -55,42 +55,42 @@ rm -f "$MARKER_A" "$MARKER_B"
 
 echo "Starting bpcmdd (default, replies) on ipn:1.5..."
 BPCMD_MARKER="$MARKER_A" $BPCMDD ipn:1.5 ./config/whitelist \
-	> bpcmdd1.log 2>&1 &
+    > bpcmdd1.log 2>&1 &
 BPCMDD1_PID=$!
 echo "$BPCMDD1_PID" > bpcmdd1.pid
 
 echo "Starting bpcmdd (-n, no reply) on ipn:1.7..."
 BPCMD_MARKER="$MARKER_B" $BPCMDD -n ipn:1.7 ./config/whitelist \
-	> bpcmdd2.log 2>&1 &
+    > bpcmdd2.log 2>&1 &
 BPCMDD2_PID=$!
 echo "$BPCMDD2_PID" > bpcmdd2.pid
 
 sleep 2
 for P in "$BPCMDD1_PID:1.5" "$BPCMDD2_PID:1.7"; do
-	PID=${P%%:*}
-	if ! kill -0 "$PID" 2>/dev/null; then
-		echo "ERROR: bpcmdd (${P#*:}) died at startup"
-		cat bpcmdd1.log bpcmdd2.log
-		ionstop
-		exit 1
-	fi
+    PID=${P%%:*}
+    if ! kill -0 "$PID" 2>/dev/null; then
+        echo "ERROR: bpcmdd (${P#*:}) died at startup"
+        cat bpcmdd1.log bpcmdd2.log
+        ionstop
+        exit 1
+    fi
 done
 
 # send_cmd <srcEid> <destEid> <reqfile> <command line>
 send_cmd()
 {
-	printf '%s' "$4" > "$3"
-	bpsendfile "$1" "$2" "$3"
+    printf '%s' "$4" > "$3"
+    bpsendfile "$1" "$2" "$3"
 }
 
 # recv_reply <srcEid> <outfile>
 recv_reply()
 {
-	bpsink "$1" > "$2" 2>&1 &
-	local sp=$!
-	sleep 3
-	kill "$sp" 2>/dev/null
-	wait "$sp" 2>/dev/null
+    bpsink "$1" > "$2" 2>&1 &
+    _rr_sp=$!
+    sleep 3
+    kill "$_rr_sp" 2>/dev/null
+    wait "$_rr_sp" 2>/dev/null
 }
 
 # ----------------------------------------------------------------------
@@ -105,22 +105,22 @@ recv_reply ipn:1.6 out.case1
 
 CASE1_FAIL=0
 if [ "$(cat "$MARKER_A" 2>/dev/null)" != "ipn:1.6|set 17 on" ]; then
-	echo "  command did not run / env not propagated"
-	echo "  marker: '$(cat "$MARKER_A" 2>/dev/null)' (want 'ipn:1.6|set 17 on')"
-	CASE1_FAIL=1
+    echo "  command did not run / env not propagated"
+    echo "  marker: '$(cat "$MARKER_A" 2>/dev/null)' (want 'ipn:1.6|set 17 on')"
+    CASE1_FAIL=1
 fi
 if ! grep -q "SET 17 ON" out.case1; then
-	echo "  reply bundle (upper-cased args) not received"
-	CASE1_FAIL=1
+    echo "  reply bundle (upper-cased args) not received"
+    CASE1_FAIL=1
 fi
 
 if [ $CASE1_FAIL -eq 0 ]; then
-	echo "  Case 1 PASS"
+    echo "  Case 1 PASS"
 else
-	echo "  Case 1 FAIL"
-	echo "  --- bpcmdd1.log ---"; cat bpcmdd1.log
-	echo "  --- out.case1 ---"; cat out.case1
-	FAIL=1
+    echo "  Case 1 FAIL"
+    echo "  --- bpcmdd1.log ---"; cat bpcmdd1.log
+    echo "  --- out.case1 ---"; cat out.case1
+    FAIL=1
 fi
 
 # ----------------------------------------------------------------------
@@ -135,22 +135,22 @@ recv_reply ipn:1.10 out.case2
 
 CASE2_FAIL=0
 if [ "$(cat "$MARKER_A" 2>/dev/null)" != "ipn:1.10|get 42" ]; then
-	echo "  regex-permitted command did not run"
-	echo "  marker: '$(cat "$MARKER_A" 2>/dev/null)' (want 'ipn:1.10|get 42')"
-	CASE2_FAIL=1
+    echo "  regex-permitted command did not run"
+    echo "  marker: '$(cat "$MARKER_A" 2>/dev/null)' (want 'ipn:1.10|get 42')"
+    CASE2_FAIL=1
 fi
 if ! grep -q "GET 42" out.case2; then
-	echo "  reply bundle not received"
-	CASE2_FAIL=1
+    echo "  reply bundle not received"
+    CASE2_FAIL=1
 fi
 
 if [ $CASE2_FAIL -eq 0 ]; then
-	echo "  Case 2 PASS"
+    echo "  Case 2 PASS"
 else
-	echo "  Case 2 FAIL"
-	echo "  --- bpcmdd1.log ---"; cat bpcmdd1.log
-	echo "  --- out.case2 ---"; cat out.case2
-	FAIL=1
+    echo "  Case 2 FAIL"
+    echo "  --- bpcmdd1.log ---"; cat bpcmdd1.log
+    echo "  --- out.case2 ---"; cat out.case2
+    FAIL=1
 fi
 
 # ----------------------------------------------------------------------
@@ -166,22 +166,22 @@ recv_reply ipn:1.12 out.case3
 
 CASE3_FAIL=0
 if [ -f "$MARKER_A" ]; then
-	echo "  refused command was executed anyway"
-	echo "  marker: '$(cat "$MARKER_A" 2>/dev/null)'"
-	CASE3_FAIL=1
+    echo "  refused command was executed anyway"
+    echo "  marker: '$(cat "$MARKER_A" 2>/dev/null)'"
+    CASE3_FAIL=1
 fi
 if ! grep -q "not permitted" out.case3; then
-	echo "  expected 'command not permitted' reply not received"
-	CASE3_FAIL=1
+    echo "  expected 'command not permitted' reply not received"
+    CASE3_FAIL=1
 fi
 
 if [ $CASE3_FAIL -eq 0 ]; then
-	echo "  Case 3 PASS"
+    echo "  Case 3 PASS"
 else
-	echo "  Case 3 FAIL"
-	echo "  --- bpcmdd1.log ---"; cat bpcmdd1.log
-	echo "  --- out.case3 ---"; cat out.case3
-	FAIL=1
+    echo "  Case 3 FAIL"
+    echo "  --- bpcmdd1.log ---"; cat bpcmdd1.log
+    echo "  --- out.case3 ---"; cat out.case3
+    FAIL=1
 fi
 
 # ----------------------------------------------------------------------
@@ -196,22 +196,22 @@ recv_reply ipn:1.8 out.case4
 
 CASE4_FAIL=0
 if [ "$(cat "$MARKER_B" 2>/dev/null)" != "ipn:1.8|ping" ]; then
-	echo "  command did not run under -n as expected"
-	echo "  marker: '$(cat "$MARKER_B" 2>/dev/null)' (want 'ipn:1.8|ping')"
-	CASE4_FAIL=1
+    echo "  command did not run under -n as expected"
+    echo "  marker: '$(cat "$MARKER_B" 2>/dev/null)' (want 'ipn:1.8|ping')"
+    CASE4_FAIL=1
 fi
 if grep -q "PING" out.case4; then
-	echo "  a reply was sent despite -n"
-	CASE4_FAIL=1
+    echo "  a reply was sent despite -n"
+    CASE4_FAIL=1
 fi
 
 if [ $CASE4_FAIL -eq 0 ]; then
-	echo "  Case 4 PASS"
+    echo "  Case 4 PASS"
 else
-	echo "  Case 4 FAIL"
-	echo "  --- bpcmdd2.log ---"; cat bpcmdd2.log
-	echo "  --- out.case4 ---"; cat out.case4
-	FAIL=1
+    echo "  Case 4 FAIL"
+    echo "  --- bpcmdd2.log ---"; cat bpcmdd2.log
+    echo "  --- out.case4 ---"; cat out.case4
+    FAIL=1
 fi
 
 # ----------------------------------------------------------------------

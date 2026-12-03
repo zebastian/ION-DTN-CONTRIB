@@ -1,4 +1,4 @@
-#!/usr/bin/env bash
+#!/bin/sh
 #
 # Mail CLA Loopback Test
 #
@@ -10,6 +10,9 @@
 #   - ION built with the mail CLA (mailcli / mailclo on PATH)
 #   - python3 (runs the bundled SMTP/POP3 mock; no real mail server)
 #
+
+# Tear ION down on every exit path, a skip or a failure included.
+trap 'killm f >/dev/null 2>&1' EXIT
 
 CONFIGFILES=" \
 ./config/loopback.ionrc \
@@ -27,7 +30,7 @@ echo
 for N in $CONFIGFILES
 do
     echo "$N:"
-    cat $N
+    cat "$N"
     echo "# EOF"
     echo
 done
@@ -56,7 +59,7 @@ SMTP_PORT=12525
 POP_PORT=11110
 
 echo "Killing old ION..."
-killm
+killm f
 pkill -9 -f "mailcli" 2>/dev/null
 pkill -9 -f "mailclo" 2>/dev/null
 pkill -9 -f "mailmock.py" 2>/dev/null
@@ -104,7 +107,7 @@ if ! pgrep -f "mailcli" > /dev/null || ! pgrep -f "mailclo" > /dev/null; then
     tail -30 ion.log 2>/dev/null
     kill ${MOCK_PID} 2>/dev/null
     ionstop
-    killm
+    killm f
     exit 1
 fi
 
@@ -144,7 +147,7 @@ sleep 1
 
 ionstop
 sleep 1
-killm
+killm f
 
 kill ${MOCK_PID} 2>/dev/null
 pkill -9 -f "mailmock.py" 2>/dev/null

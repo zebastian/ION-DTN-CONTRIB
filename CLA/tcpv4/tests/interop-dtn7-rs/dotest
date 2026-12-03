@@ -1,4 +1,4 @@
-#!/usr/bin/env bash
+#!/bin/sh
 #
 # Inter-project TCPCLv4 interop test: ION-DTN (tcpv4cla) <-> dtn7-rs.
 #
@@ -40,6 +40,9 @@
 # or python3 is unavailable.
 #
 
+# Tear ION down on every exit path, a skip or a failure included.
+trap 'killm f >/dev/null 2>&1' EXIT
+
 ION_PORT="${ION_PORT:-4763}"	    # tcpv4cla induct (dtn7-rs dials it)
 DTN7_PORT="${DTN7_PORT:-4764}"	    # dtn7-rs TCPCL listener (ION dials it)
 DTN7_WEB="${DTN7_WEB_PORT:-3764}"   # dtn7-rs HTTP API, for its client tools
@@ -69,22 +72,22 @@ FAIL=0
 fail() { echo "FAILURE: $1"; FAIL=1; }
 
 if [ -n "${DTN7_BIN_DIR:-}" ]; then
-	PATH="$DTN7_BIN_DIR:$PATH"
+    PATH="$DTN7_BIN_DIR:$PATH"
 fi
 
 for t in tcpv4cla ionadmin bpadmin bpsendfile bprecvfile openssl python3; do
-	if ! command -v "$t" >/dev/null 2>&1; then
-		echo "SKIP: '$t' not found."
-		exit 2
-	fi
+    if ! command -v "$t" >/dev/null 2>&1; then
+        echo "SKIP: '$t' not found."
+        exit 2
+    fi
 done
 
 for t in dtnd dtnrecv dtnquery; do
-	if ! command -v "$t" >/dev/null 2>&1; then
-		echo "SKIP: dtn7-rs tool '$t' not found"
-		echo "      (cargo install dtn7, or set DTN7_BIN_DIR)."
-		exit 2
-	fi
+    if ! command -v "$t" >/dev/null 2>&1; then
+        echo "SKIP: dtn7-rs tool '$t' not found"
+        echo "      (cargo install dtn7, or set DTN7_BIN_DIR)."
+        exit 2
+    fi
 done
 
 # IBR-DTN and DTN Marshal Enterprise install a dtnd of their own; make sure
@@ -92,12 +95,12 @@ done
 DTN7_VERSION=$(dtnd -V 2>/dev/null)
 case "$DTN7_VERSION" in
 dtn7-rs*)
-	echo "Peer: $DTN7_VERSION ($(command -v dtnd))"
-	;;
+    echo "Peer: $DTN7_VERSION ($(command -v dtnd))"
+    ;;
 *)
-	echo "SKIP: the dtnd on PATH is not dtn7-rs ('$DTN7_VERSION')."
-	exit 2
-	;;
+    echo "SKIP: the dtnd on PATH is not dtn7-rs ('$DTN7_VERSION')."
+    exit 2
+    ;;
 esac
 
 # --- ION node lifecycle --------------------------------------------------
@@ -105,20 +108,20 @@ esac
 # The daemon is ready when it says so in the log.
 ion_start()
 {
-	local i
+    echo "  Starting ION node (ipn:1)..."
+    ionadmin "${CONFIGDIR}/interop.ionrc" >/dev/null 2>&1
+    sleep 1
+    bpadmin "${CONFIGDIR}/interop_runtime.bprc" >/dev/null 2>&1
+    _is_i=0
+    while [ "$_is_i" -lt 100 ]; do
+        _is_i=$((_is_i + 1))
+        grep -q "tcpv4cla is running" ion.log 2>/dev/null && return 0
+        sleep 0.1
+    done
 
-	echo "  Starting ION node (ipn:1)..."
-	ionadmin "${CONFIGDIR}/interop.ionrc" >/dev/null 2>&1
-	sleep 1
-	bpadmin "${CONFIGDIR}/interop_runtime.bprc" >/dev/null 2>&1
-	for i in $(seq 1 100); do
-		grep -q "tcpv4cla is running" ion.log 2>/dev/null && return 0
-		sleep 0.1
-	done
-
-	echo "  ERROR: tcpv4cla did not start."
-	tail -20 ion.log 2>/dev/null | sed 's/^/    /'
-	return 1
+    echo "  ERROR: tcpv4cla did not start."
+    tail -20 ion.log 2>/dev/null | sed 's/^/    /'
+    return 1
 }
 
 # Stop tcpv4cla and wait for it to exit, rather than kill -9 it while it
@@ -128,31 +131,30 @@ ion_start()
 # check_sess_term sends, is harmless: the handler only clears a flag.
 stop_tcpv4cla()
 {
-	local i
+    pkill -TERM -x tcpv4cla 2>/dev/null
+    _st_i=0
+    while [ "$_st_i" -lt 300 ]; do
+        _st_i=$((_st_i + 1))
+        pgrep -x tcpv4cla >/dev/null || return 0
+        sleep 0.1
+    done
 
-	pkill -TERM -x tcpv4cla 2>/dev/null
-	for i in $(seq 1 300); do
-		pgrep -x tcpv4cla >/dev/null || return 0
-		sleep 0.1
-	done
-
-	echo "  WARNING: tcpv4cla did not exit on SIGTERM; killing it."
-	pkill -9 -x tcpv4cla 2>/dev/null
+    echo "  WARNING: tcpv4cla did not exit on SIGTERM; killing it."
+    pkill -9 -x tcpv4cla 2>/dev/null
 }
 
 # $1 names the phase; ion.log is kept as ion-<phase>.log.
 ion_stop()
 {
-	stop_tcpv4cla
-	ionstop >/dev/null 2>&1
-	sleep 1
-	killm >/dev/null 2>&1
-	[ -f ion.log ] && mv ion.log "ion-$1.log"
+    stop_tcpv4cla
+    ionstop >/dev/null 2>&1
+    sleep 1
+    killm f >/dev/null 2>&1
+    [ -f ion.log ] && mv ion.log "ion-$1.log"
 }
 
 # --- dtn7-rs node lifecycle ----------------------------------------------
 
-DTND_PID=
 
 # $1 names the phase (its log is dtnd-<phase>.log); $2 = 1 to give dtn7-rs
 # ION as a static peer, so that it dials ION itself, 0 to give it none.
@@ -164,59 +166,63 @@ DTND_PID=
 # from a connection is not expired between transfers.
 dtn7_start()
 {
-	local static=()
-	local i
+    _ds_phase="$1"
+    _ds_static="$2"
+    set --
+    if [ "$_ds_static" = "1" ]; then
+        set -- -s "tcp://${ION_DUCT}/1"
+    fi
+    rm -rf "$DTN7DIR"
+    mkdir -p "$DTN7DIR"
 
-	[ "$2" = "1" ] && static=(-s "tcp://${ION_DUCT}/1")
-	rm -rf "$DTN7DIR"
-	mkdir -p "$DTN7DIR"
+    echo "  Starting dtn7-rs node (ipn:2)..."
+    dtnd -n 2 -W "$DTN7DIR" -w "$DTN7_WEB" -D mem -r epidemic \
+        -C "tcp:port=${DTN7_PORT}:bind=127.0.0.1" --disable_nd -i 0 \
+        -p 1h -e 7 -d "$@" > "dtnd-$_ds_phase.log" 2>&1 &
+    DTND_PID=$!
 
-	echo "  Starting dtn7-rs node (ipn:2)..."
-	dtnd -n 2 -W "$DTN7DIR" -w "$DTN7_WEB" -D mem -r epidemic \
-		-C "tcp:port=${DTN7_PORT}:bind=127.0.0.1" --disable_nd -i 0 \
-		-p 1h -e 7 -d "${static[@]}" > "dtnd-$1.log" 2>&1 &
-	DTND_PID=$!
+    _ds_i=0
+    while [ "$_ds_i" -lt 100 ]; do
+        _ds_i=$((_ds_i + 1))
+        if ! kill -0 "$DTND_PID" 2>/dev/null; then
+            break
+        fi
 
-	for i in $(seq 1 100); do
-		if ! kill -0 "$DTND_PID" 2>/dev/null; then
-			break
-		fi
+        if dtnquery -p "$DTN7_WEB" nodeid 2>/dev/null | grep -q 'ipn:2'
+        then
+            return 0
+        fi
 
-		if dtnquery -p "$DTN7_WEB" nodeid 2>/dev/null | grep -q 'ipn:2'
-		then
-			return 0
-		fi
+        sleep 0.1
+    done
 
-		sleep 0.1
-	done
-
-	echo "  ERROR: dtnd did not start."
-	tail -20 "dtnd-$1.log" 2>/dev/null | sed 's/^/    /'
-	return 1
+    echo "  ERROR: dtnd did not start."
+    tail -20 "dtnd-$_ds_phase.log" 2>/dev/null | sed 's/^/    /'
+    return 1
 }
 
 dtn7_stop()
 {
-	local i
+    [ -n "$DTND_PID" ] || return 0
+    kill "$DTND_PID" 2>/dev/null
+    _dtn7_stop_i=0
+    while [ "$_dtn7_stop_i" -lt 30 ]; do
+        _dtn7_stop_i=$((_dtn7_stop_i + 1))
+        kill -0 "$DTND_PID" 2>/dev/null || break
+        sleep 0.1
+    done
 
-	[ -n "$DTND_PID" ] || return 0
-	kill "$DTND_PID" 2>/dev/null
-	for i in $(seq 1 30); do
-		kill -0 "$DTND_PID" 2>/dev/null || break
-		sleep 0.1
-	done
-
-	kill -9 "$DTND_PID" 2>/dev/null
-	wait "$DTND_PID" 2>/dev/null
-	DTND_PID=
+    kill -9 "$DTND_PID" 2>/dev/null
+    wait "$DTND_PID" 2>/dev/null
+    DTND_PID=
 }
 
 kill_everything()
 {
-	dtn7_stop
-	stop_tcpv4cla
-	ionstop >/dev/null 2>&1
-	killm >/dev/null 2>&1
+    dtn7_stop
+    stop_tcpv4cla
+    ionstop >/dev/null 2>&1
+    killm f >/dev/null 2>&1
 }
 
 # --- Transfers ------------------------------------------------------------
@@ -224,7 +230,7 @@ kill_everything()
 # Make a printable payload of $2 octets in file $1.
 make_payload()
 {
-	head -c "$2" /dev/urandom | base64 | tr -d '\n' | head -c "$2" > "$1"
+    head -c "$2" /dev/urandom | base64 | tr -d '\n' | head -c "$2" > "$1"
 }
 
 # ION (ipn:1.4) -> dtn7-rs (ipn:2.7): send $1, then fetch what dtn7-rs
@@ -232,19 +238,20 @@ make_payload()
 # endpoint, so whatever arrives first is what is compared.
 ion_to_dtn7()
 {
-	local src="$1"
-	local out="recv_$1"
-	local i
+    _itd_src="$1"
+    _itd_out="recv_$1"
 
-	rm -f "$out"
-	bpsendfile ipn:1.4 ipn:2.7 "$src" >/dev/null 2>&1
-	for i in $(seq 1 100); do
-		dtnrecv -p "$DTN7_WEB" -e 7 -o "$out" >/dev/null 2>&1
-		[ -s "$out" ] && break
-		sleep 0.1
-	done
+    rm -f "$_itd_out"
+    bpsendfile ipn:1.4 ipn:2.7 "$_itd_src" >/dev/null 2>&1
+    _itd_i=0
+    while [ "$_itd_i" -lt 100 ]; do
+        _itd_i=$((_itd_i + 1))
+        dtnrecv -p "$DTN7_WEB" -e 7 -o "$_itd_out" >/dev/null 2>&1
+        [ -s "$_itd_out" ] && break
+        sleep 0.1
+    done
 
-	[ -s "$out" ] && cmp -s "$src" "$out"
+    [ -s "$_itd_out" ] && cmp -s "$_itd_src" "$_itd_out"
 }
 
 # dtn7-rs (ipn:2.0) -> ION (ipn:1.2): send $1 and wait for bprecvfile to
@@ -253,32 +260,32 @@ ion_to_dtn7()
 # there), and handed to dtnd to route and forward.
 dtn7_to_ion()
 {
-	local src="$1"
-	local rp
-	local i
-	local rc=1
+    _dti_src="$1"
+    _dti_rc=1
 
-	rm -f testfile*
-	bprecvfile ipn:1.2 &
-	rp=$!
-	sleep 1
-	if ! python3 ./insertbundle.py "$DTN7_WEB" ipn:2.0 ipn:1.2 300 "$src"
-	then
-		echo "  ERROR: dtnd did not take the bundle."
-	fi
+    rm -f testfile*
+    bprecvfile ipn:1.2 &
+    _dti_rp=$!
+    sleep 1
+    if ! python3 ./insertbundle.py "$DTN7_WEB" ipn:2.0 ipn:1.2 300 "$_dti_src"
+    then
+        echo "  ERROR: dtnd did not take the bundle."
+    fi
 
-	for i in $(seq 1 100); do
-		if [ -f testfile1 ] && cmp -s "$src" testfile1; then
-			rc=0
-			break
-		fi
+    _dti_i=0
+    while [ "$_dti_i" -lt 100 ]; do
+        _dti_i=$((_dti_i + 1))
+        if [ -f testfile1 ] && cmp -s "$_dti_src" testfile1; then
+            _dti_rc=0
+            break
+        fi
 
-		sleep 0.1
-	done
+        sleep 0.1
+    done
 
-	kill "$rp" 2>/dev/null
-	wait "$rp" 2>/dev/null
-	return $rc
+    kill "$_dti_rp" 2>/dev/null
+    wait "$_dti_rp" 2>/dev/null
+    return $_dti_rc
 }
 
 # --- Session assertions ---------------------------------------------------
@@ -286,52 +293,51 @@ dtn7_to_ion()
 # How many sessions tcpv4cla established, from $1 (an ion log).
 ion_sessions()
 {
-	grep -c "tcpv4cla session established" "$1" 2>/dev/null
+    grep -c "tcpv4cla session established" "$1" 2>/dev/null
 }
 
 # The one session must be with ipn:2.0, in plaintext (CAN_TLS false from
 # dtn7-rs), and usable for egress.  $1 = ion log.
 check_ion_session()
 {
-	local line
+    _cis_line=$(grep "tcpv4cla session established" "$1" | head -1)
+    echo "    ION: ${_cis_line#*\[i\] }"
+    case "$_cis_line" in
+    *"node 'ipn:2.0'"*) ;;
+    *) fail "ION did not see dtn7-rs's node ID ipn:2.0." ;;
+    esac
 
-	line=$(grep "tcpv4cla session established" "$1" | head -1)
-	echo "    ION: ${line#*\[i\] }"
-	case "$line" in
-	*"node 'ipn:2.0'"*) ;;
-	*) fail "ION did not see dtn7-rs's node ID ipn:2.0." ;;
-	esac
+    case "$_cis_line" in
+    *"no TLS"*) ;;
+    *) fail "Enable TLS did not negotiate to false against dtn7-rs." ;;
+    esac
 
-	case "$line" in
-	*"no TLS"*) ;;
-	*) fail "Enable TLS did not negotiate to false against dtn7-rs." ;;
-	esac
-
-	case "$line" in
-	*bidirectional*) ;;
-	*) fail "ION did not mark the session usable for egress." ;;
-	esac
+    case "$_cis_line" in
+    *bidirectional*) ;;
+    *) fail "ION did not mark the session usable for egress." ;;
+    esac
 }
 
 # Neither side may have complained about what the other sent.  $1 = ion
 # log, $2 = dtnd log.
 check_no_protocol_errors()
 {
-	local bad
+    _cnpe_bad=$(grep -E -e "MSG_REJECT|malformed|unusable|refused" \
+        -e "exceeds|refusing" "$1" 2>/dev/null)
+    if [ -n "$_cnpe_bad" ]; then
+        fail "ION reported protocol trouble with dtn7-rs:"
+        echo "$_cnpe_bad" | sed 's/^/    /'
+    fi
 
-	bad=$(grep -E "MSG_REJECT|malformed|unusable|refused|exceeds|refusing" \
-		"$1" 2>/dev/null)
-	if [ -n "$bad" ]; then
-		fail "ION reported protocol trouble with dtn7-rs:"
-		echo "$bad" | sed 's/^/    /'
-	fi
-
-	bad=$(grep -E "Failed parsing package|error while receiving|error while sending|Protocol error|malformed transfer extensions|Failed to parse bundle|Failed to negotiate|Failed to exchange contact header" \
-		"$2" 2>/dev/null)
-	if [ -n "$bad" ]; then
-		fail "dtn7-rs reported protocol trouble with ION:"
-		echo "$bad" | sed 's/^/    /'
-	fi
+    _cnpe_bad=$(grep -e "Failed parsing package" -e "error while receiving" \
+        -e "error while sending" -e "Protocol error" \
+        -e "malformed transfer extensions" -e "Failed to parse bundle" \
+        -e "Failed to negotiate" -e "Failed to exchange contact header" \
+        "$2" 2>/dev/null)
+    if [ -n "$_cnpe_bad" ]; then
+        fail "dtn7-rs reported protocol trouble with ION:"
+        echo "$_cnpe_bad" | sed 's/^/    /'
+    fi
 }
 
 # Stop tcpv4cla gracefully and see dtn7-rs take the SESS_TERM: it answers
@@ -339,28 +345,28 @@ check_no_protocol_errors()
 # log.
 check_sess_term()
 {
-	local i
+    pkill -TERM -x tcpv4cla 2>/dev/null
+    _cst_i=0
+    while [ "$_cst_i" -lt 50 ]; do
+        _cst_i=$((_cst_i + 1))
+        grep -q "Session terminated for ipn:1.0" "$1" 2>/dev/null \
+            && break
+        sleep 0.1
+    done
 
-	pkill -TERM -x tcpv4cla 2>/dev/null
-	for i in $(seq 1 50); do
-		grep -q "Session terminated for ipn:1.0" "$1" 2>/dev/null \
-			&& break
-		sleep 0.1
-	done
-
-	if grep -q "tcpv4cla sending SESS_TERM" ion.log 2>/dev/null \
-			&& grep -q "Session terminated for ipn:1.0" "$1" 2>/dev/null
-	then
-		echo "  PASS: dtn7-rs ended the session on ION's SESS_TERM."
-	else
-		fail "SESS_TERM from ION did not end the dtn7-rs session."
-	fi
+    if grep -q "tcpv4cla sending SESS_TERM" ion.log 2>/dev/null \
+            && grep -q "Session terminated for ipn:1.0" "$1" 2>/dev/null
+    then
+        echo "  PASS: dtn7-rs ended the session on ION's SESS_TERM."
+    else
+        fail "SESS_TERM from ION did not end the dtn7-rs session."
+    fi
 }
 
 # --- Setup ------------------------------------------------------------------
 
 echo "Killing old ION..."
-killm >/dev/null 2>&1
+killm f >/dev/null 2>&1
 pkill -9 -x tcpv4cla 2>/dev/null
 ./cleanup 2>/dev/null
 sleep 1
@@ -371,29 +377,29 @@ mkdir -p "$CERTDIR" || { echo "SKIP: cannot create $CERTDIR."; exit 2; }
 # will not take it up; it is never verified by either side.
 echo "Generating self-signed certificate..."
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
-	-keyout "$KEY" -out "$CERT" -days 1 -nodes -subj "/CN=localhost" \
-	>/dev/null 2>&1
+    -keyout "$KEY" -out "$CERT" -days 1 -nodes -subj "/CN=localhost" \
+    >/dev/null 2>&1
 if [ ! -f "$CERT" ] || [ ! -f "$KEY" ]; then
-	echo "SKIP: could not generate a certificate."
-	exit 2
+    echo "SKIP: could not generate a certificate."
+    exit 2
 fi
 
 sed -e "s|ION_DUCT|${ION_DUCT}|g" -e "s|DTN7_DUCT|${DTN7_DUCT}|g" \
-	-e "s|CERT|${CERT}|g" -e "s|KEY|${KEY}|g" \
-	"${CONFIGDIR}/interop.bprc" > "${CONFIGDIR}/interop_runtime.bprc"
+    -e "s|CERT|${CERT}|g" -e "s|KEY|${KEY}|g" \
+    "${CONFIGDIR}/interop.bprc" > "${CONFIGDIR}/interop_runtime.bprc"
 sed -e "s|DTN7_DUCT|${DTN7_DUCT}|g" \
-	"${CONFIGDIR}/interop.ipnrc" > "${CONFIGDIR}/interop_runtime.ipnrc"
+    "${CONFIGDIR}/interop.ipnrc" > "${CONFIGDIR}/interop_runtime.ipnrc"
 
 # Fail loudly rather than let ION truncate or refuse the command: it stores
 # it as an SDR string (255 chars), and its spawn helper accepts at most 11
 # arguments, the duct name ION appends included.
 CMD=$(sed -n "s/^a induct .*'\(.*\)'$/\1/p" \
-	"${CONFIGDIR}/interop_runtime.bprc")
+    "${CONFIGDIR}/interop_runtime.bprc")
 if [ "$(printf '%s' "$CMD" | wc -c)" -gt 255 ] \
-		|| [ "$(($(printf '%s' "$CMD" | wc -w) + 1))" -gt 11 ]; then
-	echo "SKIP: induct command over ION's 255-char / 11-argument limits:"
-	echo "      $CMD"
-	exit 2
+        || [ "$(($(printf '%s' "$CMD" | wc -w) + 1))" -gt 11 ]; then
+    echo "SKIP: induct command over ION's 255-char / 11-argument limits:"
+    echo "      $CMD"
+    exit 2
 fi
 
 make_payload payload_small 4000	# one segment either way
@@ -405,21 +411,21 @@ make_payload payload_multi 6000	# three segments at ION's 2000-octet MRU
 echo
 echo "=== Phase 1: ION active (one ION-opened session) ==="
 dtn7_start phase1 0 || { fail "dtn7-rs did not start (phase 1)."; \
-	kill_everything; exit 1; }
+    kill_everything; exit 1; }
 ion_start || { fail "ION did not start (phase 1)."; kill_everything; exit 1; }
 
 echo "Phase 1a: ION (ipn:1.4) -> dtn7-rs (ipn:2.7), ION opening the session..."
 if ion_to_dtn7 payload_small; then
-	echo "  PASS: ION bundle delivered to dtn7-rs."
+    echo "  PASS: ION bundle delivered to dtn7-rs."
 else
-	fail "ION -> dtn7-rs delivery failed (phase 1)."
+    fail "ION -> dtn7-rs delivery failed (phase 1)."
 fi
 
 echo "Phase 1b: dtn7-rs -> ION (ipn:1.2), multi-segment, same session..."
 if dtn7_to_ion payload_multi; then
-	echo "  PASS: dtn7-rs replied over the ION-opened session."
+    echo "  PASS: dtn7-rs replied over the ION-opened session."
 else
-	fail "dtn7-rs -> ION reverse delivery failed (phase 1)."
+    fail "dtn7-rs -> ION reverse delivery failed (phase 1)."
 fi
 
 echo "Phase 1c: graceful SESS_TERM..."
@@ -431,17 +437,17 @@ ion_stop phase1
 echo "Phase 1 session checks:"
 n=$(ion_sessions ion-phase1.log)
 if [ "$n" = "1" ]; then
-	echo "  PASS: exactly one session, opened by ION."
-	check_ion_session ion-phase1.log
+    echo "  PASS: exactly one session, opened by ION."
+    check_ion_session ion-phase1.log
 else
-	fail "expected one session in phase 1, ION logged ${n:-0}."
+    fail "expected one session in phase 1, ION logged ${n:-0}."
 fi
 
 n=$(grep -c "Incoming connection" dtnd-phase1.log)
 if [ "$n" = "1" ]; then
-	echo "  PASS: dtn7-rs accepted the one connection and opened none."
+    echo "  PASS: dtn7-rs accepted the one connection and opened none."
 else
-	fail "dtn7-rs accepted $n connections in phase 1, expected 1."
+    fail "dtn7-rs accepted $n connections in phase 1, expected 1."
 fi
 
 check_no_protocol_errors ion-phase1.log dtnd-phase1.log
@@ -453,20 +459,20 @@ echo
 echo "=== Phase 2: dtn7-rs active (one dtn7-rs-opened session) ==="
 ion_start || { fail "ION did not start (phase 2)."; kill_everything; exit 1; }
 dtn7_start phase2 1 || { fail "dtn7-rs did not start (phase 2)."; \
-	kill_everything; exit 1; }
+    kill_everything; exit 1; }
 
 echo "Phase 2a: dtn7-rs -> ION (ipn:1.2), dtn7-rs opening the session..."
 if dtn7_to_ion payload_multi; then
-	echo "  PASS: dtn7-rs bundle delivered to ION."
+    echo "  PASS: dtn7-rs bundle delivered to ION."
 else
-	fail "dtn7-rs -> ION delivery failed (phase 2)."
+    fail "dtn7-rs -> ION delivery failed (phase 2)."
 fi
 
 echo "Phase 2b: ION -> dtn7-rs (ipn:2.7) over the accepted session..."
 if ion_to_dtn7 payload_small; then
-	echo "  PASS: ION replied over the dtn7-rs-opened session."
+    echo "  PASS: ION replied over the dtn7-rs-opened session."
 else
-	fail "ION -> dtn7-rs reverse delivery failed (phase 2)."
+    fail "ION -> dtn7-rs reverse delivery failed (phase 2)."
 fi
 
 echo "Phase 2c: graceful SESS_TERM..."
@@ -478,17 +484,17 @@ ion_stop phase2
 echo "Phase 2 session checks:"
 n=$(ion_sessions ion-phase2.log)
 if [ "$n" = "1" ]; then
-	echo "  PASS: exactly one session, accepted by ION."
-	check_ion_session ion-phase2.log
+    echo "  PASS: exactly one session, accepted by ION."
+    check_ion_session ion-phase2.log
 else
-	fail "expected one session in phase 2, ION logged ${n:-0}."
+    fail "expected one session in phase 2, ION logged ${n:-0}."
 fi
 
 n=$(grep -c "Incoming connection" dtnd-phase2.log)
 if [ "$n" = "0" ]; then
-	echo "  PASS: dtn7-rs opened the one connection and accepted none."
+    echo "  PASS: dtn7-rs opened the one connection and accepted none."
 else
-	fail "dtn7-rs accepted $n connections in phase 2, expected 0."
+    fail "dtn7-rs accepted $n connections in phase 2, expected 0."
 fi
 
 check_no_protocol_errors ion-phase2.log dtnd-phase2.log
@@ -505,14 +511,14 @@ rm -rf "$CERTDIR" "$DTN7DIR"
 # a failure needs here.  dtnd's debug log is mostly bundle-store chatter;
 # its TCPCL and processing lines are the ones that matter.
 if [ "$FAIL" -ne 0 ]; then
-	for p in phase1 phase2; do
-		echo "--- ion-$p.log (tcpv4cla, bundles) ---"
-		grep -E "tcpv4cla|\[\?\]|\[!\]" "ion-$p.log" 2>/dev/null \
-			| grep -v "security database" | tail -20 | sed 's/^/  /'
-		echo "--- dtnd-$p.log (TCPCL, processing) ---"
-		grep -E "cla::tcp|processing|WARN|ERROR" "dtnd-$p.log" \
-			2>/dev/null | cut -c1-200 | tail -20 | sed 's/^/  /'
-	done
+    for p in phase1 phase2; do
+        echo "--- ion-$p.log (tcpv4cla, bundles) ---"
+        grep -E "tcpv4cla|\[\?\]|\[!\]" "ion-$p.log" 2>/dev/null \
+            | grep -v "security database" | tail -20 | sed 's/^/  /'
+        echo "--- dtnd-$p.log (TCPCL, processing) ---"
+        grep -E "cla::tcp|processing|WARN|ERROR" "dtnd-$p.log" \
+            2>/dev/null | cut -c1-200 | tail -20 | sed 's/^/  /'
+    done
 fi
 
 exit $FAIL

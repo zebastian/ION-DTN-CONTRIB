@@ -1,4 +1,4 @@
-#!/usr/bin/env bash
+#!/bin/sh
 #
 # Latency guard for the TCPCLv4 CLA (tcpv4cla).
 #
@@ -55,6 +55,9 @@
 #
 # Requires openssl, tc for the delayed phase, and the bp test tools.
 
+# Tear ION down on every exit path, a skip or a failure included.
+trap 'killm f >/dev/null 2>&1' EXIT
+
 TCP_PORT="${TCPV4_PORT:-4765}"
 DUCT="127.0.0.1:${TCP_PORT}"
 CONFIGDIR="./config"
@@ -63,14 +66,16 @@ SCALE="${LATENCY_SCALE:-1}"
 # Into private namespaces first, unless this already is the inner run or
 # vgcheck has put the test in namespaces of its own.
 if [ -z "${LATENCY_INNER:-}" ] && [ -z "${VGCHECK_LOGDIR:-}" ] \
-		&& command -v unshare >/dev/null 2>&1 \
-		&& unshare --user --map-current-user --net --ipc true \
-			>/dev/null 2>&1; then
-	export LATENCY_INNER=1
-	exec unshare --user --map-current-user --keep-caps --pid --fork \
-		--mount-proc --net --ipc --mount --propagation private -- \
-		bash -c 'mount -t tmpfs tmpfs /dev/shm && ip link set lo up &&
-			exec "$0" "$@"' "$PWD/dotest" "$@"
+        && command -v unshare >/dev/null 2>&1 \
+        && unshare --user --map-current-user --net --ipc true \
+            >/dev/null 2>&1; then
+    export LATENCY_INNER=1
+    # The inner shell expands $0 and $@ itself.
+    # shellcheck disable=SC2016
+    exec unshare --user --map-current-user --keep-caps --pid --fork \
+        --mount-proc --net --ipc --mount --propagation private -- \
+        sh -c 'mount -t tmpfs tmpfs /dev/shm && ip link set lo up &&
+            exec "$0" "$@"' "$PWD/dotest" "$@"
 fi
 
 echo "########################################"
@@ -86,17 +91,17 @@ FAIL=0
 fail() { echo "FAILURE: $1"; FAIL=1; }
 
 for t in tcpv4cla openssl bping bpecho bpdriver bpcounter timeout \
-		ionadmin bpadmin; do
-	if ! command -v "$t" >/dev/null 2>&1; then
-		echo "SKIP: '$t' not found."
-		exit 2
-	fi
+        ionadmin bpadmin; do
+    if ! command -v "$t" >/dev/null 2>&1; then
+        echo "SKIP: '$t' not found."
+        exit 2
+    fi
 done
 
 APPLY=1
 if [ -n "${VGCHECK_LOGDIR:-}" ]; then
-	APPLY=0
-	echo "Under vgcheck: measuring only, limits not applied."
+    APPLY=0
+    echo "Under vgcheck: measuring only, limits not applied."
 fi
 
 # The induct's command is an SDR string of at most 255 characters, which a
@@ -107,27 +112,27 @@ KEY="server.key"
 
 stop_ion()
 {
-	pkill -TERM -x bpecho 2>/dev/null
-	pkill -INT -x bpdriver 2>/dev/null
-	pkill -INT -x bpcounter 2>/dev/null
-	pkill -TERM -x tcpv4cla 2>/dev/null
-	for _ in 1 2 3 4 5 6 7 8 9 10; do
-		pgrep -x tcpv4cla >/dev/null 2>&1 || break
-		sleep 1
-	done
+    pkill -TERM -x bpecho 2>/dev/null
+    pkill -INT -x bpdriver 2>/dev/null
+    pkill -INT -x bpcounter 2>/dev/null
+    pkill -TERM -x tcpv4cla 2>/dev/null
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+        pgrep -x tcpv4cla >/dev/null 2>&1 || break
+        sleep 1
+    done
 
-	pkill -9 -x bpecho 2>/dev/null
-	pkill -9 -x bping 2>/dev/null
-	pkill -9 -x bpdriver 2>/dev/null
-	pkill -9 -x bpcounter 2>/dev/null
-	pkill -9 -x tcpv4cla 2>/dev/null
-	ionstop >/dev/null 2>&1
-	killm >/dev/null 2>&1
+    pkill -9 -x bpecho 2>/dev/null
+    pkill -9 -x bping 2>/dev/null
+    pkill -9 -x bpdriver 2>/dev/null
+    pkill -9 -x bpcounter 2>/dev/null
+    pkill -9 -x tcpv4cla 2>/dev/null
+    ionstop >/dev/null 2>&1
+    killm f >/dev/null 2>&1
 }
 
 clear_netem()
 {
-	tc qdisc del dev lo root >/dev/null 2>&1
+    tc qdisc del dev lo root >/dev/null 2>&1
 }
 
 # ping_rtts <count> <interval> <size> <priority>: one round trip in ms
@@ -136,35 +141,35 @@ clear_netem()
 # never come.
 ping_rtts()
 {
-	local limit
-
-	limit=$(awk -v c="$1" -v i="$2" \
-		'BEGIN { printf "%d", c * i + 10 }')
-	SENT="$1"
-	timeout -s INT "$limit" bping -c "$1" -i "$2" -s "$3" -p "$4" -q -1 \
-		ipn:1.3 ipn:1.4 2>/dev/null \
-		| sed -nE 's/.* time=([0-9]+\.[0-9]+) s$/\1/p' \
-		| awk '{ printf "%.3f\n", $1 * 1000 }' > ping.out
+    _pr_limit=$(awk -v c="$1" -v i="$2" \
+        'BEGIN { printf "%d", c * i + 10 }')
+    SENT="$1"
+    timeout -s INT "$_pr_limit" bping -c "$1" -i "$2" -s "$3" -p "$4" -q -1 \
+        ipn:1.3 ipn:1.4 2>/dev/null \
+        | sed -nE 's/.* time=([0-9]+\.[0-9]+) s$/\1/p' \
+        | awk '{ printf "%.3f\n", $1 * 1000 }' > ping.out
 }
 
 # Sets RCVD, P50 and P90 (nearest rank, ms) from ping.out.
 stats()
 {
-	RCVD=$(wc -l < ping.out)
-	P50=""
-	P90=""
-	if [ "$RCVD" -gt 0 ]; then
-		read -r P50 P90 <<< "$(sort -n ping.out | awk '{ v[NR] = $1 }
-			function q(p,  k) { k = int(p * NR + 0.999999)
-				if (k < 1) k = 1; return v[k] }
-			END { print q(0.5), q(0.9) }')"
-	fi
+    RCVD=$(wc -l < ping.out)
+    P50=""
+    P90=""
+    if [ "$RCVD" -gt 0 ]; then
+        _st_q=$(sort -n ping.out | awk '{ v[NR] = $1 }
+            function q(p,  k) { k = int(p * NR + 0.999999)
+                if (k < 1) k = 1; return v[k] }
+            END { print q(0.5), q(0.9) }')
+        P50=${_st_q% *}
+        P90=${_st_q#* }
+    fi
 }
 
 # within <value> <limit>: the value is at most limit x LATENCY_SCALE.
 within()
 {
-	awk -v v="$1" -v l="$2" -v s="$SCALE" 'BEGIN { exit !(v <= l * s) }'
+    awk -v v="$1" -v l="$2" -v s="$SCALE" 'BEGIN { exit !(v <= l * s) }'
 }
 
 # guard <what> <p50 limit> <p90 limit or -> <measuring command...>
@@ -173,90 +178,99 @@ within()
 # the CL is reliable, so it was lost to something other than the link.
 guard()
 {
-	local what="$1" l50="$2" l90="$3" attempt over
-	shift 3
+    _g_what="$1"
+    _g_l50="$2"
+    _g_l90="$3"
+    shift 3
 
-	for attempt in 1 2; do
-		"$@" || return
-		stats
-		if [ "$RCVD" -lt "$SENT" ] && [ "$APPLY" -eq 1 ]; then
-			fail "$what: $((SENT - RCVD)) of $SENT pings never came back."
-			return
-		fi
+    for _g_attempt in 1 2; do
+        "$@" || return
+        stats
+        if [ "$RCVD" -lt "$SENT" ] && [ "$APPLY" -eq 1 ]; then
+            fail "$_g_what: $((SENT - RCVD)) of $SENT pings never came back."
+            return
+        fi
 
-		if [ "$APPLY" -eq 0 ]; then
-			echo "  INFO: $what: p50 ${P50:-n/a} ms, p90 ${P90:-n/a}" \
-				"ms, $RCVD of $SENT back."
-			return
-		fi
+        if [ "$APPLY" -eq 0 ]; then
+            echo "  INFO: $_g_what: p50 ${P50:-n/a} ms, p90 ${P90:-n/a}" \
+                "ms, $RCVD of $SENT back."
+            return
+        fi
 
-		over=""
-		within "$P50" "$l50" || over="p50 $P50 ms > $l50 ms"
-		if [ "$l90" != "-" ] && ! within "$P90" "$l90"; then
-			over="${over:+$over, }p90 $P90 ms > $l90 ms"
-		fi
+        _g_over=""
+        within "$P50" "$_g_l50" || _g_over="p50 $P50 ms > $_g_l50 ms"
+        if [ "$_g_l90" != "-" ] && ! within "$P90" "$_g_l90"; then
+            _g_over="${_g_over:+$_g_over, }p90 $P90 ms > $_g_l90 ms"
+        fi
 
-		if [ -z "$over" ]; then
-			echo "  PASS: $what: p50 $P50 ms, p90 $P90 ms."
-			return
-		fi
+        if [ -z "$_g_over" ]; then
+            echo "  PASS: $_g_what: p50 $P50 ms, p90 $P90 ms."
+            return
+        fi
 
-		[ "$attempt" -eq 1 ] && echo "  $what: $over; measuring again..."
-	done
+        [ "$_g_attempt" -eq 1 ] &&
+            echo "  $_g_what: $_g_over; measuring again..."
+    done
 
-	fail "$what: $over (x$SCALE)."
+    fail "$_g_what: $_g_over (x$SCALE)."
 }
 
 # start_node <mode> [<extra tcpv4cla options>]: the node, bpecho, and a
 # first ping that opens the session, so that what follows is warm.
 start_node()
 {
-	local clicmd started
+    _sn_clicmd=
 
-	case "$1" in
-	plaintext) clicmd="tcpv4cla$2 -T none" ;;
-	tls) clicmd="tcpv4cla$2 -c $CERT -k $KEY -n" ;;
-	esac
+    case "$1" in
+    plaintext) _sn_clicmd="tcpv4cla$2 -T none" ;;
+    tls) _sn_clicmd="tcpv4cla$2 -c $CERT -k $KEY -n" ;;
+    esac
 
-	stop_ion
-	clear_netem
-	sed -e "s|DUCT|${DUCT}|g" -e "s|CLICMD|${clicmd}|g" \
-		"${CONFIGDIR}/latency.bprc" > "${CONFIGDIR}/latency_runtime.bprc"
-	sed -e "s|DUCT|${DUCT}|g" \
-		"${CONFIGDIR}/latency.ipnrc" > "${CONFIGDIR}/latency_runtime.ipnrc"
+    stop_ion
+    clear_netem
+    sed -e "s|DUCT|${DUCT}|g" -e "s|CLICMD|${_sn_clicmd}|g" \
+        "${CONFIGDIR}/latency.bprc" > "${CONFIGDIR}/latency_runtime.bprc"
+    sed -e "s|DUCT|${DUCT}|g" \
+        "${CONFIGDIR}/latency.ipnrc" > "${CONFIGDIR}/latency_runtime.ipnrc"
 
-	# ion.log goes on from the node before; wait for a new start-up line.
-	started=$(grep -c "tcpv4cla is running" ion.log 2>/dev/null)
-	ionadmin "${CONFIGDIR}/latency.ionrc" >/dev/null 2>&1
-	bpadmin "${CONFIGDIR}/latency_runtime.bprc" >/dev/null 2>&1
-	for _ in $(seq 1 50); do
-		[ "$(grep -c "tcpv4cla is running" ion.log 2>/dev/null)" \
-			-gt "${started:-0}" ] && break
-		sleep 0.2
-	done
+    # ion.log goes on from the node before; wait for a new start-up line.
+    _sn_started=$(grep -c "tcpv4cla is running" ion.log 2>/dev/null)
+    ionadmin "${CONFIGDIR}/latency.ionrc" >/dev/null 2>&1
+    bpadmin "${CONFIGDIR}/latency_runtime.bprc" >/dev/null 2>&1
+    _sn_n=0
+    while [ "$_sn_n" -lt 50 ]; do
+        _sn_n=$((_sn_n + 1))
+        [ "$(grep -c "tcpv4cla is running" ion.log 2>/dev/null)" \
+            -gt "${_sn_started:-0}" ] && break
+        sleep 0.2
+    done
 
-	if ! pgrep -x tcpv4cla >/dev/null; then
-		fail "tcpv4cla did not start ($1)."
-		tail -20 ion.log 2>/dev/null
-		return 1
-	fi
+    if ! pgrep -x tcpv4cla >/dev/null; then
+        fail "tcpv4cla did not start ($1)."
+        tail -20 ion.log 2>/dev/null
+        return 1
+    fi
 
-	bpecho ipn:1.4 >/dev/null 2>&1 &
-	sleep 1
-	ping_rtts 1 0.1 64 1
-	stats
-	if [ "$RCVD" -lt 1 ]; then
-		fail "no answer to a first ping ($1)."
-		return 1
-	fi
+    bpecho ipn:1.4 >/dev/null 2>&1 &
+    sleep 1
+    ping_rtts 1 0.1 64 1
+    stats
+    if [ "$RCVD" -lt 1 ]; then
+        fail "no answer to a first ping ($1)."
+        return 1
+    fi
 }
 
+# The measuring functions, and what only they use, are called through
+# guard.
+# shellcheck disable=SC2317
 measure_pings() { ping_rtts "$@"; }
 
+# shellcheck disable=SC2317
 received_so_far()
 {
-	grep -oiE "bundles received: [0-9]+" counter.out 2>/dev/null \
-		| tail -1 | grep -oE "[0-9]+"
+    grep -oiE "bundles received: [0-9]+" counter.out 2>/dev/null \
+        | tail -1 | grep -oE "[0-9]+"
 }
 
 # 40 pings while bpdriver streams 64 KiB bundles at 50 Mbit/s, starting a
@@ -264,109 +278,110 @@ received_so_far()
 # reached bpcounter, or the pings measured an idle link.  bpcounter ends
 # by itself once all of it is in; it reports its count only every five
 # seconds, so it is waited for rather than watched.
+# shellcheck disable=SC2317
 measure_loaded()
 {
-	local dpid cpid
+    : > counter.out
+    bpcounter ipn:1.2 476 > counter.out 2>&1 &
+    _ml_cpid=$!
+    sleep 1
+    bpdriver 476 ipn:1.1 ipn:1.2 -65536 i50000000 > driver.out 2>&1 &
+    _ml_dpid=$!
+    sleep 1
+    ping_rtts 40 0.05 64 1
+    wait "$_ml_dpid" 2>/dev/null
 
-	: > counter.out
-	bpcounter ipn:1.2 476 > counter.out 2>&1 &
-	cpid=$!
-	sleep 1
-	bpdriver 476 ipn:1.1 ipn:1.2 -65536 i50000000 > driver.out 2>&1 &
-	dpid=$!
-	sleep 1
-	ping_rtts 40 0.05 64 1
-	wait "$dpid" 2>/dev/null
+    _ml_n=0
+    while [ "$_ml_n" -lt 300 ]; do
+        _ml_n=$((_ml_n + 1))
+        kill -0 "$_ml_cpid" 2>/dev/null || break
+        sleep 0.1
+    done
+    if kill -0 "$_ml_cpid" 2>/dev/null; then
+        kill -INT "$_ml_cpid" 2>/dev/null
+        sleep 1
+        kill -9 "$_ml_cpid" 2>/dev/null
+    fi
+    wait "$_ml_cpid" 2>/dev/null
 
-	for _ in $(seq 1 300); do
-		kill -0 "$cpid" 2>/dev/null || break
-		sleep 0.1
-	done
-	if kill -0 "$cpid" 2>/dev/null; then
-		kill -INT "$cpid" 2>/dev/null
-		sleep 1
-		kill -9 "$cpid" 2>/dev/null
-	fi
-	wait "$cpid" 2>/dev/null
-
-	if [ "$(received_so_far)" != 476 ] && [ "$APPLY" -eq 1 ]; then
-		fail "the bulk stream delivered $(received_so_far) of 476 bundles."
-		return 1
-	fi
+    if [ "$(received_so_far)" != 476 ] && [ "$APPLY" -eq 1 ]; then
+        fail "the bulk stream delivered $(received_so_far) of 476 bundles."
+        return 1
+    fi
 }
 
 # Five pings 3 s apart, each meant to open a session of its own: -t 1
 # ends the last one first, as it does the one start_node's ping opened.
 # Each session ends with a note from its passive end, the one that names
 # the peer's port, so ion.log says whether every ping did open one.
+# shellcheck disable=SC2317
 idle_ends()
 {
-	grep -cE "terminating idle session with: .*:[0-9]+$" ion.log \
-		2>/dev/null
+    grep -cE "terminating idle session with: .*:[0-9]+$" ion.log \
+        2>/dev/null
 }
 
+# shellcheck disable=SC2317
 measure_cold()
 {
-	local before ended
-
-	sleep 3
-	before=$(idle_ends)
-	ping_rtts 5 3 64 1
-	sleep 3
-	ended=$(( $(idle_ends) - before ))
-	if [ "$ended" -lt 5 ] && [ "$APPLY" -eq 1 ]; then
-		fail "only $ended of 5 pings opened a session."
-		return 1
-	fi
+    sleep 3
+    _mc_before=$(idle_ends)
+    ping_rtts 5 3 64 1
+    sleep 3
+    _mc_ended=$(( $(idle_ends) - _mc_before ))
+    if [ "$_mc_ended" -lt 5 ] && [ "$APPLY" -eq 1 ]; then
+        fail "only $_mc_ended of 5 pings opened a session."
+        return 1
+    fi
 }
 
 # On the host there may be an old node to stop, and the cleanup script
 # is told so (hostrun); in namespaces there is neither.
 rm -f hostrun
 if [ -z "${LATENCY_INNER:-}" ]; then
-	: > hostrun
-	echo "Killing old ION..."
-	stop_ion
+    : > hostrun
+    echo "Killing old ION..."
+    stop_ion
 fi
 rm -f ion.log ping.out counter.out driver.out "$CERT" "$KEY"
 
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
-	-keyout "$KEY" -out "$CERT" -days 1 -nodes -subj "/CN=localhost" \
-	>/dev/null 2>&1
+    -keyout "$KEY" -out "$CERT" -days 1 -nodes -subj "/CN=localhost" \
+    >/dev/null 2>&1
 if [ ! -f "$CERT" ] || [ ! -f "$KEY" ]; then
-	echo "SKIP: could not generate a certificate."
-	exit 2
+    echo "SKIP: could not generate a certificate."
+    exit 2
 fi
 
 NETEM=0
 if [ -n "${LATENCY_INNER:-}" ] || [ -n "${VGCHECK_LOGDIR:-}" ]; then
-	if tc qdisc add dev lo root netem delay 0ms >/dev/null 2>&1; then
-		NETEM=1
-		clear_netem
-	fi
+    if tc qdisc add dev lo root netem delay 0ms >/dev/null 2>&1; then
+        NETEM=1
+        clear_netem
+    fi
 fi
 
 for mode in plaintext tls; do
-	echo "Mode $mode:"
-	start_node "$mode" "" || continue
+    echo "Mode $mode:"
+    start_node "$mode" "" || continue
 
-	guard "$mode, warm, 64 B" 10 25 measure_pings 40 0.05 64 1
-	guard "$mode, warm, 8 KiB" 10 25 measure_pings 40 0.05 8192 1
-	guard "$mode, during 50 Mbit/s of bulk" 15 - measure_loaded
+    guard "$mode, warm, 64 B" 10 25 measure_pings 40 0.05 64 1
+    guard "$mode, warm, 8 KiB" 10 25 measure_pings 40 0.05 8192 1
+    guard "$mode, during 50 Mbit/s of bulk" 15 - measure_loaded
 
-	if [ "$NETEM" -eq 1 ]; then
-		tc qdisc add dev lo root netem delay 25ms >/dev/null 2>&1
-		guard "$mode, 25 ms each way" 60 - measure_pings 25 0.25 64 1
-		clear_netem
-	else
-		echo "  SKIP: $mode, 25 ms each way: no netem outside a" \
-			"private network namespace."
-	fi
+    if [ "$NETEM" -eq 1 ]; then
+        tc qdisc add dev lo root netem delay 25ms >/dev/null 2>&1
+        guard "$mode, 25 ms each way" 60 - measure_pings 25 0.25 64 1
+        clear_netem
+    else
+        echo "  SKIP: $mode, 25 ms each way: no netem outside a" \
+            "private network namespace."
+    fi
 
-	cold=20
-	[ "$mode" = tls ] && cold=40
-	start_node "$mode" " -t 1" \
-		&& guard "$mode, on a new session" "$cold" - measure_cold
+    cold=20
+    [ "$mode" = tls ] && cold=40
+    start_node "$mode" " -t 1" \
+        && guard "$mode, on a new session" "$cold" - measure_cold
 done
 
 echo "Cleaning up..."

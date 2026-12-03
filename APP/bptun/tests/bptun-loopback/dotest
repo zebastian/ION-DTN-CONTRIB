@@ -1,4 +1,4 @@
-#!/usr/bin/env bash
+#!/bin/sh
 trap 'killm f >/dev/null 2>&1' EXIT
 #
 # Loopback test for bptun (IP over Bundle Protocol through a TUN device).
@@ -49,28 +49,28 @@ echo
 echo "CONFIG: single-node loopback"
 echo
 for N in $CONFIGFILES; do
-	echo "$N:"
-	cat "$N"
-	echo "# EOF"
-	echo
+    echo "$N:"
+    cat "$N"
+    echo "# EOF"
+    echo
 done
 echo "########################################"
 
 for t in "$BPTUN" unshare nsenter ip ping python3 ionstart ionstop; do
-	if ! command -v "$t" >/dev/null 2>&1; then
-		echo "SKIP: '$t' not found."
-		exit 2
-	fi
+    if ! command -v "$t" >/dev/null 2>&1; then
+        echo "SKIP: '$t' not found."
+        exit 2
+    fi
 done
 
 if ! unshare -Urn true 2>/dev/null; then
-	echo "SKIP: cannot create an unprivileged user+network namespace here."
-	if [ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns \
-			2>/dev/null)" = 1 ]; then
-		echo "      (sysctl kernel.apparmor_restrict_unprivileged_userns=0"
-		echo "       lifts Ubuntu's AppArmor restriction)"
-	fi
-	exit 2
+    echo "SKIP: cannot create an unprivileged user+network namespace here."
+    if [ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns \
+            2>/dev/null)" = 1 ]; then
+        echo "      (sysctl kernel.apparmor_restrict_unprivileged_userns=0"
+        echo "       lifts Ubuntu's AppArmor restriction)"
+    fi
+    exit 2
 fi
 
 FAIL=0
@@ -88,57 +88,71 @@ MTU=1400
 # A namespace per side, held open by a sleeping process that the rest of
 # the test enters with nsenter; being its creator, we are root inside.
 for X in A B; do
-	unshare -Urn sleep infinity &
-	echo $! > ns$X.pid
+    unshare -Urn sleep infinity &
+    echo $! > ns$X.pid
 done
 sleep 0.5
 NSENTER_A="nsenter -U --preserve-credentials -n -t $(cat nsA.pid)"
 NSENTER_B="nsenter -U --preserve-credentials -n -t $(cat nsB.pid)"
-in_ns() { if [ "$1" = A ]; then $NSENTER_A "${@:2}"; else $NSENTER_B \
-		"${@:2}"; fi; }
+# The nsenter commands are split into their words on purpose.
+# shellcheck disable=SC2086
+in_ns()
+{
+    _in_side=$1
+    shift
+    if [ "$_in_side" = A ]; then
+        $NSENTER_A "$@"
+    else
+        $NSENTER_B "$@"
+    fi
+}
 
 # The daemons are started through nsenter itself, not in_ns: nsenter
 # execs its command, so $! is the daemon's own pid, where a function
 # call in the background would give a subshell's.
 # Each daemon configures its interface itself, one address per family.
 echo "Starting bptun A (ipn:1.7, routes 10.42.0.2 and fd00:42::2 to ipn:1.8)..."
-$NSENTER_A $BPTUN -i bptunA -a 10.42.0.1/24 -a fd00:42::1/64 -m $MTU \
-	-l 60 ipn:1.7 10.42.0.2=ipn:1.8 fd00:42::2=ipn:1.8 \
-	> bptunA.log 2>&1 &
+# shellcheck disable=SC2086
+$NSENTER_A "$BPTUN" -i bptunA -a 10.42.0.1/24 -a fd00:42::1/64 -m $MTU \
+    -l 60 ipn:1.7 10.42.0.2=ipn:1.8 fd00:42::2=ipn:1.8 \
+    > bptunA.log 2>&1 &
 A_PID=$!
 echo "$A_PID" > bptunA.pid
 
 echo "Starting bptun B (ipn:1.8, routes 10.42.0.1 and fd00:42::1 to ipn:1.7)..."
-$NSENTER_B $BPTUN -i bptunB -a 10.42.0.2/24 -a fd00:42::2/64 -m $MTU \
-	-l 60 ipn:1.8 10.42.0.1=ipn:1.7 fd00:42::1=ipn:1.7 \
-	> bptunB.log 2>&1 &
+# shellcheck disable=SC2086
+$NSENTER_B "$BPTUN" -i bptunB -a 10.42.0.2/24 -a fd00:42::2/64 -m $MTU \
+    -l 60 ipn:1.8 10.42.0.1=ipn:1.7 fd00:42::1=ipn:1.7 \
+    > bptunB.log 2>&1 &
 B_PID=$!
 echo "$B_PID" > bptunB.pid
 
 # The interfaces are ready once each is up, the last thing bptun does
 # when configuring one.
-ready() { in_ns $1 ip link show bptun$1 2>/dev/null | grep -q ',UP'; }
-for i in $(seq 1 50); do
-	if ready A && ready B; then
-		break
-	fi
+ready() { in_ns "$1" ip link show "bptun$1" 2>/dev/null | grep -q ',UP'; }
+i=0
+while [ "$i" -lt 50 ]; do
+    i=$((i + 1))
+    if ready A && ready B; then
+        break
+    fi
 
-	sleep 0.1
+    sleep 0.1
 done
 
 for X in A B; do
-	if ! ready $X; then
-		echo "ERROR: bptun $X did not come up"
-		cat bptunA.log bptunB.log
-		tail -20 ion.log
-		ionstop
-		exit 1
-	fi
+    if ! ready $X; then
+        echo "ERROR: bptun $X did not come up"
+        cat bptunA.log bptunB.log
+        tail -20 ion.log
+        ionstop
+        exit 1
+    fi
 done
 
 # bptun did addresses, MTU and up; loopback is left to us.
 for X in A B; do
-	in_ns $X ip link set lo up
+    in_ns $X ip link set lo up
 done
 
 # ----------------------------------------------------------------------
@@ -149,22 +163,22 @@ echo "Case 1: ICMP echo through the tunnel, both directions"
 CASE_FAIL=0
 if ! in_ns A ping -c 5 -i 0.3 -W 5 10.42.0.2 > ping.log 2>&1
 then
-	fail "ping A -> B failed"
-	cat ping.log
+    fail "ping A -> B failed"
+    cat ping.log
 fi
 
 if ! in_ns B ping -c 5 -i 0.3 -W 5 10.42.0.1 >> ping.log 2>&1
 then
-	fail "ping B -> A failed"
-	tail -8 ping.log
+    fail "ping B -> A failed"
+    tail -8 ping.log
 fi
 
 if [ $CASE_FAIL -eq 0 ]; then
-	echo "  $(grep -c 'bytes from' ping.log) echo replies"
-	echo "  Case 1 PASS"
+    echo "  $(grep -c 'bytes from' ping.log) echo replies"
+    echo "  Case 1 PASS"
 else
-	echo "  Case 1 FAIL"
-	FAIL=1
+    echo "  Case 1 FAIL"
+    FAIL=1
 fi
 
 # ----------------------------------------------------------------------
@@ -205,22 +219,22 @@ with open(sys.argv[1], "rb") as f:
 s.close()
 EOF
 then
-	fail "TCP client could not send"
+    fail "TCP client could not send"
 fi
 
 wait "$SERVER_PID" 2>/dev/null
 if ! cmp -s send.dat recv.dat; then
-	fail "received data differs from sent (got $(stat -c %s recv.dat \
-			2>/dev/null || echo 0) of 262144 bytes)"
+    fail "received data differs from sent (got $(stat -c %s recv.dat \
+            2>/dev/null || echo 0) of 262144 bytes)"
 fi
 
 if [ $CASE_FAIL -eq 0 ]; then
-	echo "  Case 2 PASS"
+    echo "  Case 2 PASS"
 else
-	echo "  Case 2 FAIL"
-	echo "  --- bptunA.log ---"; cat bptunA.log
-	echo "  --- bptunB.log ---"; cat bptunB.log
-	FAIL=1
+    echo "  Case 2 FAIL"
+    echo "  --- bptunA.log ---"; cat bptunA.log
+    echo "  --- bptunB.log ---"; cat bptunB.log
+    FAIL=1
 fi
 
 # ----------------------------------------------------------------------
@@ -233,14 +247,14 @@ CASE_FAIL=0
 in_ns A ping -c 2 -i 0.3 -W 1 10.42.0.9 >/dev/null 2>&1
 sleep 1
 if ! grep -q "bptun: no route for a packet" ion.log; then
-	fail "no 'no route' note in ion.log"
+    fail "no 'no route' note in ion.log"
 fi
 
 if [ $CASE_FAIL -eq 0 ]; then
-	echo "  Case 3 PASS"
+    echo "  Case 3 PASS"
 else
-	echo "  Case 3 FAIL"
-	FAIL=1
+    echo "  Case 3 FAIL"
+    FAIL=1
 fi
 
 # ----------------------------------------------------------------------
@@ -265,52 +279,54 @@ sleep 2
 A_LINE=$(grep "bptun counters" ion.log | grep "bptunA:" | tail -1)
 B_LINE=$(grep "bptun counters" ion.log | grep "bptunB:" | tail -1)
 if [ -z "$A_LINE" ] || [ -z "$B_LINE" ]; then
-	fail "counters not logged by both daemons"
+    fail "counters not logged by both daemons"
 else
-	echo "  $A_LINE" | sed 's/.*bptun counters: //'
-	echo "  $B_LINE" | sed 's/.*bptun counters: //'
-	A_UNROUTABLE=$(echo "$A_LINE" | sed -n 's/.* \([0-9]*\) unroutable.*/\1/p')
-	A_OUT=$(echo "$A_LINE" | sed -n 's/.*packets -> \([0-9]*\) bundles.*/\1/p')
-	B_IN=$(echo "$B_LINE" | sed -n 's/.*out \([0-9]*\) bundles -> packets.*/\1/p')
-	B_BADFMT=$(echo "$B_LINE" | sed -n 's/.* \([0-9]*\) unknown format.*/\1/p')
-	B_WRFAIL=$(echo "$B_LINE" | sed -n 's/.* \([0-9]*\) write failures.*/\1/p')
-	B_UNROUTABLE=$(echo "$B_LINE" | sed -n 's/.* \([0-9]*\) unroutable.*/\1/p')
-	A_LINKLOCAL=$(echo "$A_LINE" | sed -n 's/.* \([0-9]*\) link-local.*/\1/p')
-	B_LINKLOCAL=$(echo "$B_LINE" | sed -n 's/.* \([0-9]*\) link-local.*/\1/p')
+    echo "  $A_LINE" | sed 's/.*bptun counters: //'
+    echo "  $B_LINE" | sed 's/.*bptun counters: //'
+    A_UNROUTABLE=$(echo "$A_LINE" | sed -n 's/.* \([0-9]*\) unroutable.*/\1/p')
+    A_OUT=$(echo "$A_LINE" | sed -n 's/.*packets -> \([0-9]*\) bundles.*/\1/p')
+    B_IN=$(echo "$B_LINE" |
+        sed -n 's/.*out \([0-9]*\) bundles -> packets.*/\1/p')
+    B_BADFMT=$(echo "$B_LINE" | sed -n 's/.* \([0-9]*\) unknown format.*/\1/p')
+    B_WRFAIL=$(echo "$B_LINE" | sed -n 's/.* \([0-9]*\) write failures.*/\1/p')
+    B_UNROUTABLE=$(echo "$B_LINE" | sed -n 's/.* \([0-9]*\) unroutable.*/\1/p')
+    A_LINKLOCAL=$(echo "$A_LINE" | sed -n 's/.* \([0-9]*\) link-local.*/\1/p')
+    B_LINKLOCAL=$(echo "$B_LINE" | sed -n 's/.* \([0-9]*\) link-local.*/\1/p')
 
-	# With IPv6 up, the kernel sends router solicitations to ff02::2
-	# into each interface; they must be dropped as link-local, never
-	# counted as unroutable (and with a default route, never sent).
-	if [ "${A_LINKLOCAL:-0}" -lt 1 ] || [ "${B_LINKLOCAL:-0}" -lt 1 ]; then
-		fail "link-local packets not counted (A ${A_LINKLOCAL:-0}, B ${B_LINKLOCAL:-0})"
-	fi
+    # With IPv6 up, the kernel sends router solicitations to ff02::2
+    # into each interface; they must be dropped as link-local, never
+    # counted as unroutable (and with a default route, never sent).
+    if [ "${A_LINKLOCAL:-0}" -lt 1 ] || [ "${B_LINKLOCAL:-0}" -lt 1 ]; then
+        fail "link-local packets not counted (A ${A_LINKLOCAL:-0}, \
+B ${B_LINKLOCAL:-0})"
+    fi
 
-	if [ "${B_UNROUTABLE:-0}" -ne 0 ]; then
-		fail "B counted $B_UNROUTABLE unroutable packets, want 0"
-	fi
-	if [ "${A_UNROUTABLE:-0}" -lt 1 ]; then
-		fail "A counted no unroutable packets"
-	fi
+    if [ "${B_UNROUTABLE:-0}" -ne 0 ]; then
+        fail "B counted $B_UNROUTABLE unroutable packets, want 0"
+    fi
+    if [ "${A_UNROUTABLE:-0}" -lt 1 ]; then
+        fail "A counted no unroutable packets"
+    fi
 
-	if [ "${B_BADFMT:-0}" -ne 1 ]; then
-		fail "B counted ${B_BADFMT:-0} unknown-format payloads, want 1"
-	fi
+    if [ "${B_BADFMT:-0}" -ne 1 ]; then
+        fail "B counted ${B_BADFMT:-0} unknown-format payloads, want 1"
+    fi
 
-	if [ "${B_WRFAIL:-0}" -ne 0 ]; then
-		fail "B had $B_WRFAIL write failures: something reached the interface"
-	fi
+    if [ "${B_WRFAIL:-0}" -ne 0 ]; then
+        fail "B had $B_WRFAIL write failures: something reached the interface"
+    fi
 
-	if [ "${A_OUT:-0}" -lt 10 ] || [ "${B_IN:-0}" -lt 10 ]; then
-		fail "too few bundles moved (A out $A_OUT, B in $B_IN)"
-	fi
+    if [ "${A_OUT:-0}" -lt 10 ] || [ "${B_IN:-0}" -lt 10 ]; then
+        fail "too few bundles moved (A out $A_OUT, B in $B_IN)"
+    fi
 fi
 
 if [ $CASE_FAIL -eq 0 ]; then
-	echo "  Case 4 PASS (dropped, counted)"
-	echo "  Case 5 PASS"
+    echo "  Case 4 PASS (dropped, counted)"
+    echo "  Case 5 PASS"
 else
-	echo "  Case 4/5 FAIL"
-	FAIL=1
+    echo "  Case 4/5 FAIL"
+    FAIL=1
 fi
 
 # ----------------------------------------------------------------------
@@ -322,14 +338,14 @@ echo "Case 6: IPv6 — ICMPv6 echo both directions and a TCP transfer"
 CASE_FAIL=0
 if ! in_ns A ping -6 -c 3 -i 0.3 -W 5 fd00:42::2 > ping6.log 2>&1
 then
-	fail "ping fd00:42::1 -> fd00:42::2 failed"
-	cat ping6.log
+    fail "ping fd00:42::1 -> fd00:42::2 failed"
+    cat ping6.log
 fi
 
 if ! in_ns B ping -6 -c 3 -i 0.3 -W 5 fd00:42::1 >> ping6.log 2>&1
 then
-	fail "ping fd00:42::2 -> fd00:42::1 failed"
-	tail -8 ping6.log
+    fail "ping fd00:42::2 -> fd00:42::1 failed"
+    tail -8 ping6.log
 fi
 
 head -c 65536 /dev/urandom > send6.dat
@@ -362,21 +378,21 @@ with open(sys.argv[1], "rb") as f:
 s.close()
 EOF
 then
-	fail "IPv6 TCP client could not send"
+    fail "IPv6 TCP client could not send"
 fi
 
 wait "$SERVER_PID" 2>/dev/null
 if ! cmp -s send6.dat recv6.dat; then
-	fail "IPv6: received data differs from sent (got $(stat -c %s \
-			recv6.dat 2>/dev/null || echo 0) of 65536 bytes)"
+    fail "IPv6: received data differs from sent (got $(stat -c %s \
+            recv6.dat 2>/dev/null || echo 0) of 65536 bytes)"
 fi
 
 if [ $CASE_FAIL -eq 0 ]; then
-	echo "  $(grep -c 'bytes from' ping6.log) echo replies, 64 KiB intact"
-	echo "  Case 6 PASS"
+    echo "  $(grep -c 'bytes from' ping6.log) echo replies, 64 KiB intact"
+    echo "  Case 6 PASS"
 else
-	echo "  Case 6 FAIL"
-	FAIL=1
+    echo "  Case 6 FAIL"
+    FAIL=1
 fi
 
 # ----------------------------------------------------------------------
@@ -388,24 +404,24 @@ echo
 echo "Case 7: -a/-m argument checks"
 CASE_FAIL=0
 if $BPTUN -a 10.0.0.1/24 -a 10.0.0.2/24 ipn:1.99 default=ipn:1.98 \
-		>/dev/null 2>&1; then
-	fail "two IPv4 -a accepted"
+        >/dev/null 2>&1; then
+    fail "two IPv4 -a accepted"
 fi
 
 if $BPTUN -m 1200 -a fd00::1/64 ipn:1.99 default=ipn:1.98 \
-		>/dev/null 2>&1; then
-	fail "IPv6 -a with -m 1200 accepted"
+        >/dev/null 2>&1; then
+    fail "IPv6 -a with -m 1200 accepted"
 fi
 
 if $BPTUN -a fd00::1/129 ipn:1.99 default=ipn:1.98 >/dev/null 2>&1; then
-	fail "IPv6 prefix length 129 accepted"
+    fail "IPv6 prefix length 129 accepted"
 fi
 
 if [ $CASE_FAIL -eq 0 ]; then
-	echo "  Case 7 PASS"
+    echo "  Case 7 PASS"
 else
-	echo "  Case 7 FAIL"
-	FAIL=1
+    echo "  Case 7 FAIL"
+    FAIL=1
 fi
 
 # ----------------------------------------------------------------------

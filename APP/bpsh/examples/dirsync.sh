@@ -3,7 +3,7 @@
 #
 # Mirrors the top-level files of a local directory onto a remote bpshd node
 # in EXACTLY TWO request/response exchanges, regardless of file count.
-# 
+#
 #   1. Pull the remote dir's per-file SHA-256 manifest; diff it locally.
 #   2. Ship only the missing/changed files as one gzipped tar stream, which
 #      the remote side extracts in bulk.
@@ -22,7 +22,7 @@ usage() {
     exit 1
 }
 
-REMOTE= LOCAL= SECRET=
+REMOTE='' LOCAL='' SECRET=''
 while getopts "h:l:k:" opt; do
     case "$opt" in
     h) REMOTE=$OPTARG ;;
@@ -35,7 +35,9 @@ shift $((OPTIND - 1))
 
 LDIR=${1:-}
 RDIR=${2:-}
-[ -n "$REMOTE" ] && [ -n "$LOCAL" ] && [ -n "$LDIR" ] && [ -n "$RDIR" ] || usage
+if [ -z "$REMOTE" ] || [ -z "$LOCAL" ] || [ -z "$LDIR" ] || [ -z "$RDIR" ]; then
+    usage
+fi
 [ -d "$LDIR" ] || { echo "$0: '$LDIR' is not a directory" >&2; exit 1; }
 
 BPSH=(bpsh -h "$REMOTE" -l "$LOCAL")

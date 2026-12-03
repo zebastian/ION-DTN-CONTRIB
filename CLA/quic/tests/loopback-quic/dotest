@@ -1,4 +1,4 @@
-#!/usr/bin/env bash
+#!/bin/sh
 #
 # Loopback test for the QUIC CLA (quiccla), reliable service.
 #
@@ -10,6 +10,9 @@
 #
 # Requires openssl plus the standard bp test tools.
 #
+
+# Tear ION down on every exit path, a skip or a failure included.
+trap 'killm f >/dev/null 2>&1' EXIT
 
 QUIC_PORT="${QUIC_PORT:-4656}"
 QUICDUCT="127.0.0.1:${QUIC_PORT}"
@@ -30,15 +33,15 @@ FAIL=0
 fail() { echo "FAILURE: $1"; FAIL=1; }
 
 for t in quiccla openssl bpsendfile bprecvfile bpdriver bpcounter \
-	bptrace; do
-	if ! command -v "$t" >/dev/null 2>&1; then
-		echo "SKIP: '$t' not found."
-		exit 2
-	fi
+    bptrace; do
+    if ! command -v "$t" >/dev/null 2>&1; then
+        echo "SKIP: '$t' not found."
+        exit 2
+    fi
 done
 
 echo "Killing old ION..."
-killm >/dev/null 2>&1
+killm f >/dev/null 2>&1
 pkill -9 -f "quiccla" 2>/dev/null
 ./cleanup 2>/dev/null
 sleep 1
@@ -46,17 +49,17 @@ rm -f ion.log testfile* sendfile bigfile counter.out "$CERT" "$KEY"
 
 echo "Generating self-signed certificate..."
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
-	-keyout "$KEY" -out "$CERT" -days 1 -nodes -subj "/CN=localhost" \
-	>/dev/null 2>&1
+    -keyout "$KEY" -out "$CERT" -days 1 -nodes -subj "/CN=localhost" \
+    >/dev/null 2>&1
 if [ ! -f "$CERT" ] || [ ! -f "$KEY" ]; then
-	echo "SKIP: could not generate a certificate."
-	exit 2
+    echo "SKIP: could not generate a certificate."
+    exit 2
 fi
 
 sed -e "s|QUICDUCT|${QUICDUCT}|g" -e "s|CERT|${CERT}|g" -e "s|KEY|${KEY}|g" \
-	"${CONFIGDIR}/loopback.bprc" > "${CONFIGDIR}/loopback_runtime.bprc"
+    "${CONFIGDIR}/loopback.bprc" > "${CONFIGDIR}/loopback_runtime.bprc"
 sed -e "s|QUICDUCT|${QUICDUCT}|g" \
-	"${CONFIGDIR}/loopback.ipnrc" > "${CONFIGDIR}/loopback_runtime.ipnrc"
+    "${CONFIGDIR}/loopback.ipnrc" > "${CONFIGDIR}/loopback_runtime.ipnrc"
 
 echo "Starting ION..."
 ionadmin "${CONFIGDIR}/loopback.ionrc"
@@ -65,19 +68,19 @@ bpadmin "${CONFIGDIR}/loopback_runtime.bprc"
 
 echo "Waiting for the QUIC CLA daemon to start..."
 for i in 1 2 3 4 5 6 7 8 9 10; do
-	if pgrep -f "quiccla" >/dev/null; then
-		echo "QUIC CLA daemon is running."
-		break
-	fi
-	sleep 1
+    if pgrep -f "quiccla" >/dev/null; then
+        echo "QUIC CLA daemon is running."
+        break
+    fi
+    sleep 1
 done
 sleep 2
 
 if ! pgrep -f "quiccla" >/dev/null; then
-	echo "ERROR: QUIC CLA daemon did not start."
-	tail -30 ion.log 2>/dev/null
-	ionstop; killm
-	exit 1
+    echo "ERROR: QUIC CLA daemon did not start."
+    tail -30 ion.log 2>/dev/null
+    ionstop; killm f
+    exit 1
 fi
 
 # --- Phase 1: single-segment transfer ----------------------------------
@@ -89,9 +92,9 @@ sleep 1
 bpsendfile ipn:1.1 ipn:1.2 sendfile
 sleep 4
 if [ -f testfile1 ] && cmp -s sendfile testfile1; then
-	echo "  PASS: single-segment bundle delivered."
+    echo "  PASS: single-segment bundle delivered."
 else
-	fail "single-segment bundle not delivered."
+    fail "single-segment bundle not delivered."
 fi
 kill $RP 2>/dev/null; wait $RP 2>/dev/null
 
@@ -104,9 +107,9 @@ sleep 1
 bpsendfile ipn:1.1 ipn:1.2 bigfile
 sleep 5
 if [ -f testfile1 ] && cmp -s bigfile testfile1; then
-	echo "  PASS: multi-segment bundle reassembled."
+    echo "  PASS: multi-segment bundle reassembled."
 else
-	fail "multi-segment bundle not reassembled."
+    fail "multi-segment bundle not reassembled."
 fi
 kill $RP 2>/dev/null; wait $RP 2>/dev/null
 
@@ -115,13 +118,17 @@ echo "Phase 3: 50 streamed bundles..."
 bpcounter ipn:1.2 50 > counter.out 2>&1 & CP=$!
 sleep 1
 bpdriver 50 ipn:1.1 ipn:1.2 -1024 >/dev/null 2>&1
-for i in $(seq 1 30); do kill -0 $CP 2>/dev/null || break; sleep 1; done
+i=0
+while [ "$i" -lt 30 ]; do
+    i=$((i + 1))
+    kill -0 $CP 2>/dev/null || break; sleep 1
+done
 kill -9 $CP 2>/dev/null
 if grep -q "bundles received: 50" counter.out; then
-	echo "  PASS: 50 bundles received."
+    echo "  PASS: 50 bundles received."
 else
-	fail "did not receive 50 bundles ($(grep -o 'received: [0-9]*' \
-		counter.out | tail -1))."
+    fail "did not receive 50 bundles ($(grep -o 'received: [0-9]*' \
+        counter.out | tail -1))."
 fi
 
 # --- Phase 4: priority -> stream routing -------------------------------
@@ -130,9 +137,9 @@ echo "Phase 4: high-priority bundle must use the expedited stream 4..."
 bptrace ipn:1.1 ipn:1.2 dtn:none 300 0.2.200 "priority probe" >/dev/null 2>&1
 sleep 3
 if grep -q "sending bundles on stream 4" ion.log; then
-	echo "  PASS: expedited bundle routed to stream 4."
+    echo "  PASS: expedited bundle routed to stream 4."
 else
-	fail "expedited bundle not routed to stream 4."
+    fail "expedited bundle not routed to stream 4."
 fi
 
 # --- Phase 5: graceful SESS_TERM on shutdown ---------------------------
@@ -142,9 +149,9 @@ echo "Phase 5: graceful SESS_TERM..."
 pkill -TERM -x quiccla 2>/dev/null
 sleep 3
 if grep -q "sending SESS_TERM" ion.log; then
-	echo "  PASS: SESS_TERM sent on shutdown."
+    echo "  PASS: SESS_TERM sent on shutdown."
 else
-	fail "no SESS_TERM observed on shutdown."
+    fail "no SESS_TERM observed on shutdown."
 fi
 
 echo "Cleaning up..."
@@ -152,10 +159,10 @@ pkill -9 -f "quiccla" 2>/dev/null
 sleep 1
 ionstop
 sleep 1
-killm
+killm f
 
 rm -f testfile* sendfile bigfile counter.out bpdriverAduFile bpacq.* \
-	"$CERT" "$KEY"
+    "$CERT" "$KEY"
 rm -f "${CONFIGDIR}/loopback_runtime.bprc" "${CONFIGDIR}/loopback_runtime.ipnrc"
 
 exit $FAIL

@@ -47,7 +47,8 @@ set)
     if [ "$3" -gt 60 ]; then
         echo "clock.sh: error must be 0-60 seconds (ION limit)" >&2; exit 1
     fi
-    printf 'm utcdelta %s\nm clockerr %s\n' "$2" "$3" | "$IONADMIN" >/dev/null 2>&1
+    printf 'm utcdelta %s\nm clockerr %s\n' "$2" "$3" |
+        "$IONADMIN" >/dev/null 2>&1
     printf 'utcdelta=%ss\nutcerror=%ss\n' "$2" "$3"
     ;;
 *)

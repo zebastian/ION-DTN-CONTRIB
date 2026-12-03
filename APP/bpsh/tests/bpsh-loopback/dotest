@@ -1,4 +1,4 @@
-#!/usr/bin/env bash
+#!/bin/sh
 trap 'killm f >/dev/null 2>&1' EXIT
 #
 # Loopback test for bpsh / bpshd (issue #83).
@@ -21,10 +21,10 @@ echo
 echo "CONFIG: single-node loopback"
 echo
 for N in $CONFIGFILES; do
-	echo "$N:"
-	cat "$N"
-	echo "# EOF"
-	echo
+    echo "$N:"
+    cat "$N"
+    echo "# EOF"
+    echo
 done
 echo "########################################"
 
@@ -42,10 +42,10 @@ BPSHD_PID=$!
 echo "$BPSHD_PID" > bpshd.pid
 sleep 2
 if ! kill -0 "$BPSHD_PID" 2>/dev/null; then
-	echo "ERROR: bpshd died at startup"
-	cat bpshd.log
-	ionstop
-	exit 1
+    echo "ERROR: bpshd died at startup"
+    cat bpshd.log
+    ionstop
+    exit 1
 fi
 
 # Second daemon, secret-gated, for the authentication cases (Case 8).
@@ -57,11 +57,11 @@ BPSHD_AUTH_PID=$!
 echo "$BPSHD_AUTH_PID" > bpshd-auth.pid
 sleep 2
 if ! kill -0 "$BPSHD_AUTH_PID" 2>/dev/null; then
-	echo "ERROR: secret-gated bpshd died at startup"
-	cat bpshd-auth.log
-	kill "$BPSHD_PID" 2>/dev/null
-	ionstop
-	exit 1
+    echo "ERROR: secret-gated bpshd died at startup"
+    cat bpshd-auth.log
+    kill "$BPSHD_PID" 2>/dev/null
+    ionstop
+    exit 1
 fi
 
 # use the below to run your own bpsh client against the local running bpshd
@@ -73,31 +73,37 @@ fi
 echo
 echo "Case 1: cd, exports, stderr split, exit-code propagation"
 {
-	echo "cd /tmp"
-	echo "pwd"
-	echo "export BPSH_TESTVAR=hello"
-	echo "echo \"var=\$BPSH_TESTVAR\""
-	echo "echo to-stderr-line >&2"
-	echo "false"
-	echo "echo \"rc=\$?\""
+    echo "cd /tmp"
+    echo "pwd"
+    echo "export BPSH_TESTVAR=hello"
+    echo "echo \"var=\$BPSH_TESTVAR\""
+    echo "echo to-stderr-line >&2"
+    echo "false"
+    echo "echo \"rc=\$?\""
 } | bpsh ipn:1.500 ipn:1.22 > out.case1 2> err.case1
 
 echo "go for it!"
 sleep 3
 
 CASE1_FAIL=0
-grep -qx "/tmp"          out.case1 || { echo "  cd not persisted";           CASE1_FAIL=1; }
-grep -qx "var=hello"     out.case1 || { echo "  export not persisted";       CASE1_FAIL=1; }
-grep -qx "rc=1"          out.case1 || { echo "  exit-code not propagated";   CASE1_FAIL=1; }
-grep -qx "to-stderr-line" err.case1 || { echo "  stderr not separated";      CASE1_FAIL=1; }
-grep -q  "to-stderr-line" out.case1 && { echo "  stderr leaked into stdout"; CASE1_FAIL=1; }
+grep -qx "/tmp" out.case1 ||
+    { echo "  cd not persisted"; CASE1_FAIL=1; }
+grep -qx "var=hello" out.case1 ||
+    { echo "  export not persisted"; CASE1_FAIL=1; }
+grep -qx "rc=1" out.case1 ||
+    { echo "  exit-code not propagated"; CASE1_FAIL=1; }
+grep -qx "to-stderr-line" err.case1 ||
+    { echo "  stderr not separated"; CASE1_FAIL=1; }
+grep -q "to-stderr-line" out.case1 &&
+    { echo "  stderr leaked into stdout"; CASE1_FAIL=1; }
 
 if [ $CASE1_FAIL -eq 0 ]; then
-	echo "  Case 1 PASS"
+    echo "  Case 1 PASS"
 else
-	echo "  Case 1 FAIL"
-	echo "  --- out.case1 ---"; cat out.case1; echo "  --- err.case1 ---"; cat err.case1
-	FAIL=1
+    echo "  Case 1 FAIL"
+    echo "  --- out.case1 ---"; cat out.case1
+    echo "  --- err.case1 ---"; cat err.case1
+    FAIL=1
 fi
 
 # ----------------------------------------------------------------------
@@ -107,23 +113,25 @@ fi
 echo
 echo "Case 2: fresh INIT replaces prior session (no cd carryover)"
 {
-	echo "pwd"
-	echo "echo \"var=\${BPSH_TESTVAR-unset}\""
+    echo "pwd"
+    echo "echo \"var=\${BPSH_TESTVAR-unset}\""
 } | bpsh ipn:1.501 ipn:1.22 > out.case2 2> err.case2
 
 CASE2_FAIL=0
 if grep -qx "/tmp" out.case2; then
-	echo "  prior session's cd leaked into new INIT"
-	CASE2_FAIL=1
+    echo "  prior session's cd leaked into new INIT"
+    CASE2_FAIL=1
 fi
-grep -qx "var=unset" out.case2 || { echo "  prior session's env leaked"; CASE2_FAIL=1; }
+grep -qx "var=unset" out.case2 ||
+    { echo "  prior session's env leaked"; CASE2_FAIL=1; }
 
 if [ $CASE2_FAIL -eq 0 ]; then
-	echo "  Case 2 PASS"
+    echo "  Case 2 PASS"
 else
-	echo "  Case 2 FAIL"
-	echo "  --- out.case2 ---"; cat out.case2; echo "  --- err.case2 ---"; cat err.case2
-	FAIL=1
+    echo "  Case 2 FAIL"
+    echo "  --- out.case2 ---"; cat out.case2
+    echo "  --- err.case2 ---"; cat err.case2
+    FAIL=1
 fi
 
 # ----------------------------------------------------------------------
@@ -136,23 +144,25 @@ fi
 echo
 echo "Case 4: streaming flush of large output"
 {
-	# 80 KB of deterministic output, then a marker, then sleep so a
-	# non-streaming server would block here.  A streaming server
-	# emits all 80 KB before sleeping.
-	echo "yes 'streaming-line' | head -n 4096"
-	echo "echo END_MARKER"
-	echo "sleep 1"
-	echo "echo POST_SLEEP"
+    # 80 KB of deterministic output, then a marker, then sleep so a
+    # non-streaming server would block here.  A streaming server
+    # emits all 80 KB before sleeping.
+    echo "yes 'streaming-line' | head -n 4096"
+    echo "echo END_MARKER"
+    echo "sleep 1"
+    echo "echo POST_SLEEP"
 } | bpsh ipn:1.503 ipn:1.22 > out.case4 2> err.case4
 
 CASE4_FAIL=0
 LINES=$(grep -c "^streaming-line$" out.case4)
 if [ "$LINES" != "4096" ]; then
-	echo "  expected 4096 streaming-line, got $LINES"
-	CASE4_FAIL=1
+    echo "  expected 4096 streaming-line, got $LINES"
+    CASE4_FAIL=1
 fi
-grep -qx "END_MARKER" out.case4 || { echo "  END_MARKER missing"; CASE4_FAIL=1; }
-grep -qx "POST_SLEEP" out.case4 || { echo "  POST_SLEEP missing"; CASE4_FAIL=1; }
+grep -qx "END_MARKER" out.case4 ||
+    { echo "  END_MARKER missing"; CASE4_FAIL=1; }
+grep -qx "POST_SLEEP" out.case4 ||
+    { echo "  POST_SLEEP missing"; CASE4_FAIL=1; }
 
 # Streaming evidence: with 80 KB of output and a 200 ms flush window,
 # at least 2 STDOUT bundles should have crossed the wire.  Probe it via
@@ -160,13 +170,13 @@ grep -qx "POST_SLEEP" out.case4 || { echo "  POST_SLEEP missing"; CASE4_FAIL=1; 
 # byte-count check.
 
 if [ $CASE4_FAIL -eq 0 ]; then
-	echo "  Case 4 PASS"
+    echo "  Case 4 PASS"
 else
-	echo "  Case 4 FAIL"
-	echo "  --- out.case4 (head/tail) ---"
-	head -3 out.case4; echo "..."; tail -3 out.case4
-	echo "  --- err.case4 ---"; cat err.case4
-	FAIL=1
+    echo "  Case 4 FAIL"
+    echo "  --- out.case4 (head/tail) ---"
+    head -3 out.case4; echo "..."; tail -3 out.case4
+    echo "  --- err.case4 ---"; cat err.case4
+    FAIL=1
 fi
 
 # ----------------------------------------------------------------------
@@ -188,54 +198,56 @@ echo
 echo "Case 5: -c one-shot mode with stdin forwarding"
 TEEFILE=/tmp/bpsh-stdin-test.$$
 rm -f "$TEEFILE"
-INPUT="hello bpsh"$'\n'"second line"
-echo -n "$INPUT" | bpsh -h ipn:1.22 -l ipn:1.504 -c "tee $TEEFILE" > out.case5 2> err.case5
+INPUT="hello bpsh
+second line"
+printf '%s' "$INPUT" |
+    bpsh -h ipn:1.22 -l ipn:1.504 -c "tee $TEEFILE" > out.case5 2> err.case5
 RC5=$?
 
 CASE5_FAIL=0
 if [ "$RC5" != "0" ]; then
-	echo "  bpsh -c exit code wrong: $RC5"
-	CASE5_FAIL=1
+    echo "  bpsh -c exit code wrong: $RC5"
+    CASE5_FAIL=1
 fi
 if [ ! -f "$TEEFILE" ]; then
-	echo "  remote tee did not create $TEEFILE"
-	CASE5_FAIL=1
+    echo "  remote tee did not create $TEEFILE"
+    CASE5_FAIL=1
 elif [ "$(cat "$TEEFILE")" != "$INPUT" ]; then
-	echo "  $TEEFILE contents differ from input"
-	echo "  --- expected ---"; echo -n "$INPUT"; echo
-	echo "  --- got ---"; cat "$TEEFILE"; echo
-	CASE5_FAIL=1
+    echo "  $TEEFILE contents differ from input"
+    echo "  --- expected ---"; printf '%s\n' "$INPUT"
+    echo "  --- got ---"; cat "$TEEFILE"; echo
+    CASE5_FAIL=1
 fi
 if [ "$(cat out.case5)" != "$INPUT" ]; then
-	echo "  bpsh stdout (tee echo) differs from input"
-	echo "  --- expected ---"; echo -n "$INPUT"; echo
-	echo "  --- got ---"; cat out.case5; echo
-	CASE5_FAIL=1
+    echo "  bpsh stdout (tee echo) differs from input"
+    echo "  --- expected ---"; printf '%s\n' "$INPUT"
+    echo "  --- got ---"; cat out.case5; echo
+    CASE5_FAIL=1
 fi
 
 # Verify -c propagates non-zero exit codes too.
 echo "anything" | bpsh -h ipn:1.22 -l ipn:1.505 -c "exit 9" > /dev/null 2>&1
 RC5b=$?
 if [ "$RC5b" != "9" ]; then
-	echo "  bpsh -c did not propagate exit 9 (got $RC5b)"
-	CASE5_FAIL=1
+    echo "  bpsh -c did not propagate exit 9 (got $RC5b)"
+    CASE5_FAIL=1
 fi
 
 rm -f "$TEEFILE"
 
 if [ $CASE5_FAIL -eq 0 ]; then
-	echo "  Case 5 PASS"
+    echo "  Case 5 PASS"
 else
-	echo "  Case 5 FAIL"
-	FAIL=1
+    echo "  Case 5 FAIL"
+    FAIL=1
 fi
 
 if grep -qx "/tmp" out.case3; then
-	echo "  same-EID re-INIT did not wipe state"
-	echo "  --- out.case3 ---"; cat out.case3
-	FAIL=1
+    echo "  same-EID re-INIT did not wipe state"
+    echo "  --- out.case3 ---"; cat out.case3
+    FAIL=1
 else
-	echo "  Case 3 PASS"
+    echo "  Case 3 PASS"
 fi
 
 # ----------------------------------------------------------------------
@@ -261,79 +273,92 @@ echo "Case 6: real rsync over bpsh (feasibility only -- NOT for live/DTN use,"
 echo "        O(files)-chatty; see Case 7 for the two-roundtrip approach)"
 CASE6_FAIL=0
 if ! command -v rsync >/dev/null 2>&1; then
-	echo "  rsync not installed -- skipping Case 6"
+    echo "  rsync not installed -- skipping Case 6"
 else
-	LDIR=/tmp/bpsh-rsync-local.$$
-	RDIR=/tmp/bpsh-rsync-remote.$$
-	RSH=/tmp/bpsh-rsh.$$
-	rm -rf "$LDIR" "$RDIR"; mkdir -p "$LDIR" "$RDIR"
+    LDIR=/tmp/bpsh-rsync-local.$$
+    RDIR=/tmp/bpsh-rsync-remote.$$
+    RSH=/tmp/bpsh-rsh.$$
+    rm -rf "$LDIR" "$RDIR"; mkdir -p "$LDIR" "$RDIR"
 
-	# Local source: 4 files.  Remote (stale): 2 files (same + older); the two
-	# "added" files are missing on the remote and must be created there.
-	printf 'identical contents\n'      > "$LDIR/same.txt"
-	printf 'NEW version of the file\n' > "$LDIR/changed.txt"
-	printf 'a brand-new file\n'        > "$LDIR/added.txt"
-	printf 'another brand-new file\n'  > "$LDIR/added2.txt"
-	printf 'identical contents\n'      > "$RDIR/same.txt"
-	printf 'OLD version of the file\n' > "$RDIR/changed.txt"
+    # Local source: 4 files.  Remote (stale): 2 files (same + older); the two
+    # "added" files are missing on the remote and must be created there.
+    printf 'identical contents\n'      > "$LDIR/same.txt"
+    printf 'NEW version of the file\n' > "$LDIR/changed.txt"
+    printf 'a brand-new file\n'        > "$LDIR/added.txt"
+    printf 'another brand-new file\n'  > "$LDIR/added2.txt"
+    printf 'identical contents\n'      > "$RDIR/same.txt"
+    printf 'OLD version of the file\n' > "$RDIR/changed.txt"
 
-	# rsync remote-shell wrapper: drop the host arg rsync passes, then run
-	# the remote rsync command over bpsh's one-shot full-duplex channel.
-	{
-		echo '#!/bin/sh'
-		echo 'shift'
-		echo 'exec bpsh -h ipn:1.22 -l ipn:1.513 -c "$*"'
-	} > "$RSH"
-	chmod +x "$RSH"
+    # rsync remote-shell wrapper: drop the host arg rsync passes, then run
+    # the remote rsync command over bpsh's one-shot full-duplex channel.
+    {
+        echo '#!/bin/sh'
+        echo 'shift'
+        echo 'exec bpsh -h ipn:1.22 -l ipn:1.513 -c "$*"'
+    } > "$RSH"
+    chmod +x "$RSH"
 
-	# Snapshot ION's BP bundle counters around the sync to report its cost.
-	# One bpstats dump gives a consistent xmt+rcv pair ("(+) N M" = cumulative
-	# count N, bytes M); loopback counts both directions of every bundle.
-	bpsnap() { bpstats >/dev/null 2>&1; sleep 1; tail -40 ion.log; }
-	bpval()  { echo "$1" | grep "\[x\] $2 " | tail -1 | sed -E 's/.*\(\+\) ([0-9]+) ([0-9]+).*/\1 \2/'; }
-	S=$(bpsnap); read XC0 XB0 <<< "$(bpval "$S" xmt)"; read RC0 RB0 <<< "$(bpval "$S" rcv)"
+    # Snapshot ION's BP bundle counters around the sync to report its cost.
+    # One bpstats dump gives a consistent xmt+rcv pair ("(+) N M" = cumulative
+    # count N, bytes M); loopback counts both directions of every bundle.
+    # bpval prints field $3 (1: count, 2: bytes) of the $2 line in dump $1.
+    bpsnap() { bpstats >/dev/null 2>&1; sleep 1; tail -40 ion.log; }
+    bpval()
+    {
+        echo "$1" | grep "\[x\] $2 " | tail -1 |
+            sed -E "s/.*\(\+\) ([0-9]+) ([0-9]+).*/\\$3/"
+    }
+    S=$(bpsnap)
+    XC0=$(bpval "$S" xmt 1); XB0=$(bpval "$S" xmt 2)
+    RC0=$(bpval "$S" rcv 1); RB0=$(bpval "$S" rcv 2)
 
-	# -r recursive, -c checksum (content/hash based, not mtime), -i itemize,
-	# -W whole-file (skip the per-file block-delta checksum negotiation),
-	# --no-i-r send the whole file list in one pass.  Both trim rsync's
-	# protocol chatter, which matters since each frame is a separate bundle.
-	timeout 60 rsync -rciW --no-i-r -e "$RSH" "$LDIR/" "bpshd:$RDIR/" \
-		> rsync.case6 2> rsync.err.case6
-	RC6=$?
+    # -r recursive, -c checksum (content/hash based, not mtime), -i itemize,
+    # -W whole-file (skip the per-file block-delta checksum negotiation),
+    # --no-i-r send the whole file list in one pass.  Both trim rsync's
+    # protocol chatter, which matters since each frame is a separate bundle.
+    timeout 60 rsync -rciW --no-i-r -e "$RSH" "$LDIR/" "bpshd:$RDIR/" \
+        > rsync.case6 2> rsync.err.case6
+    RC6=$?
 
-	S=$(bpsnap); read XC1 XB1 <<< "$(bpval "$S" xmt)"; read RC1 RB1 <<< "$(bpval "$S" rcv)"
-	echo "  bundles over bpsh for this sync: sent=$((XC1 - XC0)) recv=$((RC1 - RC0))" \
-	     "(bytes tx=$((XB1 - XB0)) rx=$((RB1 - RB0)))"
+    S=$(bpsnap)
+    XC1=$(bpval "$S" xmt 1); XB1=$(bpval "$S" xmt 2)
+    RC1=$(bpval "$S" rcv 1); RB1=$(bpval "$S" rcv 2)
+    echo "  bundles over bpsh for this sync:" \
+        "sent=$((XC1 - XC0)) recv=$((RC1 - RC0))" \
+        "(bytes tx=$((XB1 - XB0)) rx=$((RB1 - RB0)))"
 
-	if [ "$RC6" -ne 0 ]; then
-		echo "  rsync over bpsh failed (rc=$RC6)"
-		echo "  --- rsync.err.case6 ---"; cat rsync.err.case6
-		CASE6_FAIL=1
-	fi
-	# (a) remote dir identical to local dir.
-	if ! diff -r "$LDIR" "$RDIR" >/dev/null 2>&1; then
-		echo "  remote dir not identical to local after rsync"
-		diff -r "$LDIR" "$RDIR"
-		CASE6_FAIL=1
-	fi
-	# (b) only changed + new transferred; the identical file was skipped.
-	if grep -q " same.txt$" rsync.case6; then
-		echo "  unchanged same.txt was transferred (checksum diff failed)"
-		CASE6_FAIL=1
-	fi
-	grep -q "changed.txt$" rsync.case6 || { echo "  changed.txt not transferred"; CASE6_FAIL=1; }
-	grep -q "added.txt$"   rsync.case6 || { echo "  added.txt not transferred";   CASE6_FAIL=1; }
-	grep -q "added2.txt$"  rsync.case6 || { echo "  added2.txt not transferred";  CASE6_FAIL=1; }
+    if [ "$RC6" -ne 0 ]; then
+        echo "  rsync over bpsh failed (rc=$RC6)"
+        echo "  --- rsync.err.case6 ---"; cat rsync.err.case6
+        CASE6_FAIL=1
+    fi
+    # (a) remote dir identical to local dir.
+    if ! diff -r "$LDIR" "$RDIR" >/dev/null 2>&1; then
+        echo "  remote dir not identical to local after rsync"
+        diff -r "$LDIR" "$RDIR"
+        CASE6_FAIL=1
+    fi
+    # (b) only changed + new transferred; the identical file was skipped.
+    if grep -q " same.txt$" rsync.case6; then
+        echo "  unchanged same.txt was transferred (checksum diff failed)"
+        CASE6_FAIL=1
+    fi
+    grep -q "changed.txt$" rsync.case6 ||
+        { echo "  changed.txt not transferred"; CASE6_FAIL=1; }
+    grep -q "added.txt$" rsync.case6 ||
+        { echo "  added.txt not transferred"; CASE6_FAIL=1; }
+    grep -q "added2.txt$" rsync.case6 ||
+        { echo "  added2.txt not transferred"; CASE6_FAIL=1; }
 
-	rm -rf "$LDIR" "$RDIR" "$RSH"
+    rm -rf "$LDIR" "$RDIR" "$RSH"
 
-	if [ $CASE6_FAIL -eq 0 ]; then
-		echo "  Case 6 PASS"
-	else
-		echo "  Case 6 FAIL"
-		echo "  --- rsync.case6 (itemized) ---"; cat rsync.case6
-		FAIL=1
-	fi
+    if [ $CASE6_FAIL -eq 0 ]; then
+        echo "  Case 6 PASS"
+    else
+        echo "  Case 6 FAIL"
+        echo "  --- rsync.case6 (itemized) ---"; cat rsync.case6
+        FAIL=1
+    fi
 fi
 
 # ----------------------------------------------------------------------
@@ -370,66 +395,78 @@ printf 'OLD version of the file\n' > "$R7/changed.txt"
 
 # BP bundle counters from a single bpstats dump (consistent xmt+rcv pair).
 bpsnap() { bpstats >/dev/null 2>&1; sleep 1; tail -40 ion.log; }
-bpval()  { echo "$1" | grep "\[x\] $2 " | tail -1 | sed -E 's/.*\(\+\) ([0-9]+) ([0-9]+).*/\1 \2/'; }
+bpval()
+{
+    echo "$1" | grep "\[x\] $2 " | tail -1 |
+        sed -E "s/.*\(\+\) ([0-9]+) ([0-9]+).*/\\$3/"
+}
 
 RTRIPS=0
-S=$(bpsnap); read XC0 XB0 <<< "$(bpval "$S" xmt)"; read RC0 RB0 <<< "$(bpval "$S" rcv)"
+S=$(bpsnap)
+XC0=$(bpval "$S" xmt 1); XB0=$(bpval "$S" xmt 2)
+RC0=$(bpval "$S" rcv 1); RB0=$(bpval "$S" rcv 2)
 
 # --- Roundtrip 1: pull the remote per-file SHA-256 manifest ---
 RTRIPS=$((RTRIPS + 1))
-bpsh -h ipn:1.22 -l ipn:1.514 -c \
-"cd $R7 && for f in *; do [ -f \"\$f\" ] && echo \"\$f \$(sha256sum \"\$f\" | cut -c1-64)\"; done" \
-> "$MAN7" 2>/dev/null
+M7="cd $R7 && for f in *; do [ -f \"\$f\" ] &&"
+M7="$M7 echo \"\$f \$(sha256sum \"\$f\" | cut -c1-64)\";"
+M7="$M7 done"
+bpsh -h ipn:1.22 -l ipn:1.514 -c "$M7" > "$MAN7" 2>/dev/null
 
 # Diff locally: a file missing remotely or with a different hash must be sent.
 TO_SEND=
 for f in same.txt changed.txt added.txt added2.txt; do
-	lsha=$(sha256sum "$L7/$f" | cut -c1-64)
-	rsha=$(awk -v n="$f" '$1==n{print $2}' "$MAN7")
-	[ "$lsha" != "$rsha" ] && TO_SEND="$TO_SEND $f"
+    lsha=$(sha256sum "$L7/$f" | cut -c1-64)
+    rsha=$(awk -v n="$f" '$1==n{print $2}' "$MAN7")
+    [ "$lsha" != "$rsha" ] && TO_SEND="$TO_SEND $f"
 done
-TO_SEND=$(echo $TO_SEND)
+TO_SEND=${TO_SEND# }
 
 # --- Roundtrip 2: ship all needed files as one gzipped tar; server extracts ---
 RTRIPS=$((RTRIPS + 1))
+# The names carry no blanks: split them into tar's arguments.
+# shellcheck disable=SC2086
 tar -C "$L7" -czf - $TO_SEND | \
-	bpsh -h ipn:1.22 -l ipn:1.515 -c "tar -xzf - -C $R7" \
-	> /dev/null 2>&1
+    bpsh -h ipn:1.22 -l ipn:1.515 -c "tar -xzf - -C $R7" \
+    > /dev/null 2>&1
 sleep 1
 
-S=$(bpsnap); read XC1 XB1 <<< "$(bpval "$S" xmt)"; read RC1 RB1 <<< "$(bpval "$S" rcv)"
-echo "  bundles over bpsh for this sync: sent=$((XC1 - XC0)) recv=$((RC1 - RC0))" \
-     "(bytes tx=$((XB1 - XB0)) rx=$((RB1 - RB0)))"
+S=$(bpsnap)
+XC1=$(bpval "$S" xmt 1); XB1=$(bpval "$S" xmt 2)
+RC1=$(bpval "$S" rcv 1); RB1=$(bpval "$S" rcv 2)
+echo "  bundles over bpsh for this sync:" \
+    "sent=$((XC1 - XC0)) recv=$((RC1 - RC0))" \
+    "(bytes tx=$((XB1 - XB0)) rx=$((RB1 - RB0)))"
 
 # (a) remote dir identical to local dir.
 if ! diff -r "$L7" "$R7" >/dev/null 2>&1; then
-	echo "  remote dir not identical to local after sync"
-	diff -r "$L7" "$R7"
-	CASE7_FAIL=1
+    echo "  remote dir not identical to local after sync"
+    diff -r "$L7" "$R7"
+    CASE7_FAIL=1
 fi
 # (b) only the changed + new files were sent; the identical one was skipped.
 case " $TO_SEND " in
-	*" same.txt "*) echo "  identical same.txt was sent"; CASE7_FAIL=1 ;;
+    *" same.txt "*) echo "  identical same.txt was sent"; CASE7_FAIL=1 ;;
 esac
 for f in changed.txt added.txt added2.txt; do
-	case " $TO_SEND " in
-		*" $f "*) ;;
-		*) echo "  $f not sent"; CASE7_FAIL=1 ;;
-	esac
+    case " $TO_SEND " in
+        *" $f "*) ;;
+        *) echo "  $f not sent"; CASE7_FAIL=1 ;;
+    esac
 done
 # (c) exactly two roundtrips (request/response exchanges) were used.
 if [ "$RTRIPS" -ne 2 ]; then
-	echo "  expected exactly 2 roundtrips, used $RTRIPS"
-	CASE7_FAIL=1
+    echo "  expected exactly 2 roundtrips, used $RTRIPS"
+    CASE7_FAIL=1
 fi
 
 rm -rf "$L7" "$R7" "$MAN7"
 
 if [ $CASE7_FAIL -eq 0 ]; then
-	echo "  Case 7 PASS"
+    echo "  Case 7 PASS"
 else
-	echo "  Case 7 FAIL"
-	FAIL=1
+    echo "  Case 7 FAIL"
+    FAIL=1
 fi
 
 # ----------------------------------------------------------------------
@@ -447,44 +484,48 @@ echo "not-the-secret" > "$WRONGFILE"
 
 # (a) correct secret -> command runs.
 echo AUTH_INPUT | bpsh -h ipn:1.23 -l ipn:1.520 -k "$SECRETFILE" -c "cat" \
-	> out.case8a 2> err.case8a
+    > out.case8a 2> err.case8a
 RC8a=$?
 if [ "$RC8a" != "0" ] || ! grep -qx "AUTH_INPUT" out.case8a; then
-	echo "  correct secret was not accepted (rc=$RC8a)"
-	echo "  --- out.case8a ---"; cat out.case8a
-	echo "  --- err.case8a ---"; cat err.case8a
-	CASE8_FAIL=1
+    echo "  correct secret was not accepted (rc=$RC8a)"
+    echo "  --- out.case8a ---"; cat out.case8a
+    echo "  --- err.case8a ---"; cat err.case8a
+    CASE8_FAIL=1
 fi
 
 # (b) wrong secret -> rejected, command must not run.
-echo x | bpsh -h ipn:1.23 -l ipn:1.521 -k "$WRONGFILE" -c "echo SHOULD_NOT_RUN" \
-	> out.case8b 2> err.case8b
+echo x | bpsh -h ipn:1.23 -l ipn:1.521 -k "$WRONGFILE" \
+    -c "echo SHOULD_NOT_RUN" > out.case8b 2> err.case8b
 RC8b=$?
 if [ "$RC8b" = "0" ]; then
-	echo "  wrong secret was accepted (rc=$RC8b)"
-	CASE8_FAIL=1
+    echo "  wrong secret was accepted (rc=$RC8b)"
+    CASE8_FAIL=1
 fi
-grep -q "authentication failed" err.case8b || { echo "  no auth-failure message on wrong secret"; CASE8_FAIL=1; }
-grep -q "SHOULD_NOT_RUN" out.case8b && { echo "  command ran despite wrong secret"; CASE8_FAIL=1; }
+grep -q "authentication failed" err.case8b ||
+    { echo "  no auth-failure message on wrong secret"; CASE8_FAIL=1; }
+grep -q "SHOULD_NOT_RUN" out.case8b &&
+    { echo "  command ran despite wrong secret"; CASE8_FAIL=1; }
 
 # (c) no secret -> rejected, command must not run.
 echo x | bpsh -h ipn:1.23 -l ipn:1.522 -c "echo SHOULD_NOT_RUN" \
-	> out.case8c 2> err.case8c
+    > out.case8c 2> err.case8c
 RC8c=$?
 if [ "$RC8c" = "0" ]; then
-	echo "  missing secret was accepted (rc=$RC8c)"
-	CASE8_FAIL=1
+    echo "  missing secret was accepted (rc=$RC8c)"
+    CASE8_FAIL=1
 fi
-grep -q "authentication failed" err.case8c || { echo "  no auth-failure message on missing secret"; CASE8_FAIL=1; }
-grep -q "SHOULD_NOT_RUN" out.case8c && { echo "  command ran despite missing secret"; CASE8_FAIL=1; }
+grep -q "authentication failed" err.case8c ||
+    { echo "  no auth-failure message on missing secret"; CASE8_FAIL=1; }
+grep -q "SHOULD_NOT_RUN" out.case8c &&
+    { echo "  command ran despite missing secret"; CASE8_FAIL=1; }
 
 rm -f "$WRONGFILE"
 
 if [ $CASE8_FAIL -eq 0 ]; then
-	echo "  Case 8 PASS"
+    echo "  Case 8 PASS"
 else
-	echo "  Case 8 FAIL"
-	FAIL=1
+    echo "  Case 8 FAIL"
+    FAIL=1
 fi
 
 # ----------------------------------------------------------------------

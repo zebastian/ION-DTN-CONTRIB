@@ -1,7 +1,8 @@
-#!/bin/bash
+#!/bin/sh
 pkill -9 -x quotaclo 2>/dev/null
 ionstop >/dev/null 2>&1
-killm >/dev/null 2>&1
-rm -f ion.log testfile* sendfile counter.out bpdriverAduFile quota-*.state* bpacq.*
+killm f >/dev/null 2>&1
+rm -f ion.log testfile* sendfile counter.out bpdriverAduFile quota-*.state*
+rm -f bpacq.*
 rm -f config/loopback_runtime.bprc config/loopback_runtime.ionconfig
 exit 0

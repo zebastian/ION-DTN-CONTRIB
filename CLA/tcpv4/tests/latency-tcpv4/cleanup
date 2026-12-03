@@ -1,14 +1,14 @@
-#!/bin/bash
+#!/bin/sh
 # A run in private namespaces takes its node with it when it ends; only a
 # run on the host (which leaves hostrun behind) has one to stop here.
 if [ -f hostrun ]; then
-	pkill -9 -x bpecho 2>/dev/null
-	pkill -9 -x bping 2>/dev/null
-	pkill -9 -x bpdriver 2>/dev/null
-	pkill -9 -x bpcounter 2>/dev/null
-	pkill -9 -x tcpv4cla 2>/dev/null
-	ionstop >/dev/null 2>&1
-	killm >/dev/null 2>&1
+    pkill -9 -x bpecho 2>/dev/null
+    pkill -9 -x bping 2>/dev/null
+    pkill -9 -x bpdriver 2>/dev/null
+    pkill -9 -x bpcounter 2>/dev/null
+    pkill -9 -x tcpv4cla 2>/dev/null
+    ionstop >/dev/null 2>&1
+    killm f >/dev/null 2>&1
 fi
 rm -f hostrun ion.log ping.out counter.out driver.out bpdriverAduFile bpacq.*
 rm -f server.pem server.key
