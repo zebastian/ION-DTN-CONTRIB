@@ -4,19 +4,23 @@ from pathlib import Path
 
 GPIO = Path("/sys/class/gpio")
 
+
 def export_pin(n):
     pin = GPIO / f"gpio{n}"
     if not pin.exists():
         (GPIO / "export").write_text(str(n))
     (pin / "direction").write_text("out")
 
+
 def set_pin(n, value):
     export_pin(n)
     (GPIO / f"gpio{n}" / "value").write_text(str(value))
 
+
 def get_pin(n):
     export_pin(n)
     return (GPIO / f"gpio{n}" / "value").read_text().strip()
+
 
 def info():
     for chip in sorted(GPIO.glob("gpiochip*")):
@@ -31,6 +35,7 @@ def info():
             except OSError:
                 pass
 
+
 def usage():
     print(f"""Usage: {sys.argv[0]} <command>
 Commands:
@@ -38,6 +43,7 @@ Commands:
     get <N>        Read gpio N value
     info           Export and show all available gpios
     help           Show this message""")
+
 
 def main():
     cmd = sys.argv[1] if len(sys.argv) > 1 else "help"
@@ -60,6 +66,7 @@ def main():
         print(f"unknown command: {cmd}", file=sys.stderr)
         usage()
         sys.exit(1)
+
 
 if __name__ == "__main__":
     main()

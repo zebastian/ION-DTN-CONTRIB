@@ -27,7 +27,7 @@ SESS_TERM = 0x05
 MSG_REJECT = 0x06
 SESS_INIT = 0x07
 
-XFEREXT_LENGTH = 0x0001		# Transfer Length item (RFC 9174 5.2.5.1)
+XFEREXT_LENGTH = 0x0001  # Transfer Length item (RFC 9174 5.2.5.1)
 
 FLAG_END = 0x01
 FLAG_START = 0x02
@@ -63,8 +63,15 @@ def result(key, value):
 class Peer:
     """One TCPCL session, from the active (connecting) side."""
 
-    def __init__(self, host, port, node_id="ipn:2.0", keepalive=0,
-                 segment_mru=65536, transfer_mru=1048576):
+    def __init__(
+        self,
+        host,
+        port,
+        node_id="ipn:2.0",
+        keepalive=0,
+        segment_mru=65536,
+        transfer_mru=1048576,
+    ):
         self.sock = socket.create_connection((host, port), timeout=30)
         self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         self.node_id = node_id
@@ -85,8 +92,9 @@ class Peer:
         while len(out) < count:
             chunk = self.sock.recv(count - len(out))
             if not chunk:
-                raise Fault(f"peer closed the connection after {len(out)} "
-                            f"of {count} octets")
+                raise Fault(
+                    f"peer closed the connection after {len(out)} of {count} octets"
+                )
             out += chunk
         return out
 
@@ -116,9 +124,18 @@ class Peer:
         node = self.node_id
         if not isinstance(node, bytes):
             node = node.encode()
-        self.send(struct.pack("!BHQQH", SESS_INIT, self.keepalive,
-                              self.segment_mru, self.transfer_mru, len(node))
-                  + node + struct.pack("!I", 0))
+        self.send(
+            struct.pack(
+                "!BHQQH",
+                SESS_INIT,
+                self.keepalive,
+                self.segment_mru,
+                self.transfer_mru,
+                len(node),
+            )
+            + node
+            + struct.pack("!I", 0)
+        )
 
     def read_sess_init(self):
         """Read the peer's SESS_INIT.  Returns its node ID."""
@@ -129,9 +146,10 @@ class Peer:
         if msg != SESS_INIT:
             raise Fault(f"expected SESS_INIT, got {TYPE_NAMES.get(msg, msg)}")
         _keepalive, _seg_mru, _xfer_mru, node_len = struct.unpack(
-            "!HQQH", self.recv(20))
+            "!HQQH", self.recv(20)
+        )
         node = self.recv(node_len).decode() if node_len else ""
-        ext_len, = struct.unpack("!I", self.recv(4))
+        (ext_len,) = struct.unpack("!I", self.recv(4))
         if ext_len:
             self.recv(ext_len)
         return node
@@ -153,17 +171,16 @@ class Peer:
         self.send(struct.pack("!BBQQ", XFER_ACK, flags, transfer_id, length))
 
     def send_sess_term(self, reason=0, reply=False):
-        self.send(struct.pack("!BBB", SESS_TERM, 0x01 if reply else 0x00,
-                              reason))
+        self.send(struct.pack("!BBB", SESS_TERM, 0x01 if reply else 0x00, reason))
 
     def read_segment(self):
         """Read one XFER_SEGMENT, its type octet already taken."""
         flags, transfer_id = struct.unpack("!BQ", self.recv(9))
         if flags & FLAG_START:
-            ext_len, = struct.unpack("!I", self.recv(4))
+            (ext_len,) = struct.unpack("!I", self.recv(4))
             if ext_len:
                 self.recv(ext_len)
-        data_len, = struct.unpack("!Q", self.recv(8))
+        (data_len,) = struct.unpack("!Q", self.recv(8))
         data = self.recv(data_len) if data_len else b""
         return flags, transfer_id, data
 
@@ -185,18 +202,18 @@ class Peer:
                 continue
             if msg == SESS_TERM:
                 _flags, reason = struct.unpack("!BB", self.recv(2))
-                raise Fault(f"session terminated (reason {reason}) while "
-                            "awaiting a transfer")
+                raise Fault(
+                    f"session terminated (reason {reason}) while awaiting a transfer"
+                )
             if msg == MSG_REJECT:
                 reason, rejected = struct.unpack("!BB", self.recv(2))
-                raise Fault(f"got MSG_REJECT (reason {reason}, type "
-                            f"{rejected})")
-            raise Fault(f"unexpected {TYPE_NAMES.get(msg, msg)} while "
-                        "awaiting a transfer")
+                raise Fault(f"got MSG_REJECT (reason {reason}, type {rejected})")
+            raise Fault(
+                f"unexpected {TYPE_NAMES.get(msg, msg)} while awaiting a transfer"
+            )
         return None
 
-    def send_xfer_segment(self, transfer_id, data, start=False, end=False,
-                          total=None):
+    def send_xfer_segment(self, transfer_id, data, start=False, end=False, total=None):
         """Send one XFER_SEGMENT.  total, on a START segment, is the
         Transfer Length extension item of RFC 9174 5.2.5.1."""
         flags = (FLAG_START if start else 0) | (FLAG_END if end else 0)
@@ -221,8 +238,7 @@ class Peer:
             if msg is None or msg == "closed":
                 return ("none", None)
             if msg == XFER_ACK:
-                _flags, _transfer_id, length = struct.unpack(
-                    "!BQQ", self.recv(17))
+                _flags, _transfer_id, length = struct.unpack("!BQQ", self.recv(17))
                 return ("ack", length)
             if msg == XFER_REFUSE:
                 reason, _transfer_id = struct.unpack("!BQ", self.recv(9))
@@ -232,8 +248,7 @@ class Peer:
             if msg == SESS_TERM:
                 _flags, reason = struct.unpack("!BB", self.recv(2))
                 return ("term", reason)
-            raise Fault(f"unexpected {TYPE_NAMES.get(msg, msg)} while "
-                        "awaiting a reply")
+            raise Fault(f"unexpected {TYPE_NAMES.get(msg, msg)} while awaiting a reply")
 
     def close(self):
         try:
@@ -374,8 +389,7 @@ def cmd_oversize(host, port, node_id, mru):
 
     # The session must still work: a transfer inside the MRU, sent whole,
     # is acknowledged.
-    peer.send_xfer_segment(3, payload, start=True, end=True,
-                           total=len(payload))
+    peer.send_xfer_segment(3, payload, start=True, end=True, total=len(payload))
     kind, _detail = peer.read_reply(timeout=20)
     result("session_usable_after_refusal", "yes" if kind == "ack" else "no")
     peer.close()
@@ -405,14 +419,13 @@ def cmd_cutshort(host, port, node_id, bytes_sent):
             break
 
     result("cut_short_after", str(sent))
-    peer.sock.close()		# No SESS_TERM, no END: just gone.
+    peer.sock.close()  # No SESS_TERM, no END: just gone.
     time.sleep(2)
 
     # A fresh session, and a whole transfer through it.
     again = Peer(host, port, node_id=node_id)
     again.establish()
-    again.send_xfer_segment(1, payload, start=True, end=True,
-                            total=len(payload))
+    again.send_xfer_segment(1, payload, start=True, end=True, total=len(payload))
     kind, _detail = again.read_reply(timeout=20)
     result("session_after_cut_short", "yes" if kind == "ack" else "no")
     again.close()
@@ -498,8 +511,11 @@ def cmd_exhausted(host, port):
     msg = peer.recv_type(timeout=15)
     if msg == SESS_TERM:
         _flags, reason = struct.unpack("!BB", peer.recv(2))
-        outcome = ("resource-exhaustion" if reason == TERM_RESOURCE_EXHAUSTION
-                   else f"term-{reason}")
+        outcome = (
+            "resource-exhaustion"
+            if reason == TERM_RESOURCE_EXHAUSTION
+            else f"term-{reason}"
+        )
     elif msg == "closed" or msg is None:
         outcome = "closed"
     else:
@@ -528,8 +544,13 @@ def cmd_badnodeid(host, port):
     some other node's, octets that are no text at all - ends the session
     with "Contact Failure" before it becomes anybody's identity; a
     well-formed one on the next connection is still welcome."""
-    malformed = [b"ipn:2.0\nforged", b"ipn:2.0\x00junk",
-                 b"\xff\xfe\x01\x02", b"ipn:2 0", b"2.0"]
+    malformed = [
+        b"ipn:2.0\nforged",
+        b"ipn:2.0\x00junk",
+        b"\xff\xfe\x01\x02",
+        b"ipn:2 0",
+        b"2.0",
+    ]
     refused = 0
     for node_id in malformed:
         peer = Peer(host, port, node_id=node_id)
@@ -540,9 +561,10 @@ def cmd_badnodeid(host, port):
         msg = peer.recv_type(timeout=15)
         if msg == SESS_INIT:
             _keepalive, _seg_mru, _xfer_mru, node_len = struct.unpack(
-                "!HQQH", peer.recv(20))
+                "!HQQH", peer.recv(20)
+            )
             peer.recv(node_len)
-            ext_len, = struct.unpack("!I", peer.recv(4))
+            (ext_len,) = struct.unpack("!I", peer.recv(4))
             if ext_len:
                 peer.recv(ext_len)
             msg = peer.recv_type(timeout=15)
@@ -658,8 +680,7 @@ def cmd_listen(port, seconds):
         sock.close()  # No contact header: the session never establishes.
 
     listener.close()
-    gaps = [round(stamps[i + 1] - stamps[i], 2)
-            for i in range(len(stamps) - 1)]
+    gaps = [round(stamps[i + 1] - stamps[i], 2) for i in range(len(stamps) - 1)]
     result("attempts", len(stamps))
     result("stamps", ",".join(str(s) for s in stamps))
     result("largest_gap", max(gaps) if gaps else 0)

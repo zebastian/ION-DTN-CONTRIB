@@ -38,7 +38,7 @@ def handle_smtp(conn):
                 if not dl or dl == b".\r\n":
                     break
                 if dl.startswith(b"."):
-                    dl = dl[1:]           # undo dot-stuffing
+                    dl = dl[1:]  # undo dot-stuffing
                 data += dl
             with LOCK:
                 MESSAGES.append(bytes(data))
@@ -73,9 +73,7 @@ def handle_pop3(conn):
         elif cmd == b"STAT":
             with LOCK:
                 live = [m for i, m in enumerate(MESSAGES) if i not in deleted]
-            conn.sendall(
-                f"+OK {len(live)} {sum(len(m) for m in live)}\r\n"
-                .encode())
+            conn.sendall(f"+OK {len(live)} {sum(len(m) for m in live)}\r\n".encode())
         elif cmd in (b"LIST", b"UIDL"):
             with LOCK:
                 snapshot = list(enumerate(MESSAGES))
@@ -96,8 +94,8 @@ def handle_pop3(conn):
                 conn.sendall(b"-ERR no such message\r\n")
                 continue
             body = b"\r\n".join(
-                (b"." + ln if ln.startswith(b".") else ln)
-                for ln in msg.split(b"\r\n"))
+                (b"." + ln if ln.startswith(b".") else ln) for ln in msg.split(b"\r\n")
+            )
             conn.sendall(b"+OK\r\n" + body + b"\r\n.\r\n")
         elif cmd == b"DELE" and len(parts) > 1:
             deleted.add(int(parts[1]) - 1)
@@ -129,10 +127,8 @@ def serve(port, handler):
 def main():
     smtp_port = int(sys.argv[1])
     pop_port = int(sys.argv[2])
-    threading.Thread(target=serve, args=(smtp_port, handle_smtp),
-                     daemon=True).start()
-    threading.Thread(target=serve, args=(pop_port, handle_pop3),
-                     daemon=True).start()
+    threading.Thread(target=serve, args=(smtp_port, handle_smtp), daemon=True).start()
+    threading.Thread(target=serve, args=(pop_port, handle_pop3), daemon=True).start()
     threading.Event().wait()
 
 

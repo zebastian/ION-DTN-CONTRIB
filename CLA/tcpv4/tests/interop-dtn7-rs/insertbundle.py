@@ -23,82 +23,101 @@ import sys
 import time
 import urllib.request
 
-DTN_EPOCH_UNIX_MS = 946684800 * 1000	# 2000-01-01T00:00:00Z
+DTN_EPOCH_UNIX_MS = 946684800 * 1000  # 2000-01-01T00:00:00Z
+
 
 def cbor_head(major, value):
-	if value < 24:
-		return bytes([(major << 5) | value])
-	for ai, size in ((24, 1), (25, 2), (26, 4), (27, 8)):
-		if value < (1 << (8 * size)):
-			return bytes([(major << 5) | ai]) + value.to_bytes(size, "big")
-	raise ValueError("CBOR value too large")
+    if value < 24:
+        return bytes([(major << 5) | value])
+    for ai, size in ((24, 1), (25, 2), (26, 4), (27, 8)):
+        if value < (1 << (8 * size)):
+            return bytes([(major << 5) | ai]) + value.to_bytes(size, "big")
+    raise ValueError("CBOR value too large")
+
 
 def cbor_uint(value):
-	return cbor_head(0, value)
+    return cbor_head(0, value)
+
 
 def cbor_bytes(data):
-	return cbor_head(2, len(data)) + data
+    return cbor_head(2, len(data)) + data
+
 
 def cbor_array(items):
-	return cbor_head(4, len(items)) + b"".join(items)
+    return cbor_head(4, len(items)) + b"".join(items)
+
 
 def ipn_eid(text):
-	# ipn:N.S -> [2, [N, S]] (RFC 9171 4.2.5.1.2)
-	node, service = text[len("ipn:"):].split(".")
-	return cbor_array([cbor_uint(2),
-			   cbor_array([cbor_uint(int(node)), cbor_uint(int(service))])])
+    # ipn:N.S -> [2, [N, S]] (RFC 9171 4.2.5.1.2)
+    node, service = text[len("ipn:") :].split(".")
+    return cbor_array(
+        [cbor_uint(2), cbor_array([cbor_uint(int(node)), cbor_uint(int(service))])]
+    )
+
 
 def crc32c(data):
-	crc = 0xFFFFFFFF
-	for octet in data:
-		crc ^= octet
-		for _ in range(8):
-			crc = (crc >> 1) ^ (0x82F63B78 if crc & 1 else 0)
-	return crc ^ 0xFFFFFFFF
+    crc = 0xFFFFFFFF
+    for octet in data:
+        crc ^= octet
+        for _ in range(8):
+            crc = (crc >> 1) ^ (0x82F63B78 if crc & 1 else 0)
+    return crc ^ 0xFFFFFFFF
+
 
 def primary_block(src, dst, lifetime_ms):
-	created = int(time.time() * 1000) - DTN_EPOCH_UNIX_MS
-	fields = [cbor_uint(7),			# version
-		  cbor_uint(0x04),		# bundle must not be fragmented
-		  cbor_uint(2),			# CRC type: CRC-32C
-		  ipn_eid(dst),
-		  ipn_eid(src),
-		  ipn_eid(src),			# report-to
-		  cbor_array([cbor_uint(created), cbor_uint(0)]),
-		  cbor_uint(lifetime_ms)]
+    created = int(time.time() * 1000) - DTN_EPOCH_UNIX_MS
+    fields = [
+        cbor_uint(7),  # version
+        cbor_uint(0x04),  # bundle must not be fragmented
+        cbor_uint(2),  # CRC type: CRC-32C
+        ipn_eid(dst),
+        ipn_eid(src),
+        ipn_eid(src),  # report-to
+        cbor_array([cbor_uint(created), cbor_uint(0)]),
+        cbor_uint(lifetime_ms),
+    ]
 
-	# RFC 9171 4.2.1: the CRC is computed over the block with the CRC
-	# field present and zeroed, then put in its place.
-	zeroed = cbor_array(fields + [cbor_bytes(bytes(4))])
-	crc = crc32c(zeroed).to_bytes(4, "big")
-	return cbor_array(fields + [cbor_bytes(crc)])
+    # RFC 9171 4.2.1: the CRC is computed over the block with the CRC
+    # field present and zeroed, then put in its place.
+    zeroed = cbor_array(fields + [cbor_bytes(bytes(4))])
+    crc = crc32c(zeroed).to_bytes(4, "big")
+    return cbor_array(fields + [cbor_bytes(crc)])
+
 
 def payload_block(data):
-	# type 1, block number 1, no flags, no CRC
-	return cbor_array([cbor_uint(1), cbor_uint(1), cbor_uint(0),
-			   cbor_uint(0), cbor_bytes(data)])
+    # type 1, block number 1, no flags, no CRC
+    return cbor_array(
+        [cbor_uint(1), cbor_uint(1), cbor_uint(0), cbor_uint(0), cbor_bytes(data)]
+    )
+
 
 def main():
-	if len(sys.argv) != 6:
-		sys.exit("usage: insertbundle.py PORT SRC DST LIFETIME_S FILE")
+    if len(sys.argv) != 6:
+        sys.exit("usage: insertbundle.py PORT SRC DST LIFETIME_S FILE")
 
-	port, src, dst, lifetime, path = sys.argv[1:]
-	assert crc32c(b"123456789") == 0xE3069283
+    port, src, dst, lifetime, path = sys.argv[1:]
+    assert crc32c(b"123456789") == 0xE3069283
 
-	with open(path, "rb") as f:
-		data = f.read()
+    with open(path, "rb") as f:
+        data = f.read()
 
-	# A bundle is an indefinite-length array (RFC 9171 4.1).
-	bundle = (b"\x9f" + primary_block(src, dst, int(lifetime) * 1000)
-		  + payload_block(data) + b"\xff")
+    # A bundle is an indefinite-length array (RFC 9171 4.1).
+    bundle = (
+        b"\x9f"
+        + primary_block(src, dst, int(lifetime) * 1000)
+        + payload_block(data)
+        + b"\xff"
+    )
 
-	# Straight to the local node, whatever proxy the environment names.
-	opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-	request = urllib.request.Request(f"http://127.0.0.1:{port}/insert",
-					 data=bundle, method="POST")
-	with opener.open(request, timeout=10) as response:
-		if response.status != 200:
-			sys.exit(f"dtnd refused the bundle: {response.status}")
+    # Straight to the local node, whatever proxy the environment names.
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    request = urllib.request.Request(
+        f"http://127.0.0.1:{port}/insert", data=bundle, method="POST"
+    )
+    with opener.open(request, timeout=10) as response:
+        if response.status != 200:
+            sys.exit(f"dtnd refused the bundle: {response.status}")
+
 
 if __name__ == "__main__":
-	main()
+    main()

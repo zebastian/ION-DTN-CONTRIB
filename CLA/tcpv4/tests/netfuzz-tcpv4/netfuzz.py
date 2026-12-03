@@ -42,8 +42,18 @@ XFEREXT_LENGTH = 0x0001
 CONTACT = b"dtn!\x04\x00"
 
 # Values at the edges of the fields they go into.
-EDGE64 = [0, 1, 2, 65536, (1 << 32) - 1, 1 << 32, 0x7fffffffffffffff,
-          0x8000000000000000, 0xfffffffffffffffe, 0xffffffffffffffff]
+EDGE64 = [
+    0,
+    1,
+    2,
+    65536,
+    (1 << 32) - 1,
+    1 << 32,
+    0x7FFFFFFFFFFFFFFF,
+    0x8000000000000000,
+    0xFFFFFFFFFFFFFFFE,
+    0xFFFFFFFFFFFFFFFF,
+]
 
 
 def result(key, value):
@@ -51,7 +61,6 @@ def result(key, value):
 
 
 class Fuzzer:
-
     def __init__(self, host, port, seed):
         self.host = host
         self.port = port
@@ -73,12 +82,12 @@ class Fuzzer:
 
     def u32(self):
         if self.chance(0.4):
-            return self.rand.choice([0, 1, 5, 13, 0x7fffffff, 0xffffffff])
+            return self.rand.choice([0, 1, 5, 13, 0x7FFFFFFF, 0xFFFFFFFF])
         return self.rand.getrandbits(32)
 
     def u16(self):
         if self.chance(0.4):
-            return self.rand.choice([0, 1, 8, 0xffff])
+            return self.rand.choice([0, 1, 8, 0xFFFF])
         return self.rand.getrandbits(16)
 
     def mutate(self, msg):
@@ -92,9 +101,9 @@ class Fuzzer:
             if op < 0.4:
                 out[i] ^= 1 << self.rand.randrange(8)
             elif op < 0.6:
-                out[i] = self.rand.choice([0x00, 0x7f, 0x80, 0xff])
+                out[i] = self.rand.choice([0x00, 0x7F, 0x80, 0xFF])
             elif op < 0.75:
-                del out[i:i + self.rand.randint(1, 8)]
+                del out[i : i + self.rand.randint(1, 8)]
             elif op < 0.9:
                 out[i:i] = self.octets(self.rand.randint(1, 8))
             else:
@@ -107,8 +116,9 @@ class Fuzzer:
         """An extension item list, its item lengths not always true."""
         out = b""
         for _ in range(self.rand.randint(0, 3)):
-            item_type = self.rand.choice([XFEREXT_LENGTH, 0, 2, 0xffff,
-                                          self.rand.getrandbits(16)])
+            item_type = self.rand.choice(
+                [XFEREXT_LENGTH, 0, 2, 0xFFFF, self.rand.getrandbits(16)]
+            )
             if item_type == XFEREXT_LENGTH and self.chance(0.7):
                 value = struct.pack("!Q", self.u64())
             else:
@@ -119,29 +129,51 @@ class Fuzzer:
         return out
 
     def contact(self):
-        msg = b"dtn!" + bytes([4, self.rand.choice([0, 0, 1, 0xff])])
+        msg = b"dtn!" + bytes([4, self.rand.choice([0, 0, 1, 0xFF])])
         return self.mutate(msg) if self.chance(0.05) else msg
 
     def sess_init(self):
-        node_id = self.rand.choice([
-            b"ipn:2.0", b"ipn:2", b"dtn://x/", b"", b"ipn:" + b"9" * 40,
-            b"ipn:2.0\nforged", b"ipn:2.0\x00junk",
-            self.octets(self.rand.randint(0, 64))])
+        node_id = self.rand.choice(
+            [
+                b"ipn:2.0",
+                b"ipn:2",
+                b"dtn://x/",
+                b"",
+                b"ipn:" + b"9" * 40,
+                b"ipn:2.0\nforged",
+                b"ipn:2.0\x00junk",
+                self.octets(self.rand.randint(0, 64)),
+            ]
+        )
         ext = self.ext_items()
         node_len = len(node_id) if self.chance(0.9) else self.u16()
         ext_len = len(ext) if self.chance(0.9) else self.u32()
-        msg = (struct.pack("!BHQQH", SESS_INIT,
-                           self.rand.choice([0, 0, 1, 60, 0xffff]),
-                           self.rand.choice([0, 1, 1400, 65536, self.u64()]),
-                           self.rand.choice([0, 1, 1 << 20, self.u64()]),
-                           node_len)
-               + node_id + struct.pack("!I", ext_len) + ext)
+        msg = (
+            struct.pack(
+                "!BHQQH",
+                SESS_INIT,
+                self.rand.choice([0, 0, 1, 60, 0xFFFF]),
+                self.rand.choice([0, 1, 1400, 65536, self.u64()]),
+                self.rand.choice([0, 1, 1 << 20, self.u64()]),
+                node_len,
+            )
+            + node_id
+            + struct.pack("!I", ext_len)
+            + ext
+        )
         return self.mutate(msg) if self.chance(0.05) else msg
 
     def segment(self):
-        flags = self.rand.choice([FLAG_START | FLAG_END,
-                                  FLAG_START | FLAG_END, FLAG_START, 0,
-                                  FLAG_END, self.rand.getrandbits(8)])
+        flags = self.rand.choice(
+            [
+                FLAG_START | FLAG_END,
+                FLAG_START | FLAG_END,
+                FLAG_START,
+                0,
+                FLAG_END,
+                self.rand.getrandbits(8),
+            ]
+        )
         if flags & FLAG_START and self.chance(0.8):
             self.transfer_id += 1
         transfer_id = self.transfer_id if self.chance(0.8) else self.u64()
@@ -151,10 +183,13 @@ class Fuzzer:
             if self.chance(0.5):
                 ext = self.ext_items()
             else:
-                ext = struct.pack("!BHHQ", self.rand.choice([0, 1]),
-                                  XFEREXT_LENGTH, 8,
-                                  self.rand.choice([0, 10, 200, 1 << 20,
-                                                    self.u64()]))
+                ext = struct.pack(
+                    "!BHHQ",
+                    self.rand.choice([0, 1]),
+                    XFEREXT_LENGTH,
+                    8,
+                    self.rand.choice([0, 10, 200, 1 << 20, self.u64()]),
+                )
             ext_len = len(ext) if self.chance(0.9) else self.u32()
             msg += struct.pack("!I", ext_len) + ext
 
@@ -162,8 +197,7 @@ class Fuzzer:
         if self.chance(0.92):
             data_len = len(data)
         else:
-            data_len = self.rand.choice([len(data) + 1, len(data) + 100,
-                                         self.u64()])
+            data_len = self.rand.choice([len(data) + 1, len(data) + 100, self.u64()])
         return msg + struct.pack("!Q", data_len) + data
 
     def message(self):
@@ -171,14 +205,20 @@ class Fuzzer:
         if k < 0.45:
             msg = self.segment()
         elif k < 0.55:
-            msg = struct.pack("!BBQQ", XFER_ACK, self.rand.getrandbits(8),
-                              self.rand.choice([self.transfer_id,
-                                                self.u64()]),
-                              self.u64())
+            msg = struct.pack(
+                "!BBQQ",
+                XFER_ACK,
+                self.rand.getrandbits(8),
+                self.rand.choice([self.transfer_id, self.u64()]),
+                self.u64(),
+            )
         elif k < 0.62:
-            msg = struct.pack("!BBQ", XFER_REFUSE, self.rand.getrandbits(8),
-                              self.rand.choice([self.transfer_id,
-                                                self.u64()]))
+            msg = struct.pack(
+                "!BBQ",
+                XFER_REFUSE,
+                self.rand.getrandbits(8),
+                self.rand.choice([self.transfer_id, self.u64()]),
+            )
         elif k < 0.70:
             msg = bytes([KEEPALIVE])
         elif k < 0.76:
@@ -186,13 +226,13 @@ class Fuzzer:
         elif k < 0.83:
             msg = bytes([MSG_REJECT]) + self.octets(2)
         elif k < 0.88:
-            msg = self.sess_init()	# Again, which is out of turn.
+            msg = self.sess_init()  # Again, which is out of turn.
         elif k < 0.94:
-            msg = (bytes([self.rand.choice([0x00, 0x08, 0xff,
-                                            self.rand.getrandbits(8)])])
-                   + self.octets(self.rand.randint(0, 16)))
+            msg = bytes(
+                [self.rand.choice([0x00, 0x08, 0xFF, self.rand.getrandbits(8)])]
+            ) + self.octets(self.rand.randint(0, 16))
         else:
-            msg = CONTACT		# Likewise.
+            msg = CONTACT  # Likewise.
         return self.mutate(msg) if self.chance(0.1) else msg
 
     # --- sessions --------------------------------------------------
@@ -225,15 +265,16 @@ class Fuzzer:
                     self.drain(sock)
                 if self.chance(0.03):
                     time.sleep(0.05)
-            if self.chance(0.3):	# Cut off mid-message.
-                sock.sendall(self.segment()[:self.rand.randint(1, 20)])
+            if self.chance(0.3):  # Cut off mid-message.
+                sock.sendall(self.segment()[: self.rand.randint(1, 20)])
         except OSError:
-            pass	# The daemon hung up on us, as well it might.
+            pass  # The daemon hung up on us, as well it might.
 
         self.drain(sock)
-        if self.chance(0.5):	# Reset rather than close.
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER,
-                            struct.pack("ii", 1, 0))
+        if self.chance(0.5):  # Reset rather than close.
+            sock.setsockopt(
+                socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0)
+            )
         sock.close()
         return True
 
@@ -263,10 +304,12 @@ def cmd_probe(host, port):
     """One clean session: does the daemon still have a slot for it?"""
     node_id = b"ipn:2.0"
     sock = socket.create_connection((host, port), timeout=15)
-    sock.sendall(CONTACT
-                 + struct.pack("!BHQQH", SESS_INIT, 0, 65536, 1 << 20,
-                               len(node_id))
-                 + node_id + struct.pack("!I", 0))
+    sock.sendall(
+        CONTACT
+        + struct.pack("!BHQQH", SESS_INIT, 0, 65536, 1 << 20, len(node_id))
+        + node_id
+        + struct.pack("!I", 0)
+    )
     reply = b""
     try:
         while len(reply) < 9:
