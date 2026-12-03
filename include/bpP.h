@@ -31,11 +31,13 @@
 #include "bpP-4.1.4.h"
 #define BPP_BUNDLE_LAYOUT_EXACT 1
 #elif defined(BP_VERSION)
-#include "bpP-4.1.3s.h" /* 4.1.0 through 4.1.3s. */
+/* 4.1.0 through 4.1.3s. */
+#include "bpP-4.1.3s.h"
 #elif defined(BP_BIBE_REQUESTED)
 #include "bpP-4.0.2.h"
 #define BPP_BUNDLE_LAYOUT_EXACT 1
 #else
-#include "bpP-4.0.1.h" /* 4.0.0 and 4.0.1. */
+/* 4.0.0 and 4.0.1. */
+#include "bpP-4.0.1.h"
 #endif
-#endif
+#endif /* BPP_H */

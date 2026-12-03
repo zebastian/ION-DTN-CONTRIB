@@ -18,7 +18,10 @@
 #ifndef BPSHD_SESSION_H
 #define BPSHD_SESSION_H
 
-#include "bpsh_proto.h"
+#include <stddef.h>
+#include <sys/types.h>
+#include "bp.h"
+#include "platform.h"
 
 #ifdef __cplusplus
 extern "C" {

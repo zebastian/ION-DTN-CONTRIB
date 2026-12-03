@@ -18,15 +18,27 @@
 #include "platform.h" /* First: ION's feature-test macros. */
 // clang-format on
 
+#include "tcpv4session.h"
 #include <errno.h>
 #include <netdb.h>
 #include <poll.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
-#include <sys/types.h>
+#include <time.h>
+#include <unistd.h>
+#include "ion.h"
+#include "ion_network.h"
 #include "ioncompat.h"
+#include "platform_sm.h"
+#include "tcpv4cla.h"
+#include "tcpv4msg.h"
+#include "tcpv4nodeid.h"
 #include "tcpv4sessint.h"
+#include "tcpv4tls.h"
 
 /* Session lifecycle */
 

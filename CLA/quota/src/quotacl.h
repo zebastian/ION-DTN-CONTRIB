@@ -4,9 +4,11 @@
 #define QUOTACL_H
 
 #include <stdint.h>
+#include <string.h>
 #include <time.h>
-#include "bpP.h"
-#include "quotarules.h"
+#include "ion.h"
+#include "platform.h"
+#include "sdrxn.h"
 
 #ifdef __cplusplus
 extern "C" {

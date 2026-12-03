@@ -9,9 +9,23 @@
 #include "platform.h" /* First: ION's feature-test macros. */
 // clang-format on
 
+#include <limits.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdlib.h>
+#include <string.h>
 #include <time.h>
+#include "bp.h"
+#include "bpP.h"
 #include "contribnum.h"
+#include "ion.h"
+#include "mailcla.h"
 #include "mailcurl.h"
+#include "mailmsg.h"
+#include "platform_sm.h"
+#include "psm.h"
+#include "sdrxn.h"
+#include "zco.h"
 
 static sm_SemId mailcloSemaphore(sm_SemId *semid)
 {

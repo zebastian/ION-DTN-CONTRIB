@@ -9,10 +9,12 @@
 
 #include "quicudp.h"
 #include <errno.h>
-#include <netinet/in.h>
 #include <netinet/udp.h>
+#include <stdint.h>
 #include <string.h>
-#include "quiccla.h" /* ION platform: putSysErrmsg, itoa. */
+#include <sys/socket.h>
+#include <sys/types.h>
+#include <sys/uio.h>
 
 void quicUdpApplyOpts(int fd, int rcvBufSize, int sndBufSize, int *useGso,
 		int *useGro)

@@ -4,6 +4,8 @@
  */
 
 #include "tcpv4tlslock.h"
+#include <pthread.h>
+#include <stddef.h>
 
 int tcpv4TlsLockInit(Tcpv4TlsLock *lock)
 {

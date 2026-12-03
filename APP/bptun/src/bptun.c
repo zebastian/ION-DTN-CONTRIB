@@ -33,25 +33,34 @@
 #include "platform.h" /* First: ION's feature-test macros. */
 // clang-format on
 
+#include <arpa/inet.h>
 #include <bp.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <grp.h>
+#include <limits.h>
 #include <linux/if.h>
 #include <linux/if_tun.h>
+#include <netinet/in.h>
 #include <poll.h>
 #include <pthread.h>
 #include <pwd.h>
 #include <signal.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
-#include <sys/stat.h>
+#include <sys/types.h>
 #include <unistd.h>
 #include "bptun_route.h"
 #include "contribnum.h"
+#include "ion.h"
+#include "platform_sm.h"
+#include "sdrmgt.h"
+#include "sdrxn.h"
+#include "zco.h"
 
 #define BPTUN_DEFAULT_LIFETIME (300)
 #define BPTUN_MAX_PACKET       (65535)

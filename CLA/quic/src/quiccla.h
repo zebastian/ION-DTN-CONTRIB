@@ -9,8 +9,10 @@
 #ifndef QUICCLA_H
 #define QUICCLA_H
 
-#include <pthread.h>
-#include "bpP.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "platform.h"
 
 #ifdef __cplusplus
 extern "C" {

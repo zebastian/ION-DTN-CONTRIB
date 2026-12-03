@@ -7,8 +7,10 @@
 #define MQTTCLA_H
 
 #include <MQTTClient.h>
-#include <pthread.h>
-#include "bpP.h"
+#include <stddef.h>
+#include <stdio.h>
+#include <string.h>
+#include "platform.h"
 
 #ifdef __cplusplus
 extern "C" {

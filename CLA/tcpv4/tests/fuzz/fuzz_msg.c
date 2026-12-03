@@ -14,6 +14,7 @@
  */
 
 #include <assert.h>
+#include <stdint.h>
 #include <string.h>
 #include "tcpv4msg.h"
 

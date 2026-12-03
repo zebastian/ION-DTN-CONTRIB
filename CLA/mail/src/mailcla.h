@@ -3,10 +3,6 @@
 #ifndef MAILCLA_H
 #define MAILCLA_H
 
-#include <pthread.h>
-#include "bpP.h"
-#include "mailmsg.h"
-
 #ifdef __cplusplus
 extern "C" {
 #endif

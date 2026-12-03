@@ -1,5 +1,6 @@
 /* dmxrules_test.c: unit tests for bpdemux's rules (no ION). */
 
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 #include "dmxrules.h"

@@ -9,7 +9,13 @@
 
 #include <gnutls/crypto.h>
 #include <gnutls/gnutls.h>
+#include <ngtcp2/ngtcp2_crypto.h>
 #include <ngtcp2/ngtcp2_crypto_gnutls.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+#include "ion.h"
+#include "quiccla.h"
 #include "quictls.h"
 
 struct QuicTlsCreds

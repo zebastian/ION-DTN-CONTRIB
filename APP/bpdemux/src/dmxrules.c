@@ -1,6 +1,7 @@
 /* dmxrules.c: demux rules of bpdemux (see dmxrules.h). */
 
 #include "dmxrules.h"
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 

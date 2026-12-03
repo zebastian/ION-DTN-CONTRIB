@@ -1,6 +1,7 @@
 /* quicmsg.c: QUICCL wire-message codec (see quicmsg.h). */
 
 #include "quicmsg.h"
+#include <stdint.h>
 #include <string.h>
 
 /* Big-endian writer */

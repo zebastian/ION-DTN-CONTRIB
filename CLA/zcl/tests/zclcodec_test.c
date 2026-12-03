@@ -1,5 +1,6 @@
 /* zclcodec_test.c: unit tests for the zcl codec (no ION). */
 
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

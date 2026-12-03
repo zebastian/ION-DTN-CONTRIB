@@ -11,8 +11,10 @@
 #define BPDEMUX_H
 
 #include <limits.h>
+#include <stdint.h>
 #include "bpP.h"
-#include "dmxrules.h"
+#include "platform.h"
+#include "sdrxn.h"
 
 #ifdef __cplusplus
 extern "C" {

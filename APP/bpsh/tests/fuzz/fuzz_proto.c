@@ -21,6 +21,7 @@
 // clang-format on
 
 #include <assert.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include "bpsh_proto.h"

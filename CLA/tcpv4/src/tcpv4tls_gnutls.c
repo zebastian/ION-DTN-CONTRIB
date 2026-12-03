@@ -7,10 +7,13 @@
 #include "platform.h" /* First: ION's feature-test macros. */
 // clang-format on
 
-#include <errno.h>
 #include <gnutls/gnutls.h>
 #include <gnutls/x509.h>
+#include <stdint.h>
 #include <string.h>
+#include <sys/types.h>
+#include "ion.h"
+#include "tcpv4cla.h"
 #include "tcpv4tls.h"
 #include "tcpv4x509.h"
 

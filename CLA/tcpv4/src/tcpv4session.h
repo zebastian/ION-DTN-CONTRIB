@@ -18,6 +18,8 @@
 #ifndef TCPV4SESSION_H
 #define TCPV4SESSION_H
 
+#include "platform.h"
+#include "sdrxn.h"
 #include "tcpv4cla.h"
 
 #ifdef __cplusplus

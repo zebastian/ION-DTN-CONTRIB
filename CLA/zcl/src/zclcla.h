@@ -3,11 +3,10 @@
 #ifndef ZCLCLA_H
 #define ZCLCLA_H
 
-#include <pthread.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <time.h>
 #include "bpP.h"
-#include "zclcodec.h"
 
 /*
  * zclo moves carriers by reading ION's Bundle record, whose layout

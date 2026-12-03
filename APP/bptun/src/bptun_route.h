@@ -16,6 +16,10 @@
 
 #include <stddef.h>
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 #define BPTUN_MAX_EID_LEN (255)
 
 typedef struct
@@ -64,5 +68,9 @@ extern const char *bptunRouteLookup(const BptunRouteTable *table,
 extern int bptunIsLinkLocal(const unsigned char *packet, size_t length);
 
 extern void bptunRouteTableFree(BptunRouteTable *table);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* BPTUN_ROUTE_H */

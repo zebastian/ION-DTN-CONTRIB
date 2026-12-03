@@ -30,15 +30,18 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <libnetfilter_queue/libnetfilter_queue.h>
+#include <libnetfilter_queue/linux_nfnetlink_queue.h>
 #include <libnfnetlink/libnfnetlink.h>
+#include <libnfnetlink/linux_nfnetlink.h>
 #include <linux/netfilter.h>
 #include <poll.h>
 #include <signal.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <time.h>
-#include <unistd.h>
 
 #define PKT_BUF_SIZE   (64 * 1024)
 #define NL_RCVBUF_SIZE (4 * 1024 * 1024)

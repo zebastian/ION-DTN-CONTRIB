@@ -17,8 +17,16 @@
 #include <bp.h>
 #include <fnmatch.h>
 #include <pwd.h>
+#include <signal.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/types.h>
 #include "bpsh_proto.h"
 #include "bpshd_session.h"
+#include "ion.h"
 
 /*
  * Bundles received while a command was running that weren't that

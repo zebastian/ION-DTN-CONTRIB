@@ -11,7 +11,21 @@
 #include "platform.h" /* First: ION's feature-test macros. */
 // clang-format on
 
+#include <signal.h>
+#include <stddef.h>
+#include <stdint.h>
+#include "bp.h"
+#include "bpP.h"
+#include "bp_admin.h"
 #include "bpdemux.h"
+#include "dmxrules.h"
+#include "ion.h"
+#include "platform_sm.h"
+#include "sdr.h"
+#include "sdrlist.h"
+#include "sdrmgt.h"
+#include "sdrstring.h"
+#include "sdrxn.h"
 
 /*
  * Exported by libbp (libbpP.c) in 4.1.4 and 4.2.x, but declared

@@ -8,12 +8,16 @@
  * which must follow ION's platform.h (see README).
  */
 
-#ifndef _CONTRIBNUM_H_
-#define _CONTRIBNUM_H_
+#ifndef CONTRIBNUM_H
+#define CONTRIBNUM_H
 
 #include <errno.h>
 #include <limits.h>
 #include <stdlib.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
 
 /*
  * Parses text, a decimal integer from min to max, into *value.
@@ -56,4 +60,8 @@ static inline int contribParseInt(const char *text, int min, int max, int *value
 	return 0;
 }
 
+#ifdef __cplusplus
+}
 #endif
+
+#endif /* CONTRIBNUM_H */

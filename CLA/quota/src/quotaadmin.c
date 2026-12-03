@@ -8,9 +8,22 @@
 #include "platform.h" /* First: ION's feature-test macros. */
 // clang-format on
 
+#include <stdint.h>
 #include <stdio.h>
+#include <string.h>
+#include <sys/param.h>
+#include <time.h>
 #include <unistd.h>
+#include "bpP.h"
+#include "ion.h"
+#include "platform_sm.h"
+#include "psm.h"
 #include "quotacl.h"
+#include "quotarules.h"
+#include "sdr.h"
+#include "sdrlist.h"
+#include "sdrmgt.h"
+#include "sdrxn.h"
 
 #define MAX_TOKENS 32
 #define LINE_LEN   1024

@@ -4,8 +4,9 @@
  */
 
 #include "tcpv4nodeid.h"
+#include <stdint.h>
 #include <string.h>
-#include <strings.h> /* strncasecmp */
+#include <strings.h>
 
 /*
  * Read one unsigned decimal component, stopping at '.' or at the end

@@ -16,6 +16,11 @@
 #include "platform.h" /* First: ION's feature-test macros. */
 // clang-format on
 
+#include <pthread.h>
+#include <stddef.h>
+#include <stdint.h>
+#include "ion.h"
+#include "tcpv4msg.h"
 #include "tcpv4sessint.h"
 
 /*

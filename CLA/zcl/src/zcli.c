@@ -9,7 +9,20 @@
 #include "platform.h" /* First: ION's feature-test macros. */
 // clang-format on
 
+#include <signal.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include "bp.h"
+#include "bpP.h"
+#include "ion.h"
+#include "platform_sm.h"
+#include "psm.h"
+#include "sdrxn.h"
 #include "zclcla.h"
+#include "zclcodec.h"
+#include "zco.h"
 
 static BpSAP sap = NULL;
 

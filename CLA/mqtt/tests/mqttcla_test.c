@@ -3,6 +3,7 @@
  * name handling (src/mqttcla.h).
  */
 
+#include <MQTTClient.h>
 #include <stdio.h>
 #include <string.h>
 #include "mqttcla.h"

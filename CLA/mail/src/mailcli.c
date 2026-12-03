@@ -8,8 +8,20 @@
 #include "platform.h" /* First: ION's feature-test macros. */
 // clang-format on
 
+#include <limits.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+#include "bpP.h"
 #include "contribnum.h"
+#include "ion.h"
+#include "mailcla.h"
 #include "mailcurl.h"
+#include "mailmsg.h"
+#include "platform_sm.h"
+#include "psm.h"
 
 typedef struct
 {

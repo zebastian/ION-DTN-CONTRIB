@@ -13,6 +13,7 @@
 #ifndef QUICSESSION_H
 #define QUICSESSION_H
 
+#include "platform.h"
 #include "quiccla.h"
 
 #ifdef __cplusplus

@@ -8,9 +8,20 @@
 #include "platform.h" /* First: ION's feature-test macros. */
 // clang-format on
 
+#include <stdint.h>
 #include <stdio.h>
+#include <string.h>
 #include <unistd.h>
+#include "bp.h"
+#include "bpP.h"
+#include "bp_admin.h"
 #include "bpdemux.h"
+#include "dmxrules.h"
+#include "ion.h"
+#include "sdr.h"
+#include "sdrlist.h"
+#include "sdrmgt.h"
+#include "sdrxn.h"
 
 #define MAX_TOKENS 16
 #define LINE_LEN   1024

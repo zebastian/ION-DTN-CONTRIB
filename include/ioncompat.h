@@ -37,6 +37,10 @@
 #include "ion_network.h"
 #endif
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 /* Fully qualified node numbers */
 
 #ifndef FQN_MAX_LENGTH
@@ -465,5 +469,9 @@ static inline int itcp_connect_dualstack(char *socketSpec,
 	return 1;
 }
 #endif /* ION_NETWORK_H */
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* IONCOMPAT_H */

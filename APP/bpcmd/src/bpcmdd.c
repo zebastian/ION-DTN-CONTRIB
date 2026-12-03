@@ -48,8 +48,13 @@
 #include <string.h>
 #include <sys/types.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 #include "contribnum.h"
+#include "ion.h"
+#include "sdrmgt.h"
+#include "sdrxn.h"
+#include "zco.h"
 
 #ifndef PATH_MAX
 #define PATH_MAX 4096

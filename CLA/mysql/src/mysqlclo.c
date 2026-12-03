@@ -14,8 +14,19 @@
 // clang-format on
 
 #include <errno.h>
+#include <mysql.h>
+#include <pthread.h>
+#include <signal.h>
+#include <string.h>
 #include <time.h>
+#include "bp.h"
+#include "bpP.h"
+#include "ion.h"
 #include "mysqlcla.h"
+#include "platform_sm.h"
+#include "psm.h"
+#include "sdrxn.h"
+#include "zco.h"
 
 typedef struct
 {

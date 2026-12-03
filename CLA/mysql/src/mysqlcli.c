@@ -10,7 +10,17 @@
 #include "platform.h" /* First: ION's feature-test macros. */
 // clang-format on
 
+#include <mysql.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stddef.h>
+#include <stdlib.h>
+#include <string.h>
+#include "bpP.h"
+#include "ion.h"
 #include "mysqlcla.h"
+#include "platform_sm.h"
+#include "psm.h"
 
 typedef struct
 {

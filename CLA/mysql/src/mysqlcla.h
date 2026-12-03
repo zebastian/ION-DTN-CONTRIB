@@ -22,10 +22,18 @@
 #ifndef MYSQLCLA_H
 #define MYSQLCLA_H
 
+#include <ctype.h>
 #include <mysql.h>
-#include <pthread.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "bp.h"
 #include "bpP.h"
+#include "cbor.h"
+#include "ion.h"
 #include "ioncompat.h"
+#include "platform.h"
 
 #ifdef __cplusplus
 extern "C" {

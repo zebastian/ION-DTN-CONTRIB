@@ -1,6 +1,7 @@
 /* tcpv4msg.c: TCPCLv4 wire-message codec (see tcpv4msg.h). */
 
 #include "tcpv4msg.h"
+#include <stdint.h>
 #include <string.h>
 
 /* Big-endian writer */

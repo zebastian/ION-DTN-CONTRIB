@@ -21,14 +21,20 @@
 // clang-format on
 
 #include <errno.h>
-#include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <pthread.h>
+#include <stdint.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <sys/uio.h>
+#include "ion.h"
 #include "ioncompat.h"
+#include "tcpv4cla.h"
+#include "tcpv4msg.h"
 #include "tcpv4sessint.h"
+#include "tcpv4session.h"
+#include "tcpv4tls.h"
 
 /*
  * Read exactly len octets off the stream itself, bypassing the

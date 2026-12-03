@@ -13,7 +13,12 @@
  * vgcheck builds this against the installed ION.
  */
 
+#include <stddef.h>
+#include <stdio.h>
+#include <string.h>
 #include "ion.h"
+#include "platform.h"
+#include "sdrmgt.h"
 
 #define TRACE_SIZE (64 * 1024 * 1024)
 

@@ -19,8 +19,12 @@
 #ifndef TCPV4SESSINT_H
 #define TCPV4SESSINT_H
 
+#include <pthread.h>
+#include <stdint.h>
 #include <sys/uio.h>
-#include "tcpv4msg.h"
+#include "platform.h"
+#include "sdrxn.h"
+#include "tcpv4cla.h"
 #include "tcpv4session.h"
 #include "tcpv4tls.h"
 

@@ -13,6 +13,8 @@
 #include "platform.h" /* First: ION's feature-test macros. */
 // clang-format on
 
+#include <errno.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

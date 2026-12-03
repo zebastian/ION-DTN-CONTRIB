@@ -8,7 +8,17 @@
 // clang-format on
 
 #include "bpsh_proto.h"
+#include <stddef.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "bp.h"
+#include "cbor.h"
+#include "ion.h"
 #include "ioncompat.h"
+#include "sdrmgt.h"
+#include "sdrxn.h"
+#include "zco.h"
 
 int bpsh_encode(const BpshFrame *frame, unsigned char *buf, size_t buflen)
 {

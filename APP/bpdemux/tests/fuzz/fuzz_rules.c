@@ -12,6 +12,7 @@
 
 #define _POSIX_C_SOURCE 200809L /* strdup and friends. */
 
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include "dmxrules.h"

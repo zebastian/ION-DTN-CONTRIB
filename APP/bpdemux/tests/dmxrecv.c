@@ -15,6 +15,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include "bp.h"
+#include "sdrxn.h"
+#include "zco.h"
 
 #define MAX_TEXT 64
 

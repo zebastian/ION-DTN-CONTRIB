@@ -6,10 +6,14 @@
 
 #include "mailcurl.h"
 #include <curl/curl.h>
+#include <curl/easy.h>
+#include <curl/system.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include "contribnum.h"
+#include "mailcla.h"
 
 int mailCurlGlobalInit(void)
 {

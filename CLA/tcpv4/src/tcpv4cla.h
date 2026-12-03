@@ -10,9 +10,7 @@
 #ifndef TCPV4CLA_H
 #define TCPV4CLA_H
 
-#include <pthread.h>
-#include "bpP.h"
-#include "tcpv4nodeid.h"
+#include "platform.h"
 
 #ifdef __cplusplus
 extern "C" {

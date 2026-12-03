@@ -14,6 +14,8 @@
 #define BPSH_PROTO_H
 
 #include "bp.h"
+#include "ion.h"
+#include "platform.h"
 
 #ifdef __cplusplus
 extern "C" {

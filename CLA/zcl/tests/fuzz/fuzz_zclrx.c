@@ -17,6 +17,7 @@
  * streams that are valid but lost, reordered or duplicated.
  */
 
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

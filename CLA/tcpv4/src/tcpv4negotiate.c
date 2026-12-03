@@ -19,8 +19,16 @@
 #include "platform.h" /* First: ION's feature-test macros. */
 // clang-format on
 
+#include <pthread.h>
+#include <stdint.h>
 #include <string.h>
+#include "ion.h"
+#include "tcpv4cla.h"
+#include "tcpv4msg.h"
+#include "tcpv4nodeid.h"
 #include "tcpv4sessint.h"
+#include "tcpv4session.h"
+#include "tcpv4tls.h"
 
 static int sendSessInit(Tcpv4Conn *conn)
 {
