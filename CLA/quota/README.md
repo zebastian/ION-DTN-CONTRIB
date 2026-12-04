@@ -80,7 +80,9 @@ target's max payload length by itself.  The target can be any outduct
 whose daemon drains it with no plan citing it: LTP's or UDP's, or a
 `tcpv4` one, which `tcpv4cla` drains by sending each bundle to the node of
 the quota plan (`quotaclo tcpv4/peer.example:4556`), or a `quic` one, which
-`quiccla` drains in the same way (`quotaclo quic/peer.example:4560`).
+`quiccla` drains in the same way (`quotaclo quic/peer.example:4560`), or a
+`qbcl` one, which `qbcla` drains in the same way too
+(`quotaclo qbcl/peer.example:4570`).
 
 More rules:
 
