@@ -45,7 +45,7 @@ done
 
 echo "Killing old ION..."
 killm f >/dev/null 2>&1
-pkill -9 -f "qbcla" 2>/dev/null
+pkill -9 -f "qbcla -c" 2>/dev/null
 ./cleanup 2>/dev/null
 sleep 1
 rm -f ion.log testfile* sendfile "$CERT" "$KEY"
@@ -74,12 +74,12 @@ bpadmin "${CONFIGDIR}/verify_runtime.bprc"
 i=0
 while [ "$i" -lt 10 ]; do
     i=$((i + 1))
-    pgrep -f "qbcla" >/dev/null && break
+    pgrep -f "qbcla -c" >/dev/null && break
     sleep 1
 done
 sleep 2
 
-if ! pgrep -f "qbcla" >/dev/null; then
+if ! pgrep -f "qbcla -c" >/dev/null; then
     echo "ERROR: Qubicle CLA daemon did not start."
     tail -30 ion.log 2>/dev/null
     exit 1
@@ -111,7 +111,7 @@ else
 fi
 
 echo "Cleaning up..."
-pkill -TERM -f "qbcla" 2>/dev/null
+pkill -TERM -f "qbcla -c" 2>/dev/null
 sleep 2
 ionstop
 sleep 1

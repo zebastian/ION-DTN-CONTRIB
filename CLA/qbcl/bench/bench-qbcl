@@ -87,14 +87,14 @@ cleanup_ion()
 {
     # Ask the CLA to stop before insisting: SIGKILL in the middle of a
     # transfer can leave it holding the SDR.
-    pkill -TERM -f "qbcla" 2>/dev/null
+    pkill -TERM -f "qbcla -c" 2>/dev/null
     pkill -TERM -x bpcounter 2>/dev/null
     for _ in 1 2 3 4 5 6 7 8 9 10; do
-        pgrep -f "qbcla" >/dev/null || break
+        pgrep -f "qbcla -c" >/dev/null || break
         sleep 1
     done
 
-    pkill -9 -f "qbcla" 2>/dev/null
+    pkill -9 -f "qbcla -c" 2>/dev/null
     pkill -9 -x bpcounter 2>/dev/null
     ionstop >/dev/null 2>&1
     killm f >/dev/null 2>&1
@@ -248,11 +248,11 @@ sleep 1
 bpadmin "${CONFIGDIR}/bench_runtime.bprc" >/dev/null 2>&1
 
 for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
-    pgrep -f "qbcla" >/dev/null && break
+    pgrep -f "qbcla -c" >/dev/null && break
     sleep 1
 done
 
-if ! pgrep -f "qbcla" >/dev/null; then
+if ! pgrep -f "qbcla -c" >/dev/null; then
     echo "ERROR: qbcla did not start." >&2
     grep -iE "qbcla|can't|error" ion.log 2>/dev/null | tail -10
     exit 1

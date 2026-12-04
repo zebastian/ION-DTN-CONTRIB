@@ -83,7 +83,7 @@ do
     i=$((i + 1))
     sleep 0.2
 done
-if ! pgrep -f "qbcla" >/dev/null; then
+if ! pgrep -f "qbcla -c" >/dev/null; then
     echo "ERROR: Qubicle CLA daemon did not start."
     tail -30 ion.log 2>/dev/null
     exit 1
@@ -142,15 +142,17 @@ echo "2: stopping qbcla while it dials node 2..."
 sleep 2
 bpsource ipn:2.1 "dial 2" >/dev/null 2>&1
 sleep 2
-pkill -TERM -f "qbcla" 2>/dev/null
+pkill -TERM -f "qbcla -c" 2>/dev/null
 start=$(date +%s)
-while pgrep -f "qbcla" >/dev/null && [ "$(($(date +%s) - start))" -lt 20 ]
+while pgrep -f "qbcla -c" >/dev/null && [ "$(($(date +%s) - start))" -lt 20 ]
 do
     sleep 0.2
 done
 took=$(($(date +%s) - start))
-if pgrep -f "qbcla" >/dev/null; then
+if pgrep -f "qbcla -c" >/dev/null; then
     fail "qbcla had not ended 20 s after it was asked to."
+    pgrep -af "qbcla -c" | cut -c1-160 | sed 's/^/      | /'
+    grep -E "qbcl|handshake" ion.log | tail -8 | sed 's/^/      | /'
 elif [ "$took" -le 4 ]; then
     pass "qbcla ended ${took} s after it was asked to."
 else

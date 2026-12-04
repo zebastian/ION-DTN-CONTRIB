@@ -43,7 +43,7 @@ done
 
 echo "Killing old ION..."
 killm f >/dev/null 2>&1
-pkill -9 -f "qbcla" 2>/dev/null
+pkill -9 -f "qbcla -c" 2>/dev/null
 ./cleanup 2>/dev/null
 sleep 1
 rm -f ion.log testfile* sendfile bigfile counter.out "$CERT" "$KEY"
@@ -75,7 +75,7 @@ echo "Waiting for the Qubicle CLA daemon to start..."
 i=0
 while [ "$i" -lt 10 ]; do
     i=$((i + 1))
-    if pgrep -f "qbcla" >/dev/null; then
+    if pgrep -f "qbcla -c" >/dev/null; then
         echo "Qubicle CLA daemon is running."
         break
     fi
@@ -83,7 +83,7 @@ while [ "$i" -lt 10 ]; do
 done
 sleep 2
 
-if ! pgrep -f "qbcla" >/dev/null; then
+if ! pgrep -f "qbcla -c" >/dev/null; then
     echo "ERROR: Qubicle CLA daemon did not start."
     tail -30 ion.log 2>/dev/null
     ionstop; killm f
@@ -180,7 +180,7 @@ fi
 # One daemon owns both ends of the loopback session, so stopping it closes
 # the connection with QBCL_NO_ERROR as it exits.
 echo "Phase 5: graceful CONNECTION_CLOSE..."
-pkill -TERM -f "qbcla" 2>/dev/null
+pkill -TERM -f "qbcla -c" 2>/dev/null
 sleep 3
 if grep -q "sending CONNECTION_CLOSE" ion.log; then
     echo "  PASS: CONNECTION_CLOSE sent on shutdown."
@@ -189,7 +189,7 @@ else
 fi
 
 echo "Cleaning up..."
-pkill -9 -f "qbcla" 2>/dev/null
+pkill -9 -f "qbcla -c" 2>/dev/null
 sleep 1
 ionstop
 sleep 1
