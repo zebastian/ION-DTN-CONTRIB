@@ -13,7 +13,7 @@
  * not, or waiting for one.  It prints every message it receives, one
  * line each, so that a dotest can check both ends.  It answers each
  * received XFER_SEGMENT with an XFER_ACK, or with -r an XFER_REFUSE,
- * and a SESS_TERM with its reply, as a real peer would.
+ * and a SESS_TERM with its reply, as a real peer would, unless -Q.
  *
  * Usage: quicpeer [options] host port step...
  *
@@ -26,7 +26,10 @@
  *               second with the second, and so on; once the list is
  *               used up, acknowledge them; "-" in the list ignores one
  *   -t secs     QUIC idle timeout (default 30)
- *   -c cert -k key   present a client certificate
+ *   -Q          leave a SESS_TERM unanswered, so that the steps after it
+ *               go to a session the other end has ended but not closed
+ *   -c cert -k key   present a client certificate; without them the
+ *               peer presents none
  *
  * Steps, one argument each, their fields separated by ':':
  *
@@ -133,6 +136,7 @@ static struct
 	int				 handshake;
 	int				 closed;
 	int				 termSent;
+	int				 noTermReply; /* -Q */
 	Stream				 streams[PEER_STREAMS];
 	int				 nStreams;
 	int64_t				 dataSid;
@@ -422,7 +426,8 @@ static int parseMsg(Stream *st)
 			printf("RX SESS_TERM flags=%u reason=%u\n", term.flags,
 					term.reason);
 			note(EV_TERM);
-			if (!(term.flags & QMSG_TERM_FLAG_REPLY) && !P.termSent)
+			if (!(term.flags & QMSG_TERM_FLAG_REPLY) &&
+					!P.termSent && !P.noTermReply)
 			{
 				sendSessTerm(term.reason, 1);
 			}
@@ -1220,7 +1225,7 @@ int main(int argc, char *argv[])
 	P.idleSec = 30;
 	P.dataSid = -1;
 	P.lastRxSid = -1;
-	while ((opt = getopt(argc, argv, "n:K:S:T:r:t:c:k:")) != -1)
+	while ((opt = getopt(argc, argv, "n:K:S:T:r:t:Qc:k:")) != -1)
 	{
 		switch (opt)
 		{
@@ -1248,6 +1253,10 @@ int main(int argc, char *argv[])
 			P.idleSec = (int) num(optarg);
 			break;
 
+		case 'Q':
+			P.noTermReply = 1;
+			break;
+
 		case 'c':
 			cert = optarg;
 			break;
@@ -1260,7 +1269,7 @@ int main(int argc, char *argv[])
 			fprintf(stderr,
 					"usage: quicpeer [-n nodeid] [-K secs]"
 					" [-S octets] [-T octets] [-r list]"
-					" [-t secs] [-c cert -k key] host port"
+					" [-t secs] [-Q] [-c cert -k key] host port"
 					" step...\n");
 			return 2;
 		}

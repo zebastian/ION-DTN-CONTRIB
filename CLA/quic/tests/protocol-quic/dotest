@@ -44,6 +44,10 @@
 #      64 KiB reassembly buffer is dropped, and the session goes on.
 #   11  start-up warnings: a heapmax below the acquisition window, and
 #      sessions -L admits past ION's working memory.
+#   12  who may send bundles: a peer that presents no certificate gets
+#      through the handshake to be judged by -E; bundle data sent before
+#      the peer's SESS_INIT, or after the session was refused, ends the
+#      connection and is not taken.
 #
 
 # Tear ION down on every exit path, a skip or a failure included.
@@ -103,12 +107,13 @@ if [ ! -f "$CERT" ] || [ ! -f "$KEY" ]; then
     exit 2
 fi
 
-# Bring the node up with quiccla started with the options $1, and $2,
-# if given, one more bpadmin command before the start.
+# Bring the node up with quiccla started with the options $1, $2, if
+# given, one more bpadmin command before the start, and $3 for how it
+# checks its peers (default -n, not at all).
 start_node()
 {
     sed -e "s|QUICDUCT|${QUICDUCT}|g" -e "s|PEERDUCT|${PEERDUCT}|g" \
-        -e "s|CLICMD|quiccla -c $CERT -k $KEY -n $1|g" \
+        -e "s|CLICMD|quiccla -c $CERT -k $KEY ${3:--n} $1|g" \
         "${CONFIGDIR}/proto.bprc" |
         awk -v x="$2" '$0 == "s" && x != "" { print x } { print }' \
         > "${CONFIGDIR}/proto_runtime.bprc"
@@ -145,13 +150,16 @@ stop_node()
 }
 
 # Run the peer against quiccla with the options and steps given, keeping
-# what it printed in peer.out.
-peer_run()
+# what it printed in peer.out.  peer_run_bare's peer presents no
+# certificate.
+peer_run_bare()
 {
-    "$QUICPEER" -c "$CERT" -k "$KEY" "$@" > peer.out 2> peer.err
+    "$QUICPEER" "$@" > peer.out 2> peer.err
     PEER_RC=$?
     sed 's/^/    peer: /' peer.out peer.err
 }
+
+peer_run() { peer_run_bare -c "$CERT" -k "$KEY" "$@"; }
 
 peer_saw() { grep -q "^$1" peer.out; }
 
@@ -736,6 +744,75 @@ phase11()
     stop_node
 }
 
+# --- Phase 12: who may send bundles --------------------------------------
+# A client certificate is not a condition of the TLS handshake: a peer
+# that presents none is let through, its SESS_INIT to be judged by -E,
+# which by default (require) refuses the session and under prefer holds
+# it inbound only.  quiccla checks its peers here (-C, no -n), so that it
+# asks for a certificate at all.  And bundles come only over a session
+# whose SESS_INITs have settled who the peer is: bundle data on a
+# session the peer opened, before its SESS_INIT or after this node
+# refused the session, ends the connection and is not taken.  The peer
+# leaves the refusal unanswered (-Q), so that the session is still open
+# when its segment arrives.  What counts is what the peer sees: the
+# segment goes unacknowledged and the connection is closed under it,
+# however quiccla gets there.
+phase12()
+{
+    echo
+    echo "Phase 12: a peer with no certificate, and bundles out of turn..."
+    start_node "-t 10" "" "-C $CERT" || { stop_node; exit 1; }
+    peer_run_bare -Q 127.0.0.1 "$QUIC_PORT" init wait:SESS_TERM:10 \
+        seg:SE:0:32:32 wait:XFER_ACK:3 wait:CLOSED:5
+    # SESS_TERM reason 4 is "Init failure".
+    if peer_saw "CONNECTED" && peer_saw "RX SESS_TERM flags=0 reason=4" &&
+        ! peer_saw "RX SESS_INIT"; then
+        pass "a peer with no certificate got through to SESS_INIT and was \
+refused there."
+    else
+        fail "a peer with no certificate was not refused at SESS_INIT."
+    fi
+    if grep -q "names itself ipn:2.0, but it presented no certificate, \
+which -E require asks for; ending the session\." ion.log; then
+        pass "the refusal was reported in the log."
+    else
+        fail "the refusal was not reported in the log."
+    fi
+    if ! peer_saw "RX XFER_ACK" && peer_saw "CLOSED peer"; then
+        pass "bundle data after the refusal ended the connection, not taken."
+    else
+        fail "bundle data after the refusal did not end the connection."
+    fi
+    stop_node
+
+    # No -t here: ION runs an induct command of at most 11 words.
+    start_node "" "" "-C $CERT -E prefer" || { stop_node; exit 1; }
+    peer_run_bare 127.0.0.1 "$QUIC_PORT" init wait:SESS_INIT:10 \
+        seg:SE:0:32:32 wait:XFER_ACK:5 term:0 wait:SESS_TERM:5
+    if peer_saw "RX XFER_ACK stream=[0-9]* txid=0 flags=SE len=32" &&
+        log_saw "node ipn:2.0 (peer not verified, inbound only)"; then
+        pass "under -E prefer, a peer with no certificate got an inbound \
+session."
+    else
+        fail "under -E prefer, a peer with no certificate was not let in."
+    fi
+    stop_node
+
+    start_node "-t 10" || { stop_node; exit 1; }
+    peer_run 127.0.0.1 "$QUIC_PORT" seg:SE:0:32:32 wait:XFER_ACK:3 \
+        wait:CLOSED:5
+    if ! peer_saw "RX XFER_ACK" && ! peer_saw "RX SESS_INIT" &&
+        peer_saw "CLOSED peer"; then
+        pass "bundle data before the peer's SESS_INIT ended the \
+connection, not taken."
+    else
+        fail "bundle data before the peer's SESS_INIT did not end the \
+connection."
+    fi
+    daemon_alive
+    stop_node
+}
+
 # PHASES, when set, names the phases to run, e.g. PHASES="1 3".
 want() { case " ${PHASES:-$1} " in *" $1 "*) return 0 ;; esac; return 1; }
 want 1 && phase1
@@ -749,6 +826,7 @@ want 8 && phase8
 want 9 && phase9
 want 10 && phase10
 want 11 && phase11
+want 12 && phase12
 
 echo
 echo "Cleaning up..."

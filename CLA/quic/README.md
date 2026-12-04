@@ -461,6 +461,12 @@ bench/bench-quic-impaired    throughput over a delayed, lossy link, per
   stream 0 with 3000 messages that each draw a `MSG_REJECT`. Phase 10
   sends an unreliable bundle past the 64 KiB reassembly buffer, and phase
   11 starts `quiccla` with `m heapmax 1000` and `-L 100` to see it warn.
+  Phase 12 puts two node ID rules to the test that a `quiccla` peer never
+  does: a peer that presents no certificate to a `quiccla` checking its
+  peers gets through the handshake, to be refused at `SESS_INIT` under the
+  default `-E require` and held inbound only under `-E prefer`; and bundle
+  data on a session the peer opened, sent before its `SESS_INIT` or after
+  this node refused the session, ends the connection unacknowledged.
 - `tests/nodeid-quic` — two nodes: node 2 opens a session to node 1 and
   sends it a bundle, and node 1, whose plan for node 2 names an address
   where nothing answers, can answer only over that session. With
@@ -651,12 +657,7 @@ messages.
 Some behaviours are verified by inspection rather than by the automated
 suite, as they are awkward to drive with the standard BP tools:
 cumulative `XFER_ACK` transmission on partial transfers and `KEEPALIVE`
-emission on a long-idle session. So are two node ID rules a `quiccla` peer
-never puts to the test: that a client presenting no certificate is let
-through to be judged by `-E` (a `quiccla` always presents its own), and
-that bundle data a peer sends on a session it opened before this node's
-`SESS_INIT`, or after this node refused the session, ends the connection
-rather than being delivered. So is the key usage check, which GnuTLS
+emission on a long-idle session. So is the key usage check, which GnuTLS
 forestalls (see "Certificate profile").
 
 ## License
