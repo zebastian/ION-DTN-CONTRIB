@@ -154,6 +154,9 @@ int quicMsgDecodeSessTerm(const uint8_t *buf, size_t len, QuicSessTerm *m);
 int quicMsgEncodeMsgReject(uint8_t *buf, size_t cap, const QuicMsgReject *m);
 int quicMsgDecodeMsgReject(const uint8_t *buf, size_t len, QuicMsgReject *m);
 
+/* Names for the log. */
+const char *quicMsgRefuseReasonName(uint8_t reason);
+
 #ifdef __cplusplus
 }
 #endif

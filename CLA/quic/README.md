@@ -39,7 +39,9 @@ whether `quiccla` accepted it or opened it.
   is freed as soon as QUIC has acknowledged its octets, and an `XFER_ACK` of
   a transfer settles every transfer before it. A session that settles
   nothing for twice the idle timeout is ended, and its bundles go back to
-  ION. An `XFER_REFUSE` hands the refused bundle back to ION.
+  ION. An `XFER_REFUSE` hands the refused bundle back to ION, to be offered
+  again, unless its reason is "Completed": the peer has the bundle already,
+  so it counts as sent. Each refusal is logged with its reason.
 - **Pacing:** packets leave at the congestion controller's rate (ngtcp2's
   pacing: BBR sets a rate of its own; CUBIC and Reno set none, so it is the
   window per round trip times 1.25), at most one send quantum (64 KiB for
@@ -168,6 +170,7 @@ tests/wrongnode-quic/        two nodes: a plan whose address reaches another
 tests/protocol-quic/         error paths against a synthetic peer (.optional)
 tests/quicpeer.c             that peer: a scripted QUICCL client (not
                              installed)
+tests/bpsendreliable.c       sends one bundle ION re-forwards on failure
 tests/fuzz/                  libFuzzer target for the codec, and its corpus
 bench/bench-quic             throughput benchmark
 ```
@@ -203,7 +206,10 @@ bench/bench-quic             throughput benchmark
   `quiccla`, claims to be node 2 and sends the messages its command line
   names, well-formed or not, printing every message it receives. Phases:
   an empty transfer is refused as "Not Acceptable" and the daemon and the
-  session survive it; over the unreliable service it is dropped.
+  session survive it; over the unreliable service it is dropped; a bundle
+  refused as "Not Acceptable" is offered again and one refused as
+  "Completed" is not (sent with `tests/bpsendreliable`, as ION re-forwards
+  only a bundle sent from an endpoint).
 - `tests/dissect-quic` — captures a loopback session, decrypts it with the
   `SSLKEYLOGFILE` key log, and checks that the `quiccl-wireshark` dissector
   decodes the QUICCL messages. SKIPs without `tshark`, capture privilege, or

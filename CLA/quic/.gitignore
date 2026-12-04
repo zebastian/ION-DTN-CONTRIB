@@ -33,6 +33,7 @@ doc/*.1
 # Built daemon and test peer
 quiccla
 tests/quicpeer
+tests/bpsendreliable
 
 # make check artifacts
 quicmsg_test

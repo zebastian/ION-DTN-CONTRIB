@@ -38,6 +38,12 @@ tests_quicpeer_SOURCES = tests/quicpeer.c src/quicmsg.c
 tests_quicpeer_CPPFLAGS = -I$(srcdir)/src $(QUIC_CFLAGS)
 tests_quicpeer_LDADD = $(QUIC_LIBS)
 
+# tests/bpsendreliable sends a bundle that ION forwards again after a
+# failed transmission, which no bp tool does (BP_RELIABLE).
+noinst_PROGRAMS += tests/bpsendreliable
+tests_bpsendreliable_SOURCES = tests/bpsendreliable.c
+tests_bpsendreliable_LDADD = $(ION_LIBS)
+
 # --- fuzzing --- #
 # tests/fuzz/fuzz_quicmsg.c is a libFuzzer entry point over src/quicmsg.c.
 # Under `make check` it is linked with a plain driver that replays its

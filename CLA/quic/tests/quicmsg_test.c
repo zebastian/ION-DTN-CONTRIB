@@ -123,6 +123,15 @@ static void test_small_messages(void)
 	assert(rejOut.reason == QMSG_REJECT_UNEXPECTED);
 }
 
+static void test_names(void)
+{
+	assert(strcmp(quicMsgRefuseReasonName(QMSG_REFUSE_COMPLETED),
+			       "completed") == 0);
+	assert(strcmp(quicMsgRefuseReasonName(QMSG_REFUSE_NOT_ACCEPTABLE),
+			       "not acceptable") == 0);
+	assert(strcmp(quicMsgRefuseReasonName(0x7f), "unassigned reason") == 0);
+}
+
 static void test_wrong_type(void)
 {
 	QuicXferAck out;
@@ -141,6 +150,7 @@ int main(void)
 	test_xfer_segment();
 	test_xfer_ack();
 	test_small_messages();
+	test_names();
 	test_wrong_type();
 	return 0;
 }

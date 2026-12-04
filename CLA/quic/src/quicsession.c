@@ -947,6 +947,23 @@ static void txSettle(QuicConn *qc, uint64_t through, int refused,
 	pthread_mutex_unlock(&qc->owner->mutex);
 }
 
+/* Log the peer's refusal of one of the bundles this node sent. */
+
+static void noteRefusal(const QuicConn *qc, const QuicXferRefuse *ref)
+{
+	char memo[160];
+
+	isprintf(memo, sizeof(memo),
+			"[i] quic: node " UVAST_FIELDSPEC
+			" refused transfer %llu (%s); the bundle %s.",
+			qc->peerNode, (unsigned long long) ref->transferId,
+			quicMsgRefuseReasonName(ref->reason),
+			ref->reason == QMSG_REFUSE_COMPLETED ?
+					"is there already, so it counts as sent" :
+					"goes back to BP to be offered again");
+	writeMemo(memo);
+}
+
 /*
  * Parse XFER_* messages from the inbound data stream: reassemble and
  * deliver bundles (XFER_SEGMENT), and settle the transfers of the
@@ -1040,10 +1057,19 @@ static int deliverBundles(QuicConn *qc)
 			}
 
 			off += hdr;
+			noteRefusal(qc, &ref);
 
-			/* A refused bundle goes back to BP. */
+			/*
+			 * "Completed" says the peer has the bundle already
+			 * (draft Table 5), so it counts as sent, as one
+			 * acknowledged does; offered again, it would only
+			 * be refused again for as long as it lived.  Any
+			 * other refusal hands the bundle back to BP.
+			 */
 
-			txSettle(qc, ref.transferId + 1, 1, ref.transferId);
+			txSettle(qc, ref.transferId + 1,
+					ref.reason != QMSG_REFUSE_COMPLETED,
+					ref.transferId);
 		}
 		else
 		{

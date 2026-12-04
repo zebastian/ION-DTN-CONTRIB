@@ -383,3 +383,35 @@ int quicMsgDecodeMsgReject(const uint8_t *buf, size_t len, QuicMsgReject *m)
 	m->reason = rU8(&r);
 	return r.ok ? (int) r.off : 0;
 }
+
+/* Names for the log */
+
+const char *quicMsgRefuseReasonName(uint8_t reason)
+{
+	switch (reason)
+	{
+	case QMSG_REFUSE_UNKNOWN:
+		return "unknown";
+
+	case QMSG_REFUSE_COMPLETED:
+		return "completed";
+
+	case QMSG_REFUSE_NO_RESOURCES:
+		return "no resources";
+
+	case QMSG_REFUSE_RETRANSMIT:
+		return "retransmit";
+
+	case QMSG_REFUSE_NOT_ACCEPTABLE:
+		return "not acceptable";
+
+	case QMSG_REFUSE_EXT_FAILURE:
+		return "extension failure";
+
+	case QMSG_REFUSE_SESS_TERM:
+		return "session terminating";
+
+	default:
+		return "unassigned reason";
+	}
+}
