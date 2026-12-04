@@ -425,6 +425,12 @@ int tcpv4ConnSend(Tcpv4Conn *conn, const void *data, int len);
 /* Apply the socket options every TCPCL socket wants. */
 void tcpv4TuneSocket(const Tcpv4ClaConfig *cfg, int sock);
 
+/*
+ * Select the congestion control of -G on sock.  Returns 0, also when
+ * -G was not given, or -1 with errno set.
+ */
+int tcpv4SetCongestion(const Tcpv4ClaConfig *cfg, int sock);
+
 /* Mark a session dead and wake everybody waiting on it. */
 void tcpv4ConnFail(Tcpv4Conn *conn);
 

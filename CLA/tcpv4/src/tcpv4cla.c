@@ -945,11 +945,15 @@ int main(int argc, char *argv[])
 		     "[-B require|prefer|none] "
 		     "[-K keepalive] [-t idlesec] [-S segmentmru] "
 		     "[-M transfermru[:window]] [-r rcvbuf] [-w sndbuf] "
+		     "[-G congestion] "
 		     "[-L maxsessions] [-W count[:bytes]] [-X txbuffer] "
 		     "[-P tlspriority] <host[:port]>");
 		PUTS("  -r/-w set SO_RCVBUF/SO_SNDBUF; leaving them at 0 "
 		     "keeps the kernel's socket buffer autotuning, which "
 		     "is usually the better choice.");
+		PUTS("  -G selects the TCP congestion control, such as bbr; "
+		     "the kernel must have it loaded and let this user "
+		     "select it.");
 		PUTS("  -W bounds the transfers awaiting acknowledgment on "
 		     "one session, by count and by octets (default "
 		     "100:4194304); a link with a long round-trip time "
@@ -1024,11 +1028,18 @@ int main(int argc, char *argv[])
 
 	{
 		char txt[1024];
+		char cc[TCPV4_CC_NAME_LEN + 32] = "";
+
+		if (cfg.congestion[0] != '\0')
+		{
+			isprintf(cc, sizeof(cc), "; congestion control: %s",
+					cfg.congestion);
+		}
 
 		isprintf(txt, sizeof(txt),
 				"[i] tcpv4cla is running, duct '%s' (TLS "
-				"backend: %s).",
-				ductName, tcpv4TlsBackend());
+				"backend: %s%s).",
+				ductName, tcpv4TlsBackend(), cc);
 		writeMemo(txt);
 	}
 

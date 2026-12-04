@@ -8,7 +8,8 @@ B<tcpv4cla> B<-c> I<cert> B<-k> I<key> [B<-C> I<cafile>] [B<-R> I<crlfile>] [B<-
 [B<-T> I<policy>] [B<-E> I<policy>] [B<-B> I<policy>] [B<-K> I<keepalive>]
 [B<-t> I<idlesec>]
 [B<-S> I<segmentmru>] [B<-M> I<transfermru>[:I<window>]] [B<-r> I<bytes>]
-[B<-w> I<bytes>] [B<-L> I<sessions>] [B<-W> I<count>[:I<bytes>]]
+[B<-w> I<bytes>] [B<-G> I<name>] [B<-L> I<sessions>]
+[B<-W> I<count>[:I<bytes>]]
 [B<-P> I<priority>] I<host>[:I<port>]
 
 =head1 DESCRIPTION
@@ -185,6 +186,16 @@ operating-system default.
 
 Socket send buffer (B<SO_SNDBUF>), in bytes; 0 (default) leaves the
 operating-system default.
+
+=item B<-G> I<name>
+
+TCP congestion control for every session (B<TCP_CONGESTION>), such as
+B<bbr>; by default a session gets the operating system's.  The kernel must
+have the algorithm loaded, and a daemon without B<CAP_NET_ADMIN> may select
+only those Linux lists in B<net.ipv4.tcp_allowed_congestion_control>; a name
+that fails either way stops B<tcpv4cla> at start-up.  Linux and FreeBSD only.
+On a link whose losses are noise rather than congestion, such as a radio
+link, B<bbr> keeps far more of the link's rate than loss-based B<cubic>.
 
 =item B<-L> I<sessions>
 

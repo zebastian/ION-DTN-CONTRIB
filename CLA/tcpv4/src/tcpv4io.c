@@ -383,10 +383,34 @@ int tcpv4ConnSendIov(Tcpv4Conn *conn, struct iovec *iov, int count)
 }
 
 /*
+ * Select the TCP congestion control named with -G on a socket.  Linux
+ * and FreeBSD have TCP_CONGESTION; where it is missing, -G cannot be
+ * honoured.  Returns 0 (also when -G was not given), or -1 with errno
+ * set.
+ */
+
+int tcpv4SetCongestion(const Tcpv4ClaConfig *cfg, int sock)
+{
+	if (cfg->congestion[0] == '\0')
+	{
+		return 0;
+	}
+
+#ifdef TCP_CONGESTION
+	return setsockopt(sock, IPPROTO_TCP, TCP_CONGESTION, cfg->congestion,
+			(socklen_t) strlen(cfg->congestion));
+#else
+	errno = ENOPROTOOPT;
+	return -1;
+#endif
+}
+
+/*
  * Settings every TCPCL socket wants: TCP_NODELAY, because a TCPCL
  * sender alternates a small header with a large payload and Nagle
  * would hold each header until the previous write was acknowledged,
- * and the operator's socket buffer sizes when they asked for them.
+ * and the operator's socket buffer sizes and congestion control when
+ * they asked for them.
  */
 
 void tcpv4TuneSocket(const Tcpv4ClaConfig *cfg, int sock)
@@ -410,6 +434,9 @@ void tcpv4TuneSocket(const Tcpv4ClaConfig *cfg, int sock)
 		oK(setsockopt(sock, SOL_SOCKET, SO_SNDBUF, (char *) &size,
 				sizeof size));
 	}
+
+	/* Known to work: tcpv4EngineStart tried it on its own socket. */
+	oK(tcpv4SetCongestion(cfg, sock));
 }
 
 /*

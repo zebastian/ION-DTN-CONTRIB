@@ -938,6 +938,33 @@ int tcpv4ConnIsBusy(Tcpv4Conn *conn)
 
 /* Engine */
 
+static void noteCongestionFailure(const char *name)
+{
+	switch (errno)
+	{
+	case ENOENT:
+		putErrmsg("tcpv4cla: -G names no TCP congestion control this"
+			  " kernel has loaded.",
+				name);
+		break;
+
+	case EPERM:
+		putErrmsg("tcpv4cla: -G names a TCP congestion control this"
+			  " user may not select (Linux:"
+			  " net.ipv4.tcp_allowed_congestion_control).",
+				name);
+		break;
+
+	case ENOPROTOOPT:
+		putErrmsg("tcpv4cla: -G is not supported on this system.", name);
+		break;
+
+	default:
+		putSysErrmsg("tcpv4cla can't select the -G congestion control",
+				name);
+	}
+}
+
 Tcpv4Engine *tcpv4EngineStart(const Tcpv4ClaConfig *cfg,
 		const Tcpv4Receiver *rx, const Tcpv4Transmitter *tx)
 {
@@ -1026,6 +1053,22 @@ Tcpv4Engine *tcpv4EngineStart(const Tcpv4ClaConfig *cfg,
 
 	oK(setsockopt(e->listenSock, SOL_SOCKET, SO_REUSEADDR, (char *) &on,
 			sizeof on));
+
+	/*
+	 * The listening socket is where -G is tried out, so that an
+	 * algorithm the kernel lacks, or will not let this user select,
+	 * stops the daemon here instead of leaving every session on the
+	 * default unnoticed.  tcpv4TuneSocket then sets it on each session
+	 * socket.
+	 */
+
+	if (tcpv4SetCongestion(cfg, e->listenSock) < 0)
+	{
+		noteCongestionFailure(cfg->congestion);
+		tcpv4EngineStop(e);
+		return NULL;
+	}
+
 	if (listen(e->listenSock, 5) < 0)
 	{
 		putSysErrmsg("tcpv4cla can't listen on server socket", ductName);
@@ -1265,6 +1308,11 @@ int tcpv4OpenSession(Tcpv4Engine *e, const char *nodeId, const char *ductName)
 		return -1;
 	}
 
+	/*
+	 * itcp_connect_dualstack made the connection, so these options,
+	 * -G among them, apply only from here: the TCP handshake ran on
+	 * the system's defaults, but no TCPCL message has been sent yet.
+	 */
 	tcpv4TuneSocket(&e->cfg, sock);
 
 	/*
