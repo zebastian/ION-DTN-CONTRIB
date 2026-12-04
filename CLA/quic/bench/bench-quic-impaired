@@ -1,0 +1,364 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 Sebastian Jennen
+#
+# bench-quic-impaired — QUICCL CLA throughput over an impaired link.
+#
+# bench-quic sweeps bundle size on an unimpaired loopback, where the round
+# trip is nil, which hides what most separates convergence layers: whether
+# they keep a link busy across the round trip, and how their congestion
+# control copes with loss.  This script drives the same single-node path,
+#
+#	bpdriver -> [quiccla] -> bpcounter
+#
+# at a fixed bundle size, sweeping one-way delay (BENCH_DELAYS) for each
+# congestion controller in BENCH_CCS (quiccla -G), with optional jitter,
+# loss and, under netem, a link rate.  Each row starts a fresh node, so it
+# includes the session's set-up and the controller's start-up.
+#
+# The impairment comes from misc/linkimpair behind an NFQUEUE on the duct's
+# UDP port (BENCH_IMPAIRER=linkimpair, the default; build it first with
+# make in misc/linkimpair), or from netem on the loopback
+# (BENCH_IMPAIRER=netem), which takes fractional loss, a link rate and a
+# queue limit, and carries delays past what a userspace handler can.  The
+# script runs itself in private user, PID, network, IPC and mount
+# namespaces, as root there: the rules, the queue and netem need no
+# privilege on the host and touch nothing else on it, and ION's shared
+# memory goes with the namespaces.  The loopback there has a 1500-octet
+# MTU, though QUIC's packets stay below 1500 octets whatever it is.
+#
+# nfnetlink's queue holds 1024 packets.  A link that has more in flight
+# than that in one direction (a delay-bandwidth product past about 1.4 MB)
+# overflows it, and the kernel drops the excess: loss that was not asked
+# for, which the script reports from /proc/net/netfilter/nfnetlink_queue.
+# Use netem for such a link.
+#
+# Tunables (env overridable):
+#   BENCH_CCS        congestion controllers, -G   (default "cubic bbr")
+#   BENCH_DELAYS     one-way delays, ms           (default "0 5 25 100")
+#   BENCH_JITTER     jitter, ms                   (default 0)
+#   BENCH_LOSS       loss per packet, %, each direction; whole numbers with
+#                    linkimpair, fractions too with netem    (default 0)
+#   BENCH_RATE       netem only: link rate, e.g. 20mbit      (default none)
+#   BENCH_LIMIT      netem only: its queue, packets; keep it above rate
+#                    times delay                             (default 1000)
+#   BENCH_IMPAIRER   linkimpair | netem           (default linkimpair)
+#   BENCH_WINDOW     quiccla -W count[:bytes]     (default: the CLA's own)
+#   MESSAGE_SIZE     bundle payload, bytes        (default 65536)
+#   TOTALBYTES       payload per row, bytes       (default 8000000)
+#   MAXBUNDLES       cap on bundles per row       (default 2000)
+#   STALL_SECS       end a row after this long without an arrival
+#                                                 (default 60)
+#   QUIC_PORT        UDP port of the duct         (default 4658)
+#   LINKIMPAIR       path of linkimpair  (default misc/linkimpair/linkimpair)
+#
+# Output: a table on stdout and results-impaired.csv
+# (cc,delay_ms,jitter_ms,loss_pct,rate,size_bytes,sent,received,seconds,
+#  mbps,bundles_per_s).
+#
+# Requires quiccla, bpdriver, bpcounter, openssl, unshare, and iptables and
+# linkimpair or tc.
+
+set -u
+
+HERE=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+
+# Into private namespaces first, unless this already is the inner run.
+if [ -z "${BENCH_INNER:-}" ]; then
+    if ! unshare --user --map-root-user --net --ipc true >/dev/null 2>&1
+    then
+        echo "ERROR: this script needs unprivileged user and network" \
+            "namespaces." >&2
+        exit 1
+    fi
+
+    export BENCH_INNER=1
+    # The inner shell expands $0 and $@ itself.
+    # shellcheck disable=SC2016
+    exec unshare --user --map-root-user --pid --fork --mount-proc --net \
+        --ipc --mount --propagation private -- \
+        sh -c 'mount -t tmpfs tmpfs /dev/shm && mount -t tmpfs tmpfs /tmp &&
+            ip link set lo up mtu 1500 && exec "$0" "$@"' \
+        "$HERE/bench-quic-impaired" "$@"
+fi
+
+cd "$HERE" || exit 1
+
+# A quiccla built in this tree comes first, else an installed one.
+[ -x "$HERE/../quiccla" ] && PATH="$HERE/..:$PATH"
+
+BENCH_CCS="${BENCH_CCS:-cubic bbr}"
+BENCH_DELAYS="${BENCH_DELAYS:-0 5 25 100}"
+BENCH_JITTER="${BENCH_JITTER:-0}"
+BENCH_LOSS="${BENCH_LOSS:-0}"
+BENCH_RATE="${BENCH_RATE:-}"
+BENCH_LIMIT="${BENCH_LIMIT:-1000}"
+BENCH_IMPAIRER="${BENCH_IMPAIRER:-linkimpair}"
+BENCH_WINDOW="${BENCH_WINDOW:-}"
+MESSAGE_SIZE="${MESSAGE_SIZE:-65536}"
+TOTALBYTES="${TOTALBYTES:-8000000}"
+MAXBUNDLES="${MAXBUNDLES:-2000}"
+STALL_SECS="${STALL_SECS:-60}"
+QUIC_PORT="${QUIC_PORT:-4658}"
+LIDIR="$HERE/../../../misc/linkimpair"
+LINKIMPAIR="${LINKIMPAIR:-$LIDIR/linkimpair}"
+
+DUCT="127.0.0.1:${QUIC_PORT}"
+CONFIGDIR="./config"
+RESULTS="$HERE/results-impaired.csv"
+
+# The induct's command is an SDR string of at most 255 characters; the CLA
+# runs in this directory, so the plain names are enough.
+CERT="server.pem"
+KEY="server.key"
+IMPAIR_PID=""
+
+tools="quiccla bpdriver bpcounter openssl ionadmin bpadmin"
+case "$BENCH_IMPAIRER" in
+netem) tools="$tools tc" ;;
+linkimpair)
+    tools="$tools iptables"
+    if [ ! -x "$LINKIMPAIR" ]; then
+        echo "ERROR: no linkimpair at $LINKIMPAIR; run make in" \
+            "misc/linkimpair, or set LINKIMPAIR or BENCH_IMPAIRER=netem." >&2
+        exit 1
+    fi
+    case "$BENCH_LOSS" in
+    *.*)
+        echo "ERROR: linkimpair takes whole-number loss; use" \
+            "BENCH_IMPAIRER=netem for $BENCH_LOSS%." >&2
+        exit 1
+        ;;
+    esac
+    ;;
+*)
+    echo "ERROR: unknown impairer '$BENCH_IMPAIRER'." >&2
+    exit 1
+    ;;
+esac
+for tool in $tools; do
+    if ! command -v "$tool" >/dev/null 2>&1; then
+        echo "ERROR: '$tool' not found in PATH." >&2
+        exit 1
+    fi
+done
+
+# Packets the kernel dropped because the queue was full, or because
+# linkimpair did not take them.
+queue_drops()
+{
+    awk '$1 == 1 { print $6 + $7; found = 1 }
+        END { if (!found) print 0 }' \
+        /proc/net/netfilter/nfnetlink_queue 2>/dev/null || echo 0
+}
+
+start_impair()
+{
+    case "$BENCH_IMPAIRER" in
+    netem)
+        _si_opts="delay ${1}ms"
+        [ "$BENCH_JITTER" != 0 ] && _si_opts="$_si_opts ${BENCH_JITTER}ms"
+        [ "$BENCH_LOSS" != 0 ] && _si_opts="$_si_opts loss ${BENCH_LOSS}%"
+        [ -n "$BENCH_RATE" ] && _si_opts="$_si_opts rate $BENCH_RATE"
+        _si_opts="$_si_opts limit $BENCH_LIMIT"
+        # shellcheck disable=SC2086
+        tc qdisc replace dev lo root netem $_si_opts
+        ;;
+    linkimpair)
+        "$LIDIR/impair-link" start "$QUIC_PORT" 1 >/dev/null || return 1
+        "$LINKIMPAIR" -q 1 -d "$1" -j "$BENCH_JITTER" -l "$BENCH_LOSS" -v \
+            > linkimpair.out 2>&1 &
+        IMPAIR_PID=$!
+        sleep 1
+        kill -0 "$IMPAIR_PID" 2>/dev/null
+        ;;
+    esac
+}
+
+stop_impair()
+{
+    tc qdisc del dev lo root >/dev/null 2>&1
+    if [ -n "$IMPAIR_PID" ]; then
+        kill "$IMPAIR_PID" 2>/dev/null
+        wait "$IMPAIR_PID" 2>/dev/null
+        IMPAIR_PID=""
+    fi
+
+    [ "$BENCH_IMPAIRER" = linkimpair ] &&
+        "$LIDIR/impair-link" stop "$QUIC_PORT" 1 >/dev/null 2>&1
+}
+
+cleanup_ion()
+{
+    # Ask the CLA to stop before insisting: SIGKILL on a daemon in the
+    # middle of a transfer can leave it holding the SDR.
+    pkill -INT -x bpdriver 2>/dev/null
+    pkill -INT -x bpcounter 2>/dev/null
+    pkill -TERM -x quiccla 2>/dev/null
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+        pgrep -x quiccla >/dev/null 2>&1 || break
+        sleep 1
+    done
+
+    pkill -9 -x bpdriver 2>/dev/null
+    pkill -9 -x bpcounter 2>/dev/null
+    pkill -9 -x quiccla 2>/dev/null
+    ionstop >/dev/null 2>&1
+    killm >/dev/null 2>&1
+}
+
+finish()
+{
+    stop_impair
+    cleanup_ion
+    rm -f "$CERT" "$KEY" counter.out linkimpair.out bpdriverAduFile
+    rm -f "${CONFIGDIR}/impaired_runtime.bprc" \
+        "${CONFIGDIR}/bench_runtime.ipnrc"
+}
+
+trap 'finish; exit 130' INT TERM
+
+start_node()
+{
+    _sn_cmd="quiccla -c $CERT -k $KEY -n -G $1"
+    [ -n "$BENCH_WINDOW" ] && _sn_cmd="$_sn_cmd -W $BENCH_WINDOW"
+    sed -e "s|DUCT|${DUCT}|g" -e "s|CLICMD|${_sn_cmd}|g" \
+        "${CONFIGDIR}/impaired.bprc" > "${CONFIGDIR}/impaired_runtime.bprc"
+    sed -e "s|QUICDUCT|${DUCT}|g" \
+        "${CONFIGDIR}/bench.ipnrc" > "${CONFIGDIR}/bench_runtime.ipnrc"
+
+    ionadmin "${CONFIGDIR}/bench.ionrc" >/dev/null 2>&1
+    sleep 1
+    bpadmin "${CONFIGDIR}/impaired_runtime.bprc" >/dev/null 2>&1
+
+    _sn_n=0
+    while [ "$_sn_n" -lt 15 ]; do
+        _sn_n=$((_sn_n + 1))
+        pgrep -x quiccla >/dev/null && break
+        sleep 1
+    done
+
+    if ! pgrep -x quiccla >/dev/null; then
+        echo "ERROR: quiccla did not start (-G $1)." >&2
+        grep -iE "quiccla|can't|error" ion.log 2>/dev/null | tail -10
+        finish
+        exit 1
+    fi
+
+    sleep 2
+}
+
+received_so_far()
+{
+    grep -oiE "bundles received: [0-9]+" counter.out 2>/dev/null \
+        | tail -1 | grep -oE "[0-9]+"
+}
+
+# measure <cc> <delay>: one row.
+measure()
+{
+    _m_count=$((TOTALBYTES / MESSAGE_SIZE))
+    [ "$_m_count" -lt 1 ] && _m_count=1
+    [ "$_m_count" -gt "$MAXBUNDLES" ] && _m_count="$MAXBUNDLES"
+
+    : > counter.out
+    bpcounter ipn:1.2 "$_m_count" > counter.out 2>&1 &
+    _m_cpid=$!
+    sleep 1
+    bpdriver "$_m_count" ipn:1.1 ipn:1.2 "-$MESSAGE_SIZE" >/dev/null 2>&1
+
+    _m_last=""
+    _m_stalled=0
+    while kill -0 "$_m_cpid" 2>/dev/null; do
+        sleep 1
+        _m_now="$(received_so_far)"
+        if [ "$_m_now" = "$_m_last" ]; then
+            _m_stalled=$((_m_stalled + 1))
+            [ "$_m_stalled" -ge "$STALL_SECS" ] && break
+        else
+            _m_stalled=0
+            _m_last="$_m_now"
+        fi
+    done
+
+    if kill -0 "$_m_cpid" 2>/dev/null; then
+        kill -INT "$_m_cpid" 2>/dev/null
+        sleep 2
+    fi
+
+    wait "$_m_cpid" 2>/dev/null
+    kill -9 "$_m_cpid" 2>/dev/null
+
+    _m_rcvd="$(received_so_far)"
+    [ -z "$_m_rcvd" ] && _m_rcvd=0
+    _m_mbps=$(grep -h "Throughput (Mbps)" counter.out 2>/dev/null \
+        | tail -1 | sed -E 's/.*Throughput \(Mbps\)[: ]+([0-9.]+).*/\1/')
+    _m_secs=$(grep -h "Time (seconds)" counter.out 2>/dev/null \
+        | tail -1 | sed -E 's/.*Time \(seconds\)[: ]+([0-9.]+).*/\1/')
+    [ -z "$_m_mbps" ] && _m_mbps="n/a"
+    [ -z "$_m_secs" ] && _m_secs="n/a"
+    _m_bps="n/a"
+    if [ "$_m_secs" != "n/a" ] && [ "$_m_secs" != "0.000" ] \
+            && [ "$_m_rcvd" -gt 0 ]; then
+        _m_bps=$(awk -v c="$_m_rcvd" -v s="$_m_secs" \
+            'BEGIN { printf "%.0f", c / s }')
+    fi
+
+    printf '%-6s %8s %6s %8s %8s %9s %8s %9s\n' "$1" "$2" "$BENCH_LOSS" \
+        "$_m_count" "$_m_rcvd" "$_m_secs" "$_m_mbps" "$_m_bps"
+    printf '%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s\n' "$1" "$2" "$BENCH_JITTER" \
+        "$BENCH_LOSS" "${BENCH_RATE:-none}" "$MESSAGE_SIZE" "$_m_count" \
+        "$_m_rcvd" "$_m_secs" "$_m_mbps" "$_m_bps" >> "$RESULTS"
+
+    if [ "$_m_rcvd" -lt "$_m_count" ]; then
+        echo "  note: -G $1 at ${2} ms delivered $_m_rcvd of $_m_count;" \
+            "the row was cut off after ${STALL_SECS} s without an" \
+            "arrival." >&2
+    fi
+}
+
+echo "QUICCL CLA impaired benchmark: congestion control [$BENCH_CCS]," \
+    "one-way delays [$BENCH_DELAYS] ms, jitter ${BENCH_JITTER} ms," \
+    "loss ${BENCH_LOSS}%, rate ${BENCH_RATE:-unlimited}, ${MESSAGE_SIZE}-byte" \
+    "bundles, impairer ${BENCH_IMPAIRER}"
+
+rm -f ion.log
+echo "cc,delay_ms,jitter_ms,loss_pct,rate,size_bytes,sent,received,\
+seconds,mbps,bundles_per_s" > "$RESULTS"
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
+    -keyout "$KEY" -out "$CERT" -days 1 -nodes -subj "/CN=localhost" \
+    >/dev/null 2>&1
+if [ ! -f "$CERT" ]; then
+    echo "ERROR: could not generate a certificate." >&2
+    exit 1
+fi
+
+printf '%-6s %8s %6s %8s %8s %9s %8s %9s\n' "cc" "delay ms" "loss %" \
+    "sent" "rcvd" "seconds" "Mbit/s" "bundles/s"
+
+for cc in $BENCH_CCS; do
+    for delay in $BENCH_DELAYS; do
+        # The impairment goes in first, so that the session's set-up
+        # crosses it too.  Each linkimpair binds the queue anew, which
+        # starts its counters from nought.
+        if ! start_impair "$delay"; then
+            echo "ERROR: could not impair the link ($BENCH_IMPAIRER)." >&2
+            finish
+            exit 1
+        fi
+
+        start_node "$cc"
+        measure "$cc" "$delay"
+        _drops=$(queue_drops)
+        cleanup_ion
+        stop_impair
+        if [ "$_drops" -gt 0 ]; then
+            echo "  note: the full NFQUEUE dropped $_drops packets: loss" \
+                "not asked for.  Use BENCH_IMPAIRER=netem." >&2
+        fi
+    done
+done
+
+echo "Results written to $RESULTS"
+trap - INT TERM
+finish

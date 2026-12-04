@@ -33,6 +33,8 @@ bench/config/*_runtime.*
 bench/bpacq.*
 bench/bpdriverAduFile
 bench/results-latency.csv
+bench/results-impaired.csv
+bench/linkimpair.out
 bench/ping.out
 bench/cold.out
 bench/counter.out

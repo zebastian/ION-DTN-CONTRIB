@@ -359,6 +359,8 @@ tests/fuzz/                  libFuzzer target for the codec, and its corpus
 bench/bench-quic             throughput benchmark
 bench/bench-quic-latency     round-trip latency: idle, new session, under
                              load, over a delayed link
+bench/bench-quic-impaired    throughput over a delayed, lossy link, per
+                             congestion controller (-G)
 ```
 
 ## Testing
@@ -505,6 +507,61 @@ Reading it:
   delayed ACK (see `CLA/tcpv4/README.md`, "Latency").
 
 `tests/latency-quic` (see "Testing") turns these figures into limits.
+
+### Over an impaired link
+
+On the loopback the round trip is nil, which hides what most separates
+convergence layers: whether they keep a link busy across the round trip,
+and how their congestion control copes with loss. `bench/bench-quic-impaired`
+drives `bpdriver` -> `quiccla` -> `bpcounter` at a fixed bundle size,
+sweeping one-way delay for each congestion controller (`-G`), with optional
+jitter and loss, as `bench-tcpv4-impaired` does for TCPCLv4. The impairment
+comes from `misc/linkimpair` behind an NFQUEUE on the duct's UDP port, or,
+with `BENCH_IMPAIRER=netem`, from netem, which also takes fractional loss, a
+link rate (`BENCH_RATE`) and a queue limit (`BENCH_LIMIT`, above rate times
+delay in packets). The script runs itself as root in private user and
+network namespaces, so neither needs privilege on the host, and gives the
+loopback there a 1500-octet MTU. Build linkimpair first (`make` in
+`misc/linkimpair`).
+
+The default run, linkimpair with no loss and no rate limit, 64 KiB bundles,
+8 MB a row, Mbit/s:
+
+| one-way delay | 0 | 5 ms | 25 ms | 100 ms |
+|---------------|--:|-----:|------:|-------:|
+| CUBIC | 405 | 120 | 25.4 | 6.4 |
+| BBR | 366 | 115 | 27.3 | 6.8 |
+
+Past a few milliseconds the default `-W 64:262144` sets the pace, not the
+congestion controller: 256 KiB a round trip is at most 42 Mbit/s over
+50 ms and 10.5 over 200 ms, and each row includes the session's set-up and
+the controller's start-up. Size `-W` to the bandwidth-delay product (see
+"Configuration").
+
+Congestion control under random loss, which on a radio link is mostly
+noise rather than congestion: netem, a 20 Mbit/s link with loss on every
+packet in both directions, `-W 1000:16777216`, 64 KiB bundles, Mbit/s:
+
+| loss | 40 ms RTT CUBIC | 40 ms RTT BBR | 600 ms RTT CUBIC | 600 ms RTT BBR |
+|-----:|----------------:|--------------:|-----------------:|---------------:|
+| 0 | 18.3 | 17.6 | 12.0 | 11.0 |
+| 1% | 9.7 | 17.6 | 8.1 | 11.0 |
+| 5% | 4.5 | 16.5 | 3.3 | 0.83 |
+
+Each row moved 16 MB (8 MB at 5%) over a fresh session, so the 600 ms rows
+include the set-up and the start-up, several round trips to find a 1.5 MB
+bandwidth-delay product: they understate what either sustains there. Over
+40 ms BBR shrugs the loss off, as TCP's does in `CLA/tcpv4/README.md`
+("Congestion control under random loss"), and CUBIC halves at 1%, though
+it keeps more than TCP's CUBIC did (9.7 against 4.4 Mbit/s; why was not
+looked into). At 600 ms
+and 5% ngtcp2's BBR fell to 0.83 Mbit/s, a quarter of CUBIC's, in the one
+run here; TCP's BBR kept 2.4 there. For a long, lossy link, measure both:
+
+    BENCH_IMPAIRER=netem BENCH_CCS="cubic bbr" BENCH_DELAYS=300 \
+        BENCH_LOSS=5 BENCH_RATE=20mbit BENCH_LIMIT=10000 \
+        TOTALBYTES=8000000 BENCH_WINDOW=1000:16777216 \
+        bench/bench-quic-impaired
 
 ## Observing traffic in Wireshark
 

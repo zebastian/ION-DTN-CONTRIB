@@ -46,7 +46,9 @@ its daemon should stall visibly rather than quietly report unimpaired numbers.
 `bench-tcpv4-impaired` (in `CLA/tcpv4/bench`) drives all of this for you: it
 installs its own rules - for a TCP port, where `impair-link` handles UDP -
 runs the daemon, sweeps `BENCH_DELAYS`, and tears everything down on every
-exit path.
+exit path.  `bench-quic-impaired` (in `CLA/quic/bench`) does the same for
+the QUIC CLA's UDP port with `impair-link` itself, as root in private user
+and network namespaces, so that it needs no privilege on the host.
 
 ## Caveats
 
