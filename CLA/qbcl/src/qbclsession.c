@@ -1241,6 +1241,32 @@ static QbclTxSlot *txNextData(QbclConn *qc, QbclTxSlot *cur)
 }
 
 /*
+ * Have ngtcp2 pace the packets a pass sent at ts: until the instant it
+ * sets from them, it writes no more than ACKs.  ngtcp2 before 0.14 sets
+ * it at the congestion window per smoothed RTT, and before the first
+ * RTT sample that is the 333 ms initial RTT: a 1200-octet Initial held
+ * the next packet back until some 22 ms after it, the client's Finished
+ * among them, so every new session waited that long on the loopback.
+ * ngtcp2 0.14 and later pace at the window per millisecond until they
+ * have a sample.  Here, until then, the instant is set from a time long
+ * past, so the handshake is not held back.
+ */
+
+static void pacePass(QbclConn *qc, ngtcp2_tstamp ts)
+{
+#if NGTCP2_VERSION_NUM < 0x000e00
+	ngtcp2_conn_stat cstat;
+
+	ngtcp2_conn_get_conn_stat(qc->conn, &cstat);
+	if (cstat.first_rtt_sample_ts == UINT64_MAX)
+	{
+		ts = 0;
+	}
+#endif
+	ngtcp2_conn_update_pkt_tx_time(qc->conn, ts);
+}
+
+/*
  * Write the packets ngtcp2 has for this connection, offering it the
  * octets of the bundles in flight, oldest first, until each bundle plus
  * FIN has been serialized - but at most one send quantum per pass, and
@@ -1416,7 +1442,7 @@ static int writeConn(QbclConn *qc)
 	 * expiry includes that instant, so the I/O loop wakes for it.
 	 */
 
-	ngtcp2_conn_update_pkt_tx_time(qc->conn, ts);
+	pacePass(qc, ts);
 	if (rc < 0)
 	{
 		failConn(qc);

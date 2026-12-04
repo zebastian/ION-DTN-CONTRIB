@@ -297,9 +297,15 @@ a node sends, so a link that needs `bbr` both ways needs it at both ends.
 Whatever the controller, packets are paced: each pass of the I/O loop
 writes at most ngtcp2's send quantum for a connection and then lets ngtcp2
 set when the next packet may leave, so a window's worth does not go out in
-one burst.  Stream credit stays one acquisition window, the buffer that
-receives it (see Bundle size), so pacing does not raise what a peer may
-send ahead.
+one burst.  Not before the first RTT sample, though: ngtcp2 before 0.14
+(0.12.1 here) paces at the window per smoothed RTT, which until then is the
+333 ms initial RTT, so the client's 1200-octet Initial held its Finished
+back some 20 ms and every new session paid it; built against such an
+ngtcp2, qbcla lets it pace only once it has a sample, as 0.14 and later
+pace at the window per millisecond until then.  A bundle that opens a
+session now takes about 2.6 ms on the loopback, where it took 23 ms.
+Stream credit stays one acquisition window, the buffer that receives it
+(see Bundle size), so pacing does not raise what a peer may send ahead.
 
 One node sending 600 64 KiB bundles to itself with `-W 64:4194304`, over
 netem on the loopback of a private network namespace, 25 ms each way and 1%
@@ -485,6 +491,7 @@ Unimpaired, the same node carries 431 64 KiB bundles a second.
 - `tests/latency-qbcl` (optional) - `bping` round trips across a loopback,
   with latency-tcpv4's limits on the median: warm (10 ms), beside 50 Mbit/s
   of bulk (15 ms), over netem's 25 ms each way (60 ms), and on a new
-  session each time with `-I 1` (40 ms).  Measured on a 24-thread desktop:
-  0.8, 0.7, 50.9 and 23 ms.  `LATENCY_SCALE` scales the limits; under
+  session each time with `-I 1` (15 ms, which fails the 23 ms a new
+  session once waited for ngtcp2's pacer).  Measured on a 24-thread
+  desktop: 0.8, 0.7, 50.9 and 2.6 ms.  `LATENCY_SCALE` scales the limits; under
   vgcheck it only measures.

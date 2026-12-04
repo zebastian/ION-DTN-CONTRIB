@@ -186,7 +186,8 @@ CUBIC and Reno read every lost packet as congestion; BBR paces at the
 bandwidth it measures, and so keeps far more of a link whose losses are noise
 rather than congestion.  It governs what this node sends, so a link that needs
 it both ways needs it at both ends.  Packets are paced at the controller's rate
-whichever is chosen.  The start-up message names it.
+whichever is chosen, once a first round trip has been measured, so that the
+handshake is not held back.  The start-up message names it.
 
 =item B<-I> I<seconds>
 

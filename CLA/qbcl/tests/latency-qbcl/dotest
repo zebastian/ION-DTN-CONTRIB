@@ -32,10 +32,12 @@
 #   warm, 8 KiB        10 ms         0.8 ms     (p90: limit 25 ms, 0.9 ms)
 #   loaded             15 ms         0.7 ms
 #   delayed            50 + 10 ms    50 + 0.9 ms
-#   cold               40 ms         23 ms
+#   cold               15 ms         2.6 ms
 #
-# A new session costs far more than a TCPCLv4 one (4.2 ms over TLS),
-# which leaves the cold limit less headroom here.
+# A new session costs a little more than a TCPCLv4 one (4.2 ms over
+# TLS).  It once cost 23 ms, while ngtcp2 0.12's pacer held the handshake
+# back on its 333 ms initial RTT (see README.md, "Congestion control and
+# pacing"); the cold limit fails that wait.
 #
 # LATENCY_SCALE multiplies every limit, for a slower machine.  A phase
 # over its limit is measured once more before it fails, so that one burst
@@ -369,7 +371,7 @@ if start_node ""; then
     fi
 fi
 
-start_node " -I 1" && guard "on a new session" 40 - measure_cold
+start_node " -I 1" && guard "on a new session" 15 - measure_cold
 
 echo "Cleaning up..."
 clear_netem
