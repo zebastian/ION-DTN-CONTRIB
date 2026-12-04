@@ -24,6 +24,13 @@ already-established session to the node, whether B<quiccla> accepted it or
 opened it, rather than opening a second one.  Bundles are carried as
 XFER_SEGMENT messages on the data streams (or, with B<-u>, as QUIC datagrams).
 
+A session B<quiccla> opens is for the node that the egress plan routes to
+that address.  If the peer's SESS_INIT names some other node, or no "ipn"
+node, B<quiccla> logs the address and both nodes, ends the session with a
+SESS_TERM ("Init failure"), and counts the dial as failed, so that it backs
+off before dialling that node again.  The node ID in SESS_INIT is the peer's
+own claim; the certificate does not vouch for it.
+
 A certificate (B<-c>) and private key (B<-k>) are required, since the node
 accepts connections.  The duct name format is I<host>[:I<port>]; an empty
 I<host> binds all interfaces.

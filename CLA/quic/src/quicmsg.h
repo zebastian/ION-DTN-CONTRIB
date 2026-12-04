@@ -58,9 +58,14 @@ extern "C" {
 #define QMSG_REJECT_UNSUPPORTED	   0x01
 #define QMSG_REJECT_UNEXPECTED	   0x02
 
-/* SESS_TERM message flags / reason codes (draft 4.10). */
+/* SESS_TERM message flags / reason codes (draft 4.10, Table 7). */
 #define QMSG_TERM_FLAG_REPLY	   0x01
 #define QMSG_TERM_UNKNOWN	   0x00
+#define QMSG_TERM_IDLE_TIMEOUT	   0x01
+#define QMSG_TERM_VERSION_MISMATCH 0x02
+#define QMSG_TERM_BUSY		   0x03
+#define QMSG_TERM_INIT_FAILURE	   0x04
+#define QMSG_TERM_RESOURCES	   0x05
 
 typedef struct
 {

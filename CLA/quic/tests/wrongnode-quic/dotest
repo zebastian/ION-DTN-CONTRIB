@@ -1,0 +1,192 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 Sebastian Jennen
+#
+# Wrong-node test for the QUIC CLA (quiccla).
+#
+# Node 1's egress plan routes node 2 to an address where node 3 answers.
+# A session quiccla opens is for the node the plan names; a peer whose
+# SESS_INIT names another node may have its session established (draft
+# 4.4.3), but only as one to that node, which the plan cannot use.  So
+# node 1 must:
+#
+#   1. log the address and both nodes, and end the session at once,
+#      which node 3 sees as a SESS_TERM for every session dialled;
+#   2. count the dial as failed, so that the dial backoff spaces out the
+#      next ones;
+#   3. have no session left established when it stops.
+#
+# Before this was so, every bundle dialled a session of its own, one to
+# five seconds apart, and keepalives held them all up.
+#
+# Node 1 sends a bundle a second for SEND_SECS seconds.  With the
+# backoff, a dial can come no sooner than 0, 1, 2, 4, 8, 16 and 32 s
+# after the first, so at most six fit in 28 s; without it, the sender's
+# own pause after a failure (1 s, then 2, 3, 4 and 5 s) lets eight in.
+#
+# Requires openssl plus the standard bp test tools.
+#
+
+# Tear ION down on every exit path, a skip or a failure included.
+trap 'killm f >/dev/null 2>&1' EXIT
+
+HERE=$PWD
+export ION_NODE_LIST_DIR="$HERE"
+
+PORT1="${QUIC_PORT:-4667}"	   # node 1's induct
+PORT3="${QUIC_PEER_PORT:-4668}"   # node 3's induct, node 1's plan for node 2
+SEND_SECS=28
+MAX_DIALS=6
+CONFIGDIR="./config"
+
+# Short path: ION caps an induct command at 255 characters.
+CERTDIR="${TMPDIR:-/tmp}/quiccla-wrongnode"
+CERT="$CERTDIR/c.pem"
+KEY="$CERTDIR/k.pem"
+
+echo "########################################"
+echo
+pwd | sed "s/\/.*\///" | xargs echo "NAME: "
+echo
+echo "PURPOSE: Testing that quiccla ends a session it opened whose peer"
+echo "         is not the node its plan names, and backs off redialling."
+echo
+echo "########################################"
+
+FAIL=0
+fail() { echo "FAILURE: $1"; FAIL=1; }
+pass() { echo "  PASS: $1"; }
+
+for t in quiccla openssl ionadmin bpadmin ipnadmin ionstop killm bpsource; do
+    if ! command -v "$t" >/dev/null 2>&1; then
+        echo "SKIP: '$t' not found."
+        exit 2
+    fi
+done
+
+echo "Killing old ION..."
+./cleanup
+sleep 1
+
+rm -rf "$CERTDIR"
+mkdir -p "$CERTDIR" || { echo "SKIP: cannot create $CERTDIR."; exit 2; }
+echo "Generating self-signed certificate..."
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
+    -keyout "$KEY" -out "$CERT" -days 1 -nodes -subj "/CN=localhost" \
+    >/dev/null 2>&1
+if [ ! -f "$CERT" ] || [ ! -f "$KEY" ]; then
+    echo "SKIP: could not generate a certificate."
+    exit 2
+fi
+
+# subst <template> <node>: a config template with this run's values.
+subst()
+{
+    sed -e "s|NODE|$2|g" -e "s|PORT1|${PORT1}|g" -e "s|PORT3|${PORT3}|g" \
+        -e "s|CERT|${CERT}|g" -e "s|KEY|${KEY}|g" "$1"
+}
+
+for n in 1 3; do
+    mkdir -p "node$n"
+    subst "${CONFIGDIR}/node.ionconfig" $n > "node$n/node.ionconfig"
+    subst "${CONFIGDIR}/node.ionrc" $n > "node$n/node.ionrc"
+    subst "${CONFIGDIR}/node$n.bprc" $n > "node$n/node.bprc"
+done
+subst "${CONFIGDIR}/node1.ipnrc" 1 > node1/node.ipnrc
+
+start_node()
+{
+    (
+        cd "node$1" || exit 1
+        ionadmin node.ionrc >/dev/null
+        ionadmin ../config/global.ionrc >/dev/null
+        bpadmin node.bprc >/dev/null
+        [ -f node.ipnrc ] && ipnadmin node.ipnrc >/dev/null
+    )
+}
+
+# await_node <n>: until node n's forwarder and QUIC daemon are running.
+await_node()
+{
+    _an_i=0
+    while [ "$_an_i" -lt 50 ]; do
+        _an_i=$((_an_i + 1))
+        if grep -q "ipnfw is running" "node$1/ion.log" 2>/dev/null &&
+                grep -q "quiccla is running" "node$1/ion.log"; then
+            return 0
+        fi
+
+        sleep 0.2
+    done
+
+    return 1
+}
+
+echo "Starting node 3, then node 1..."
+for n in 3 1; do
+    start_node $n
+    if ! await_node $n; then
+        echo "ERROR: node $n did not start."
+        tail -20 "node$n/ion.log" 2>/dev/null
+        ./cleanup
+        exit 1
+    fi
+done
+
+echo "Node 1 sends a bundle a second to ipn:2.1 for ${SEND_SECS} s..."
+end=$(($(date +%s) + SEND_SECS))
+i=0
+while [ "$(date +%s)" -lt "$end" ]; do
+    i=$((i + 1))
+    (cd node1 && bpsource ipn:2.1 "wrong node $i" -t600 >/dev/null 2>&1)
+    sleep 1
+done
+
+WRONG="127\.0\.0\.1:${PORT3} is node 3, not node 2, which the plan routes \
+there; ending the session\."
+wrong=$(grep -c "$WRONG" node1/ion.log)
+opened=$(grep -c "QUICCL session established" node1/ion.log)
+dials=$((wrong + opened))
+
+# --- 1: the session is ended, and the log says why ---------------------
+echo "1: a session to the wrong node is ended..."
+if [ "$wrong" -ge 1 ] && [ "$opened" -eq 0 ]; then
+    pass "node 1 named the address and both nodes, for all $dials dials."
+else
+    fail "of $dials dials, $wrong were found to reach node 3, not node 2."
+    grep "quic" node1/ion.log | sed 's/^/      | /'
+fi
+
+# Read node 3's count a second after node 1's, so that a SESS_TERM for
+# every dial node 1 has counted has had time to arrive.
+sleep 1
+terms=$(grep -c "received SESS_TERM" node3/ion.log)
+if [ "$dials" -ge 1 ] && [ "$terms" -ge "$dials" ]; then
+    pass "node 3 had a SESS_TERM for every session dialled ($terms)."
+else
+    fail "node 3 had $terms SESS_TERMs for $dials sessions dialled."
+fi
+
+# --- 2: dials are backed off -------------------------------------------
+echo "2: dials to the wrong node are backed off..."
+if [ "$dials" -le "$MAX_DIALS" ]; then
+    pass "$dials dials in ${SEND_SECS} s (at most ${MAX_DIALS})."
+else
+    fail "$dials dials in ${SEND_SECS} s; backed off, at most ${MAX_DIALS}."
+fi
+
+# --- 3: no session is left established ---------------------------------
+echo "3: no session left established when node 1 stops..."
+(cd node1 && ionstop >/dev/null 2>&1)
+left=$(grep -c "sending SESS_TERM" node1/ion.log)
+if [ "$left" -eq 0 ]; then
+    pass "node 1 stopped with no session established."
+else
+    fail "node 1 still had $left sessions established when it stopped."
+fi
+
+echo "Cleaning up..."
+./cleanup
+rm -rf "$CERTDIR"
+
+exit $FAIL

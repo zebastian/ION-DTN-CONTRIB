@@ -15,6 +15,9 @@ tests/*/*.err
 !tests/dissect-quic/sample.pcapng
 !tests/dissect-quic/sample.keys
 tests/*/bpdriverAduFile
+# two-node tests: each node's generated config and log, and ION's node list
+tests/*/node[0-9]/
+tests/*/ion_nodes
 bench/ion.log
 bench/results.csv
 bench/server.pem

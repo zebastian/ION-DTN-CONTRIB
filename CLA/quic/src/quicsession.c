@@ -87,6 +87,8 @@ typedef struct QuicConn
 	int			failed;
 	int			clientRole; /* 1 = we opened it (active). */
 	char			peerHost[QUIC_MAX_HOST_LEN]; /* opened to. */
+	int			peerPort;		     /* opened to. */
+	uvast			dialNode; /* node the egress plan dialled. */
 	uvast			peerNode; /* peer node nbr from SESS_INIT. */
 	int			sendBusy; /* a sender holds this conn. */
 
@@ -489,12 +491,63 @@ static void notePeerNode(QuicConn *qc, const QuicSessInit *peer)
 	}
 }
 
+static int sendSessTerm(QuicConn *qc, uint8_t reason, int reply);
+
+/*
+ * Log that the peer of a session this node opened is not the node the
+ * egress plan dialled: name both, and the address, since the cause is
+ * a plan that routes the node to an address some other node answers.
+ */
+
+static void noteWrongNode(const QuicConn *qc)
+{
+	char memo[QUIC_MAX_HOST_LEN + 192];
+	char peer[48];
+
+	if (qc->peerNode == 0)
+	{
+		istrcpy(peer, "no ipn node", sizeof(peer));
+	}
+	else
+	{
+		isprintf(peer, sizeof(peer), "node " UVAST_FIELDSPEC,
+				qc->peerNode);
+	}
+
+	isprintf(memo, sizeof(memo),
+			"[?] quic: %s:%d is %s, not node " UVAST_FIELDSPEC
+			", which the plan routes there; ending the session.",
+			qc->peerHost, qc->peerPort, peer, qc->dialNode);
+	writeMemo(memo);
+}
+
 static int handleSessInit(QuicConn *qc, const QuicSessInit *peer)
 {
 	QuicSession *s = qc->owner;
 
 	sessNegotiate(qc, peer);
 	notePeerNode(qc, peer);
+
+	/*
+	 * A session this node opened is for the node its egress plan
+	 * routes to that address.  A peer that is some other node, or
+	 * names no ipn node, may have its session established (draft
+	 * 4.4.3), but only as one to the node it names, which the plan
+	 * cannot use: the plan's next bundle would find no session to
+	 * its node and dial again, for another session of no more use,
+	 * each kept up by keepalives.  So end it, with "Init failure",
+	 * and let the dial count as failed, which backs off the next.
+	 */
+
+	if (qc->clientRole && qc->peerNode != qc->dialNode)
+	{
+		noteWrongNode(qc);
+		pthread_mutex_lock(&s->mutex);
+		qc->sessState = QSS_ENDING;
+		pthread_cond_broadcast(&s->cond);
+		pthread_mutex_unlock(&s->mutex);
+		return sendSessTerm(qc, QMSG_TERM_INIT_FAILURE, 0);
+	}
 
 	/*
 	 * The passive entity (the peer that accepted the connection)
@@ -2023,14 +2076,18 @@ fail:
 }
 
 /*
- * Open a connection to host:port and wait until its QUICCL session is
- * established and ready to carry bundles.  The connection is added to
- * the engine's list and driven by the I/O thread; while this function
- * waits, the connection is pinned (sendBusy) so the I/O thread will not
- * reap it.  Returns 0 on success, -1 on failure.
+ * Open a connection to host:port, where the egress plan says node
+ * nodeNbr is, and wait until its QUICCL session is established and
+ * ready to carry bundles.  The connection is added to the engine's list
+ * and driven by the I/O thread; while this function waits, the
+ * connection is pinned (sendBusy) so the I/O thread will not reap it.
+ * A peer that turns out to be another node ends the session
+ * (handleSessInit), which fails the dial.  Returns 0 on success, -1 on
+ * failure.
  */
 
-static int quicEngineConnect(QuicSession *s, const char *host, int port)
+static int quicEngineConnect(QuicSession *s, uvast nodeNbr, const char *host,
+		int port)
 {
 	QuicConn	       *qc;
 	struct addrinfo		hints;
@@ -2044,6 +2101,7 @@ static int quicEngineConnect(QuicSession *s, const char *host, int port)
 	ngtcp2_path_storage	ps;
 	ngtcp2_tstamp		until;
 	int			ready;
+	int			ended;
 
 	qc = newConn(s);
 	if (qc == NULL)
@@ -2071,6 +2129,8 @@ static int quicEngineConnect(QuicSession *s, const char *host, int port)
 	oK(getsockname(s->fd, (struct sockaddr *) &qc->local, &qc->localLen));
 
 	istrcpy(qc->peerHost, host, sizeof(qc->peerHost));
+	qc->peerPort = port;
+	qc->dialNode = nodeNbr;
 	if (setupTls(s, qc, 0) < 0)
 	{
 		putErrmsg("quiccla: TLS setup failed.", NULL);
@@ -2124,6 +2184,7 @@ static int quicEngineConnect(QuicSession *s, const char *host, int port)
 	until = quicNow() + (ngtcp2_tstamp) s->cfg.idleSec * NGTCP2_SECONDS;
 	pthread_mutex_lock(&s->mutex);
 	while (!qc->failed && !s->releasing && quicNow() < until &&
+			qc->sessState != QSS_ENDING &&
 			!(qc->sessState == QSS_ESTABLISHED &&
 					(s->cfg.unreliable ||
 							qc->dataStreamsOpen)))
@@ -2143,12 +2204,18 @@ static int quicEngineConnect(QuicSession *s, const char *host, int port)
 
 	ready = (qc->sessState == QSS_ESTABLISHED && !qc->failed &&
 			(s->cfg.unreliable || qc->dataStreamsOpen));
+	ended = (qc->sessState == QSS_ENDING);
 	qc->sendBusy = 0;
 	pthread_mutex_unlock(&s->mutex);
 
 	if (!ready)
 	{
-		if (!s->releasing)
+		/*
+		 * A session that ended while it was set up has had its
+		 * reason logged already, by whichever end ended it.
+		 */
+
+		if (!s->releasing && !ended)
 		{
 			putErrmsg("quiccla: QUICCL session did not establish.",
 					host);
@@ -3041,7 +3108,7 @@ int quicEngineSendTo(QuicSession *s, uvast nodeNbr, const char *host, int port,
 			return -1;
 		}
 
-		established = (quicEngineConnect(s, host, port) == 0);
+		established = (quicEngineConnect(s, nodeNbr, host, port) == 0);
 		noteDial(s, nodeNbr, established);
 		if (!established)
 		{

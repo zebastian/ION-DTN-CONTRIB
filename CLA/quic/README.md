@@ -58,6 +58,14 @@ whether `quiccla` accepted it or opened it.
   peer opens carries bundles as soon as it is up. Stopping `quiccla` cuts
   short both the wait for a handshake and that pause, since `bpStop` kills a
   convergence layer that hasn't ended 5 s after it was asked to.
+- **The node at the far end:** a session `quiccla` opens is for the node its
+  egress plan routes to that address. If the peer's `SESS_INIT` names another
+  node, or no `ipn` node, `quiccla` logs the address and both nodes, ends the
+  session with `SESS_TERM` ("Init failure"), and counts the dial as failed, so
+  the backoff above spaces out the next one. The draft (4.4.3) would let such
+  a session be established, but only as one to the node it names, which the
+  plan can't use: every bundle would dial a session of its own. The node ID
+  in `SESS_INIT` is the peer's own claim; the certificate doesn't vouch for it.
 
 ## Conformance to draft-caini-dtn-quiccl
 
@@ -72,6 +80,7 @@ whether `quiccla` accepted it or opened it.
 | Notified service (datagram + per-segment ACK) | **not implemented** |
 | Cross-bundle pipelining (multiple transfers in flight) | implemented (window of 64 transfers / 256 KiB per session by default, `-W`; on one stream at a time) |
 | Session / transfer extension items | accepted and skipped (none emitted) |
+| Peer node ID other than the one dialled (4.4.3) | session ended with `SESS_TERM` "Init failure" (the draft permits either) |
 
 ## TLS
 
@@ -139,6 +148,8 @@ doc/*.pod              man page sources
 tests/loopback-quic/         single-node reliable loopback (.optional)
 tests/loopback-quic-dgram/   single-node unreliable loopback (.optional)
 tests/interop-unibo-bp/      ION <-> Unibo-BP cross-project interop (.optional)
+tests/wrongnode-quic/        two nodes: a plan whose address reaches another
+                             node (.optional)
 tests/fuzz/                  libFuzzer target for the codec, and its corpus
 bench/bench-quic             throughput benchmark
 ```
@@ -163,6 +174,12 @@ bench/bench-quic             throughput benchmark
   (ION opens the connection), phase 2 with Unibo-BP as the active peer; each
   phase carries a bundle both ways over that one connection. SKIPs unless the
   `unibo-bp*` tools are on `PATH` (or `UNIBO_BP_BIN_DIR`).
+- `tests/wrongnode-quic` — two nodes: node 1's plan routes node 2 to an
+  address where node 3 answers, while node 1 sends a bundle a second for 28 s.
+  Each session node 1 opens must be ended at once, its log must name the
+  address and both nodes, the dials must back off (at most six in 28 s, where
+  the sender's own pause would allow eight), and no session may be left
+  established when node 1 stops.
 - `tests/dissect-quic` — captures a loopback session, decrypts it with the
   `SSLKEYLOGFILE` key log, and checks that the `quiccl-wireshark` dissector
   decodes the QUICCL messages. SKIPs without `tshark`, capture privilege, or
