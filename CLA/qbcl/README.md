@@ -188,3 +188,6 @@ Qubicle is rate, not delivery.
   `-n`), its induct bound to 0.0.0.0 while the plan names 127.0.0.1: the
   dialled peer's certificate must be checked against 127.0.0.1, the name
   dialled, and the bundle must arrive.
+- `tests/dial-qbcl` - node 1 routes node 2 to an address where nothing
+  answers: a dial there must wait out the idle timeout by the clock while
+  bulk traffic to node 1 keeps the I/O thread busy.

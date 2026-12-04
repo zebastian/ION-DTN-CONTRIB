@@ -1,0 +1,139 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 Sebastian Jennen
+#
+# Dial test for the Qubicle CLA (qbcla).
+#
+# Node 1 sends to itself over its own induct, and to node 2, whose plan
+# names an address where nothing answers, with an idle timeout of IDLE
+# seconds.  So every dial to node 2 waits for a handshake that never
+# completes, and that wait must last the idle timeout by the clock,
+# even while bulk traffic to node 1 keeps the I/O thread busy and wakes
+# the waiting sender many times a second.
+#
+# Requires openssl plus the standard bp test tools.
+#
+
+# Tear ION down on every exit path, a skip or a failure included.
+trap 'killm f >/dev/null 2>&1' EXIT
+
+PORT1="${QBCL_PORT:-4672}"
+PORT2="${QBCL_PEER_PORT:-4673}"
+IDLE=10
+CONFIGDIR="./config"
+
+# Short path: ION caps an induct command at 255 characters.
+CERTDIR="${TMPDIR:-/tmp}/qbcla-dial"
+CERT="$CERTDIR/c.pem"
+KEY="$CERTDIR/k.pem"
+
+echo "########################################"
+echo
+pwd | sed "s/\/.*\///" | xargs echo "NAME: "
+echo
+echo "PURPOSE: Testing the Qubicle CLA's wait for a dialled peer that"
+echo "         does not answer: it is kept by the clock."
+echo
+echo "########################################"
+
+FAIL=0
+fail() { echo "FAILURE: $1"; FAIL=1; }
+pass() { echo "  PASS: $1"; }
+
+for t in qbcla openssl bpsource bpdriver bpcounter; do
+    if ! command -v "$t" >/dev/null 2>&1; then
+        echo "SKIP: '$t' not found."
+        exit 2
+    fi
+done
+
+echo "Killing old ION..."
+./cleanup
+sleep 1
+
+rm -rf "$CERTDIR"
+mkdir -p "$CERTDIR" || { echo "SKIP: cannot create $CERTDIR."; exit 2; }
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
+    -keyout "$KEY" -out "$CERT" -days 1 -nodes -subj "/CN=localhost" \
+    -addext "subjectAltName=otherName:1.3.6.1.5.5.7.8.11;IA5:ipn:1.0" \
+    >/dev/null 2>&1
+if [ ! -f "$CERT" ] || [ ! -f "$KEY" ]; then
+    echo "SKIP: could not generate a certificate."
+    exit 2
+fi
+
+for f in bprc ipnrc; do
+    sed -e "s|PORT1|${PORT1}|g" -e "s|PORT2|${PORT2}|g" \
+        -e "s|CERT|${CERT}|g" -e "s|KEY|${KEY}|g" -e "s|IDLE|${IDLE}|g" \
+        "${CONFIGDIR}/dial.$f" > "${CONFIGDIR}/dial_runtime.$f"
+done
+
+echo "Starting ION..."
+ionadmin "${CONFIGDIR}/dial.ionrc" >/dev/null
+sleep 1
+bpadmin "${CONFIGDIR}/dial_runtime.bprc" >/dev/null
+
+i=0
+while [ "$i" -lt 50 ] && ! grep -q "qbcla is running" ion.log 2>/dev/null
+do
+    i=$((i + 1))
+    sleep 0.2
+done
+if ! pgrep -f "qbcla" >/dev/null; then
+    echo "ERROR: Qubicle CLA daemon did not start."
+    tail -30 ion.log 2>/dev/null
+    exit 1
+fi
+sleep 2
+
+# await_memo <pattern> <count> <seconds>: until ion.log holds count lines
+# matching pattern; prints the seconds waited, or nothing on a timeout.
+await_memo()
+{
+    _start=$(date +%s)
+    while [ "$(($(date +%s) - _start))" -le "$3" ]; do
+        if [ "$(grep -c "$1" ion.log)" -ge "$2" ]; then
+            echo "$(($(date +%s) - _start))"
+            return 0
+        fi
+
+        sleep 0.2
+    done
+}
+
+GAVEUP="handshake did not complete"
+
+# --- 1: the wait for a handshake is kept by the clock ------------------
+echo "1: a dial lasts the idle timeout (${IDLE} s) under load..."
+bpcounter ipn:1.2 1000000 > counter.out 2>&1 &
+CP=$!
+sleep 1
+before=$(grep -c "$GAVEUP" ion.log)
+bpsource ipn:2.1 "dial 1" >/dev/null 2>&1
+
+# The load starts once the dial is under way, so that the bundle for
+# node 2 is not queued behind it.
+sleep 1
+bpdriver 200000 ipn:1.1 ipn:1.2 -2000 >/dev/null 2>&1 &
+DP=$!
+waited=$(await_memo "$GAVEUP" $((before + 1)) $((IDLE + 10)))
+waited=${waited:+$((waited + 1))}
+kill $DP 2>/dev/null
+wait $DP 2>/dev/null
+if [ -n "$waited" ] && [ "$waited" -ge $((IDLE - 2)) ]; then
+    pass "the dial gave up after ${waited} s."
+elif [ -n "$waited" ]; then
+    fail "the dial gave up after ${waited} s, not the ${IDLE} s timeout."
+else
+    fail "the dial had not given up after $((IDLE + 10)) s."
+    grep -E "qbcl|handshake" ion.log | tail -8 | sed 's/^/      | /'
+fi
+sleep 3
+kill $CP 2>/dev/null
+wait $CP 2>/dev/null
+
+echo "Cleaning up..."
+./cleanup
+rm -rf "$CERTDIR"
+
+exit $FAIL

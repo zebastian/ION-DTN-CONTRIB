@@ -1,0 +1,12 @@
+# bprc for the Qubicle CLA dial test.  PORT1, PORT2, CERT and KEY are
+# substituted by dotest.  Nothing listens at PORT2.
+1
+a scheme ipn 'ipnfw' 'ipnadminep'
+a endpoint ipn:1.1 q
+a endpoint ipn:1.2 q
+a protocol qbcl 1400 100
+a induct  qbcl 127.0.0.1:PORT1 'qbcla -c CERT -k KEY -n -t IDLE'
+a outduct qbcl 127.0.0.1:PORT1 ''
+a outduct qbcl 127.0.0.1:PORT2 ''
+r 'ipnadmin config/dial_runtime.ipnrc'
+s

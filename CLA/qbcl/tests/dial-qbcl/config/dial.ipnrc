@@ -1,0 +1,4 @@
+# Node 1 reaches itself over its own induct, and node 2 at an address
+# where nothing answers.
+a plan 1 qbcl/127.0.0.1:PORT1
+a plan 2 qbcl/127.0.0.1:PORT2

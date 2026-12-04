@@ -1054,7 +1054,7 @@ static int qbclEngineConnect(QbclSession *s, uvast nodeNbr, const char *host,
 	ngtcp2_transport_params params;
 	ngtcp2_callbacks	callbacks;
 	ngtcp2_path_storage	ps;
-	int			deadline;
+	ngtcp2_tstamp		until;
 	int			ready;
 
 	qc = MTAKE(sizeof(QbclConn));
@@ -1141,9 +1141,15 @@ static int qbclEngineConnect(QbclSession *s, uvast nodeNbr, const char *host,
 	pthread_mutex_unlock(&s->mutex);
 	wakeIo(s);
 
-	deadline = s->cfg.idleSec * 1000;
+	/*
+	 * Wait up to the idle timeout for the handshake, by the clock: the
+	 * I/O thread broadcasts on the condition on every pass of its
+	 * loop, so a budget counted in wake-ups would run out early.
+	 */
+
+	until = qbclNow() + (ngtcp2_tstamp) s->cfg.idleSec * NGTCP2_SECONDS;
 	pthread_mutex_lock(&s->mutex);
-	while (!qc->failed && !qc->handshakeDone && deadline > 0)
+	while (!qc->failed && !qc->handshakeDone && qbclNow() < until)
 	{
 		struct timespec tw;
 
@@ -1156,10 +1162,20 @@ static int qbclEngineConnect(QbclSession *s, uvast nodeNbr, const char *host,
 		}
 
 		pthread_cond_timedwait(&s->cond, &s->mutex, &tw);
-		deadline -= 100;
 	}
 
 	ready = (qc->handshakeDone && !qc->failed);
+	if (!ready)
+	{
+		/*
+		 * A handshake that timed out is given up, so that the I/O
+		 * thread reaps the connection rather than leave it to be
+		 * found, still handshaking, by the next bundle.
+		 */
+
+		qc->failed = 1;
+	}
+
 	qc->sendBusy = 0;
 	pthread_mutex_unlock(&s->mutex);
 

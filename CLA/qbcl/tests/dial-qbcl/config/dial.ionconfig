@@ -1,0 +1,4 @@
+# ionconfig for the Qubicle CLA dial test.
+wmSize 50000000
+configFlags 1
+heapWords 2500000
