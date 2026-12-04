@@ -4133,32 +4133,11 @@ static void *engineIo(void *parm)
 		now = quicNow();
 		for (qc = firstConn(s); qc != NULL; qc = nextConn(s, qc))
 		{
-			ngtcp2_tstamp expiry;
-
-			if (qc->failed)
+			if (!qc->failed)
 			{
-				continue;
-			}
-
-			expiry = ngtcp2_conn_get_expiry(qc->conn);
-			if (expiry == UINT64_MAX)
-			{
-				continue;
-			}
-
-			if (expiry <= now)
-			{
-				timeoutMs = 0;
-			}
-			else
-			{
-				ngtcp2_tstamp d = (expiry - now) /
-						NGTCP2_MILLISECONDS;
-
-				if ((int) d < timeoutMs)
-				{
-					timeoutMs = (int) d;
-				}
+				timeoutMs = quicPollTimeoutMs(
+						ngtcp2_conn_get_expiry(qc->conn),
+						now, timeoutMs);
 			}
 		}
 

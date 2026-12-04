@@ -2,8 +2,8 @@
 // SPDX-FileCopyrightText: 2026 Sebastian Jennen
 
 /*
- * quiccla_test.c: unit tests for the command-line parsing of quiccla.h.
- * Built and run via `make check`.
+ * quiccla_test.c: unit tests for the command-line parsing of quiccla.h,
+ * and for the engine's poll timeout.  Built and run via `make check`.
  *
  * The parsers are inline in quiccla.h and call two ION functions,
  * istrcpy and putErrmsg; this file defines both, so the test runs
@@ -12,6 +12,7 @@
 
 #include <assert.h>
 #include <stddef.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 #include "platform.h"
@@ -403,6 +404,32 @@ static void test_own_node_id(void)
 	assert(ownIn("ipn:5", 7) == NULL);
 }
 
+/* The poll timeouts of timers due at expiry, seen at now (ns). */
+static void test_poll_timeout(void)
+{
+	/* A timer due now, or already past: no wait. */
+	assert(quicPollTimeoutMs(0, 0, 1000) == 0);
+	assert(quicPollTimeoutMs(5, 10, 1000) == 0);
+
+	/*
+	 * A timer due in under a millisecond, or part way into one: the
+	 * wait rounds up, or poll would return before the timer was due,
+	 * and again, until it was.
+	 */
+	assert(quicPollTimeoutMs(1, 0, 1000) == 1);
+	assert(quicPollTimeoutMs(300000, 0, 1000) == 1);
+	assert(quicPollTimeoutMs(1000000, 0, 1000) == 1);
+	assert(quicPollTimeoutMs(1000001, 0, 1000) == 2);
+	assert(quicPollTimeoutMs(25300000, 300000, 1000) == 25);
+	assert(quicPollTimeoutMs(25300001, 300000, 1000) == 26);
+
+	/* Never past the cap, nor for a timer that is not set. */
+	assert(quicPollTimeoutMs(3000000, 0, 2) == 2);
+	assert(quicPollTimeoutMs(5000000000ULL, 0, 1000) == 1000);
+	assert(quicPollTimeoutMs(UINT64_MAX, 0, 1000) == 1000);
+	assert(quicPollTimeoutMs(UINT64_MAX, 1, 1000) == 1000);
+}
+
 int main(void)
 {
 	test_policy_names();
@@ -411,6 +438,7 @@ int main(void)
 	test_duct_names();
 	test_plan_node_id();
 	test_own_node_id();
+	test_poll_timeout();
 	printf("quiccla_test: all tests passed\n");
 	return 0;
 }

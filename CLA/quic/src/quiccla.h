@@ -682,6 +682,27 @@ static inline int parseQuicArgs(int argc, char *argv[], QuicClaConfig *cfg)
 	return 0;
 }
 
+/*
+ * The timeout, in poll()'s whole milliseconds, that wakes the engine
+ * for a timer due at expiry, seen at now (both in nanoseconds, as
+ * ngtcp2 counts time), and no later than capMs: 0 for a timer already
+ * due.  The time to the timer is rounded up: rounded down, a timer due
+ * in under a millisecond would have poll return at once, and again, the
+ * engine spinning until the timer was due.
+ */
+static inline int quicPollTimeoutMs(uint64_t expiry, uint64_t now, int capMs)
+{
+	uint64_t ms;
+
+	if (expiry <= now)
+	{
+		return 0;
+	}
+
+	ms = (expiry - now) / 1000000 + ((expiry - now) % 1000000 != 0);
+	return ms < (uint64_t) capMs ? (int) ms : capMs;
+}
+
 #ifdef __cplusplus
 }
 #endif
