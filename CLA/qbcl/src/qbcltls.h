@@ -66,8 +66,9 @@ void *qbclTlsNativeHandle(QbclTlsConn *conn);
 
 /*
  * Copy the peer's DTN Node ID, taken from the BundleEID otherName of its
- * certificate (RFC 9174, section 4.4.2), into eid.  Returns 0 on success,
- * -1 when the peer sent no certificate or it carries no Node ID.
+ * certificate (RFC 9174, section 4.4.2), into eid, len octets, as the
+ * certificate spells it (qbclCertNodeId).  Returns 0 on success, -1 when
+ * the peer sent no certificate or it carries no Node ID that fits.
  */
 int qbclTlsPeerNodeId(QbclTlsConn *conn, char *eid, size_t len);
 

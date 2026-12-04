@@ -567,14 +567,12 @@ int qbclTlsPeerNodeId(QbclTlsConn *conn, char *eid, size_t len)
 
 	for (seq = 0; result < 0; seq++)
 	{
-		unsigned char	     san[512];
-		size_t		     sanLen = sizeof(san);
-		char		     oid[128];
-		size_t		     oidLen = sizeof(oid);
-		unsigned int	     critical;
-		const unsigned char *id;
-		int		     idLen;
-		int		     rc;
+		unsigned char san[512];
+		size_t	      sanLen = sizeof(san);
+		char	      oid[128];
+		size_t	      oidLen = sizeof(oid);
+		unsigned int  critical;
+		int	      rc;
 
 		rc = gnutls_x509_crt_get_subject_alt_name2(crt, seq, san,
 				&sanLen, &critical, NULL);
@@ -600,11 +598,8 @@ int qbclTlsPeerNodeId(QbclTlsConn *conn, char *eid, size_t len)
 		 * for forms it does not itself decode.
 		 */
 
-		idLen = qbclIa5String(san, sanLen, &id);
-		if (idLen > 0 && (size_t) idLen < len)
+		if (qbclCertNodeId(san, sanLen, eid, len) == 0)
 		{
-			memcpy(eid, id, idLen);
-			eid[idLen] = '\0';
 			result = 0;
 		}
 	}

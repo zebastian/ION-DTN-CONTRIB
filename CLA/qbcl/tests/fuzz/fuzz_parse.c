@@ -35,6 +35,21 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t len)
 		assert(id >= data && (size_t) n <= len && id + n <= data + len);
 	}
 
+	{
+		char certId[QBCL_MAX_NODEID_LEN];
+
+		if (qbclCertNodeId(data, len, certId, sizeof(certId)) == 0)
+		{
+			/* A URI, so no NUL shortened it: all of it was kept. */
+			assert(n > 0 && strlen(certId) == (size_t) n);
+			assert(memcmp(certId, id, (size_t) n) == 0);
+		}
+		else
+		{
+			assert(certId[0] == '\0');
+		}
+	}
+
 	text = malloc(len + 1);
 	if (text == NULL)
 	{
@@ -52,7 +67,29 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t len)
 		assert(text[0] != '[' || strchr(host, ':') != NULL);
 	}
 
-	(void) qbclNodeFromEid(text);
+	{
+		char nodeId[QBCL_MAX_NODEID_LEN];
+
+		if (qbclNodeIdOfEid(text, nodeId, sizeof(nodeId)) == 0)
+		{
+			assert(nodeId[0] != '\0' &&
+					strlen(nodeId) < sizeof(nodeId));
+		}
+		else
+		{
+			assert(nodeId[0] == '\0');
+		}
+
+		if (qbclPlanNodeId(text, nodeId, sizeof(nodeId)) == 0)
+		{
+			assert(nodeId[0] != '\0' &&
+					strlen(nodeId) < sizeof(nodeId));
+		}
+		else
+		{
+			assert(nodeId[0] == '\0');
+		}
+	}
 
 	{
 		uint64_t mru = 0;

@@ -77,19 +77,213 @@ static void test_duct_name(void)
 	assert(port == 7);
 }
 
-static void test_node_from_eid(void)
+/*
+ * The node ID of the node eid names, as qbclNodeIdOfEid gives it into a
+ * buffer of size octets; NULL when it gives none, in which case the
+ * buffer must have been left empty.
+ */
+static const char *nodeOf(const char *eid, size_t size)
 {
-	assert(qbclNodeFromEid("ipn:1.0") == 1);
-	assert(qbclNodeFromEid("ipn:42") == 42);
-	assert(qbclNodeFromEid("ipn:18446744073709551615.0") == UINT64_MAX);
+	static char nodeId[QBCL_MAX_NODEID_LEN];
 
-	assert(qbclNodeFromEid("ipn:18446744073709551616.0") == 0);
-	assert(qbclNodeFromEid("dtn://node/") == 0);
-	assert(qbclNodeFromEid("ipn:") == 0);
-	assert(qbclNodeFromEid("ipn:-1.0") == 0);
-	assert(qbclNodeFromEid("ipn: 1.0") == 0);
-	assert(qbclNodeFromEid("ipn:1x") == 0);
-	assert(qbclNodeFromEid(NULL) == 0);
+	assert(size <= sizeof(nodeId));
+	memset(nodeId, 'x', sizeof(nodeId));
+	if (qbclNodeIdOfEid(eid, nodeId, size) < 0)
+	{
+		assert(size == 0 || nodeId[0] == '\0');
+		return NULL;
+	}
+
+	assert(strlen(nodeId) < size);
+	return nodeId;
+}
+
+static int nodeIsIn(const char *eid, size_t size, const char *expected)
+{
+	const char *got = nodeOf(eid, size);
+
+	return got != NULL && strcmp(got, expected) == 0;
+}
+
+static int nodeIs(const char *eid, const char *expected)
+{
+	return nodeIsIn(eid, QBCL_MAX_NODEID_LEN, expected);
+}
+
+static void test_node_of_eid(void)
+{
+	char longEid[QBCL_MAX_NODEID_LEN + 16];
+
+	/* An ipn EID's node, whatever its service and spelling. */
+	assert(nodeIs("ipn:5.0", "ipn:5.0"));
+	assert(nodeIs("ipn:5.7", "ipn:5.0"));
+	assert(nodeIs("ipn:5", "ipn:5.0"));
+	assert(nodeIs("ipn:0.5.3", "ipn:5.0"));
+	assert(nodeIs("IPN:5.1", "ipn:5.0"));
+	assert(nodeIs("ipn:977000.5.0", "ipn:977000.5.0"));
+	assert(nodeIs("ipn:18446744073709551615.0", "ipn:18446744073709551615.0"));
+
+	/* A dtn EID's node name, and nothing after it. */
+	assert(nodeIs("dtn://node2/", "dtn://node2/"));
+	assert(nodeIs("dtn://node2/in", "dtn://node2/"));
+	assert(nodeIs("dtn://node2/~mc/x", "dtn://node2/"));
+	assert(nodeIs("dtn://node2", "dtn://node2/"));
+
+	/* Other schemes have no rule to apply, so are taken whole. */
+	assert(nodeIs("imc:3.1", "imc:3.1"));
+	assert(nodeIs("x-scheme:anything", "x-scheme:anything"));
+
+	/*
+	 * No node: nothing at all, a malformed ipn EID, dtn:none, a dtn
+	 * EID with no node name.
+	 */
+	assert(nodeOf(NULL, QBCL_MAX_NODEID_LEN) == NULL);
+	assert(nodeOf("", QBCL_MAX_NODEID_LEN) == NULL);
+	assert(nodeOf("ipn:", QBCL_MAX_NODEID_LEN) == NULL);
+	assert(nodeOf("ipn:5.x", QBCL_MAX_NODEID_LEN) == NULL);
+	assert(nodeOf("ipn:-1.0", QBCL_MAX_NODEID_LEN) == NULL);
+	assert(nodeOf("ipn: 1.0", QBCL_MAX_NODEID_LEN) == NULL);
+	assert(nodeOf("ipn:1.2.3.4", QBCL_MAX_NODEID_LEN) == NULL);
+	assert(nodeOf("ipn:18446744073709551616.0", QBCL_MAX_NODEID_LEN) == NULL);
+	assert(nodeOf("dtn:none", QBCL_MAX_NODEID_LEN) == NULL);
+	assert(nodeOf("dtn:", QBCL_MAX_NODEID_LEN) == NULL);
+	assert(nodeOf("dtn://", QBCL_MAX_NODEID_LEN) == NULL);
+	assert(nodeOf("dtn:///in", QBCL_MAX_NODEID_LEN) == NULL);
+
+	/* The node ID has to fit, with its NUL. */
+	assert(nodeOf("ipn:5.0", 0) == NULL);
+	assert(nodeOf("ipn:5.0", 7) == NULL);
+	assert(nodeIsIn("ipn:5.1", 8, "ipn:5.0"));
+	assert(nodeOf("dtn://node2/in", 12) == NULL);
+	assert(nodeIsIn("dtn://node2/in", 13, "dtn://node2/"));
+	assert(nodeOf("imc:3.1", 7) == NULL);
+	assert(nodeIsIn("imc:3.1", 8, "imc:3.1"));
+	memset(longEid, 'a', sizeof(longEid));
+	memcpy(longEid, "dtn://", 6);
+	longEid[sizeof(longEid) - 1] = '\0';
+	assert(nodeOf(longEid, QBCL_MAX_NODEID_LEN) == NULL);
+	memcpy(longEid, "x-scheme:", 9);
+	assert(nodeOf(longEid, QBCL_MAX_NODEID_LEN) == NULL);
+}
+
+/* The neighbour of an egress plan, as qbclPlanNodeId gives it. */
+static int planIs(const char *neighborEid, const char *expected)
+{
+	char nodeId[QBCL_MAX_NODEID_LEN];
+
+	memset(nodeId, 'x', sizeof(nodeId));
+	if (qbclPlanNodeId(neighborEid, nodeId, sizeof(nodeId)) < 0)
+	{
+		assert(nodeId[0] == '\0');
+		return expected == NULL;
+	}
+
+	return expected != NULL && strcmp(nodeId, expected) == 0;
+}
+
+static void test_plan_node_id(void)
+{
+	/* The neighbours ipnadmin, dtn2admin and bpadmin name. */
+	assert(planIs("ipn:2.0", "ipn:2.0"));
+	assert(planIs("ipn:2", "ipn:2.0"));
+	assert(planIs("dtn://node2/", "dtn://node2/"));
+	assert(planIs("x-scheme:peer", "x-scheme:peer"));
+
+	/* ION's wild cards stand for many nodes; no session is for them. */
+	assert(planIs("~", NULL));
+	assert(planIs("dtn://~", NULL));
+	assert(planIs("dtn://node-~", NULL));
+	assert(planIs("ipn:2~", NULL));
+
+	/* A '~' that does not end the EID is no wild card. */
+	assert(planIs("dtn://node2/~mc", "dtn://node2/"));
+
+	/* Nor is a plan for no node. */
+	assert(planIs(NULL, NULL));
+	assert(planIs("", NULL));
+	assert(planIs("dtn:none", NULL));
+	assert(planIs("ipn:x", NULL));
+}
+
+/*
+ * The node ID a certificate's otherName holds, as qbclCertNodeId gives
+ * it into a buffer of size octets from the DER given; NULL when it
+ * gives none, in which case the buffer must have been left empty.
+ */
+static const char *certIdIn(const unsigned char *der, size_t derLen, size_t size)
+{
+	static char nodeId[QBCL_MAX_NODEID_LEN];
+
+	assert(size > 0 && size <= sizeof(nodeId));
+	memset(nodeId, 'x', sizeof(nodeId));
+	if (qbclCertNodeId(der, derLen, nodeId, size) < 0)
+	{
+		assert(nodeId[0] == '\0');
+		return NULL;
+	}
+
+	assert(strlen(nodeId) < size);
+	return nodeId;
+}
+
+/* The same for an IA5String of the text given, which has no NUL. */
+static const char *certId(const char *text, size_t size)
+{
+	unsigned char der[2 + QBCL_MAX_NODEID_LEN + 8];
+	size_t	      len = strlen(text);
+
+	assert(len < 128 && len + 2 <= sizeof(der));
+	der[0] = 0x16;
+	der[1] = (unsigned char) len;
+	memcpy(der + 2, text, len);
+	return certIdIn(der, len + 2, size);
+}
+
+static void test_cert_node_id(void)
+{
+	static const unsigned char withNul[] = { 0x16, 0x0a, 'i', 'p', 'n', ':',
+		'2', '.', '0', 0x00, 'x', 'y' };
+	static const unsigned char wrongTag[] = { 0x0c, 0x07, 'i', 'p', 'n',
+		':', '2', '.', '0' };
+	static const unsigned char overrun[] = { 0x16, 0x08, 'i', 'p', 'n', ':',
+		'2', '.', '0' };
+	unsigned char		   longDer[2 + QBCL_MAX_NODEID_LEN];
+	const char		  *got;
+
+	/* A node ID in any scheme, as the certificate spells it. */
+	got = certId("ipn:2.0", QBCL_MAX_NODEID_LEN);
+	assert(got != NULL && strcmp(got, "ipn:2.0") == 0);
+	got = certId("ipn:0.2.0", QBCL_MAX_NODEID_LEN);
+	assert(got != NULL && strcmp(got, "ipn:0.2.0") == 0);
+	got = certId("dtn://node2/", QBCL_MAX_NODEID_LEN);
+	assert(got != NULL && strcmp(got, "dtn://node2/") == 0);
+
+	/*
+	 * Not a URI: a NUL would shorten ipn:2.0\0xy into node 2's ID, a
+	 * control character or a blank would reach the log.
+	 */
+	assert(certIdIn(withNul, sizeof(withNul), QBCL_MAX_NODEID_LEN) == NULL);
+	assert(certId("ipn:2.0\n", QBCL_MAX_NODEID_LEN) == NULL);
+	assert(certId("dtn://node 2/", QBCL_MAX_NODEID_LEN) == NULL);
+	assert(certId("node2", QBCL_MAX_NODEID_LEN) == NULL);
+	assert(certId("", QBCL_MAX_NODEID_LEN) == NULL);
+
+	/* Not an IA5String, or one past the end of the DER. */
+	assert(certIdIn(wrongTag, sizeof(wrongTag), QBCL_MAX_NODEID_LEN) == NULL);
+	assert(certIdIn(overrun, sizeof(overrun), QBCL_MAX_NODEID_LEN) == NULL);
+	assert(certIdIn(NULL, 0, QBCL_MAX_NODEID_LEN) == NULL);
+
+	/* It has to fit, with its NUL. */
+	assert(certId("ipn:2.0", 8) != NULL);
+	assert(certId("ipn:2.0", 7) == NULL);
+	memset(longDer, 'a', sizeof(longDer));
+	longDer[0] = 0x16;
+	longDer[1] = QBCL_MAX_NODEID_LEN - 1;
+	memcpy(longDer + 2, "dtn://", 6);
+	assert(certIdIn(longDer, 1 + QBCL_MAX_NODEID_LEN, QBCL_MAX_NODEID_LEN) !=
+			NULL);
+	longDer[1] = QBCL_MAX_NODEID_LEN;
+	assert(certIdIn(longDer, sizeof(longDer), QBCL_MAX_NODEID_LEN) == NULL);
 }
 
 static void test_parse_mru(void)
@@ -178,7 +372,9 @@ static void test_ia5_string(void)
 int main(void)
 {
 	test_duct_name();
-	test_node_from_eid();
+	test_node_of_eid();
+	test_plan_node_id();
+	test_cert_node_id();
 	test_parse_mru();
 	test_parse_window();
 	test_ia5_string();

@@ -75,10 +75,12 @@ QbclSession *qbclEngineStart(const QbclConfig *cfg, const QbclRxOps *rx,
 		QbclXmitFn done);
 
 /*
- * Send one bundle to node nodeNbr, which the egress plan places at
- * host:port.  Any live connection whose peer certificate identified it as
- * nodeNbr is used, whether this node opened it or accepted it; failing
- * that a connection to host:port is opened.  The bundle, len octets, is
+ * Send one bundle to the node nodeId names, a node ID in any scheme,
+ * which the egress plan places at host:port.  Any live connection whose
+ * peer certificate identified it as that node is used, whether this node
+ * opened it or accepted it; failing that a connection to host:port is
+ * opened, whose peer's certificate has to name that node.  The bundle,
+ * len octets, is
  * read with read(ctx) into the connection's transmit ring as the ring has
  * room, on a stream of its own.  The call returns once the last octet is
  * in the ring, without waiting for the peer to acknowledge them, so that
@@ -87,8 +89,8 @@ QbclSession *qbclEngineStart(const QbclConfig *cfg, const QbclRxOps *rx,
  * bundle was taken, whose outcome is then reported to done with bundle
  * as given; -1 when it was not, when the caller still owns it.
  */
-int qbclEngineSendTo(QbclSession *s, uvast nodeNbr, const char *host, int port,
-		Object bundle, uvast len, QbclReadFn read, void *ctx);
+int qbclEngineSendTo(QbclSession *s, const char *nodeId, const char *host,
+		int port, Object bundle, uvast len, QbclReadFn read, void *ctx);
 
 /*
  * Close every connection with QBCL_NO_ERROR, stop the I/O thread and

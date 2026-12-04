@@ -43,6 +43,14 @@ without; without B<-n>, a peer that names no node is refused too.  A peer that
 presents no certificate, or one carrying no Node ID, may deliver bundles to
 this node but cannot be sent any.
 
+A Node ID is of any scheme (RFC 9174 4.6), and is compared as B<tcpv4cla>
+compares them: C<ipn:5>, C<ipn:5.0> and C<ipn:0.5.0> are one node, anything
+else is compared literally.  B<qbcla> drains the "qbcl" outducts of every plan
+whose neighbour is one node, an ipn plan as well as a dtn plan, whose
+neighbour is a node ID C<dtn://>I<name>C</>, made with B<bpadmin> or
+B<dtn2admin>; the peer's certificate has to name that node.  ION's wild-card
+plans, whose neighbour ends in C<~>, name no one node and are left out.
+
 A peer's certificate verifies only if it also meets the certificate profile
 of RFC 9174 4.4.2, as 4.4.4.1 has it applied: its Extended Key Usage, if it
 has one, must name the TLS purpose of the peer's role (id-kp-serverAuth from

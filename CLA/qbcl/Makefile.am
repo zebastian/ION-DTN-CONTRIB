@@ -4,7 +4,13 @@
 # ION header that ION does not install; a copy is vendored under the top-level
 # include/ (see include/README).
 
-AM_CPPFLAGS = -I$(top_srcdir)/include $(ION_CFLAGS) $(QBCL_CFLAGS)
+# The node ID unit of the TCPCLv4 CLA (see below), by an absolute path:
+# the dependency files record it, and must still hold in a copy of this
+# directory (misc/analyze, misc/valgrind).
+TCPV4_SRC = $(abs_top_srcdir)/CLA/tcpv4/src
+
+AM_CPPFLAGS = -I$(top_srcdir)/include -I$(TCPV4_SRC) $(ION_CFLAGS) \
+	$(QBCL_CFLAGS)
 
 bin_PROGRAMS = qbcla
 
@@ -15,8 +21,18 @@ noinst_HEADERS = src/qbcla.h src/qbclparse.h src/qbclsession.h \
 # wolfSSL qbcltls_*.c can be swapped in here behind the same interface).
 QBCL_TLS_SOURCES = src/qbcltls_gnutls.c
 
+# Sessions are keyed on node IDs, compared as RFC 9174 has TCPCLv4
+# compare them.  The TCPCLv4 CLA's unit for that is free of any
+# dependency, and is compiled here from CLA/tcpv4/src rather than copied,
+# so that a fix to one is a fix to both; CLA/tcpv4's make check and make
+# fuzz test it, and so do this directory's.  vpath finds it there, and
+# its object stays in this directory.
+vpath tcpv4%.c $(TCPV4_SRC)
+TCPV4_SHARED_SOURCES = tcpv4nodeid.c
+
 qbcla_SOURCES = src/qbcla.c src/qbclparse.c src/qbclsession.c \
 	src/qbcludp.c $(QBCL_TLS_SOURCES)
+nodist_qbcla_SOURCES = $(TCPV4_SHARED_SOURCES)
 qbcla_LDADD = $(ION_LIBS) $(QBCL_LIBS) -lpthread
 
 # --- test peer --- #
@@ -32,12 +48,16 @@ tests_qbclpeer_LDADD = $(QBCL_LIBS)
 
 # --- unit tests (make check) --- #
 # qbclparse is dependency-free (no ION/ngtcp2), so the test overrides the
-# ION include path with the source dir only.
+# ION include path with the source dir and the TCPCLv4 node ID unit's
+# only.  It, and the fuzz replay below, link that unit's object as built
+# for qbcla: with flags of their own, automake would compile it again by
+# a rule that names the source as it is listed, which vpath cannot find.
 
 check_PROGRAMS = qbclparse_test
 TESTS = qbclparse_test
 qbclparse_test_SOURCES = tests/qbclparse_test.c src/qbclparse.c
-qbclparse_test_CPPFLAGS = -I$(srcdir)/src
+qbclparse_test_LDADD = tcpv4nodeid.$(OBJEXT)
+qbclparse_test_CPPFLAGS = -I$(srcdir)/src -I$(TCPV4_SRC)
 
 # --- fuzzing --- #
 # tests/fuzz/fuzz_parse.c is a libFuzzer entry point over src/qbclparse.c.
@@ -52,19 +72,21 @@ check_PROGRAMS += fuzz_parse_replay
 TESTS += fuzz_parse_replay
 fuzz_parse_replay_SOURCES = tests/fuzz/fuzz_replay.c \
 	tests/fuzz/fuzz_parse.c src/qbclparse.c
-fuzz_parse_replay_CPPFLAGS = -I$(srcdir)/src \
+fuzz_parse_replay_LDADD = tcpv4nodeid.$(OBJEXT)
+fuzz_parse_replay_CPPFLAGS = -I$(srcdir)/src -I$(TCPV4_SRC) \
 	-DFUZZ_CORPUS=\"$(FUZZ_DIR)/corpus/parse\"
 
 FUZZ_CC = clang
 FUZZ_TIME = 60
 FUZZ_JOBS = 4
 FUZZ_CFLAGS = -g -O1 -fsanitize=fuzzer,address,undefined \
-	-fno-sanitize-recover=undefined -I$(srcdir)/src
+	-fno-sanitize-recover=undefined -I$(srcdir)/src -I$(TCPV4_SRC)
 
 fuzz:
 	$(MKDIR_P) fuzz-bin fuzz-corpus/parse fuzz-artifacts
 	$(FUZZ_CC) $(FUZZ_CFLAGS) $(FUZZ_DIR)/fuzz_parse.c \
-		$(srcdir)/src/qbclparse.c -o fuzz-bin/fuzz_parse
+		$(srcdir)/src/qbclparse.c $(TCPV4_SRC)/tcpv4nodeid.c \
+		-o fuzz-bin/fuzz_parse
 	@echo "fuzzing parse for $(FUZZ_TIME) s..."
 	@fuzz-bin/fuzz_parse fuzz-corpus/parse $(FUZZ_DIR)/corpus/parse \
 		-max_total_time=$(FUZZ_TIME) -fork=$(FUZZ_JOBS) \

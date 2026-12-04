@@ -9,7 +9,9 @@
  *
  * This unit is deliberately free of any dependency on
  * ION, on a TLS library, or on the rest of the CLA, so
- * that it can be unit tested and fuzzed on its own.
+ * that it can be unit tested and fuzzed on its own.  It
+ * compares node IDs with the TCPCLv4 CLA's node ID unit
+ * (tcpv4nodeid.c), which is as free of them.
  */
 
 #ifndef QBCLPARSE_H
@@ -34,11 +36,50 @@ int qbclParseDuctName(const char *ductName, char *host, size_t hostCap,
 		int *port);
 
 /*
- * The node number of an "ipn:<node>[.<service>]" node ID; 0 when the
- * EID names no ipn node (a dtn-scheme peer, say, which cannot be
- * matched to an ipn egress plan) or is malformed.
+ * Sessions, dials and senders are keyed on node IDs, in any scheme
+ * (RFC 9174 4.6), each held in this many octets: room for any EID that
+ * ION can name a plan's neighbour by (MAX_EID_LEN, 80) and for any ipn
+ * node ID, whose three numbers are 20 digits at most.  A certificate
+ * whose node ID is longer names none.  Two node IDs are compared with
+ * the TCPCLv4 CLA's tcpv4NodeIdMatches: "ipn:5", "ipn:5.0" and
+ * "ipn:0.5.0" name one node, and anything else is compared literally.
  */
-uint64_t qbclNodeFromEid(const char *eid);
+#define QBCL_MAX_NODEID_LEN 128
+
+/*
+ * The node ID of the node an EID names, into nodeId, which holds size
+ * octets: for an ipn EID "ipn:N.0" ("ipn:A.N.0" with an allocator other
+ * than the default), its service being no part of the node; for a dtn
+ * EID "dtn://name/", the EID up to its node name (RFC 9171 4.2.5.1.1);
+ * any other EID as it is, there being no rule to apply.  Returns 0, or
+ * -1, nodeId left empty, when the EID names no node - none at all, an
+ * ipn EID that does not parse, dtn:none, a dtn EID with no node name -
+ * or its node ID does not fit.
+ */
+int qbclNodeIdOfEid(const char *eid, char *nodeId, size_t size);
+
+/*
+ * The node ID of the neighbour an egress plan names, into nodeId, which
+ * holds size octets: a plan's neighbour EID is a node ID in whatever
+ * scheme, "ipn:2.0" from ipnadmin or bpadmin, "dtn://name/" from
+ * dtn2admin or bpadmin, and is reduced as qbclNodeIdOfEid reduces an
+ * EID.  Returns -1, nodeId left empty, for a plan whose neighbour is no
+ * one node: one of ION's wild cards, which end in '~' and stand for
+ * every node whose ID they begin, or an EID that names no node.
+ */
+int qbclPlanNodeId(const char *neighborEid, char *nodeId, size_t size);
+
+/*
+ * The node ID a certificate's BundleEID otherName (RFC 9174 4.4.2.1)
+ * holds, given the raw DER of the otherName's value, into nodeId, which
+ * holds size octets.  It is kept as the certificate spells it, so long
+ * as it is a URI (RFC 9174 4.6): a NUL, which would shorten it into
+ * another node's ID, or a control character, which would reach the
+ * log, makes it none.  Returns 0, or -1, nodeId left empty, when der
+ * holds no such node ID or it does not fit.
+ */
+int qbclCertNodeId(const unsigned char *der, size_t derLen, char *nodeId,
+		size_t size);
 
 /* The smallest acquisition window -M accepts (octets). */
 #define QBCL_MIN_WINDOW 1024

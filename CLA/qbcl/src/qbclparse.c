@@ -9,8 +9,11 @@
 #include "qbclparse.h"
 #include <errno.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
+#include "tcpv4nodeid.h"
 
 int qbclParseDuctName(const char *ductName, char *host, size_t hostCap, int *port)
 {
@@ -211,33 +214,6 @@ int qbclParseWindow(const char *arg, int *count, int *bytes)
 	return 0;
 }
 
-uint64_t qbclNodeFromEid(const char *eid)
-{
-	const char	  *digits;
-	char		  *end;
-	unsigned long long node;
-
-	if (eid == NULL || strncmp(eid, "ipn:", 4) != 0)
-	{
-		return 0;
-	}
-
-	digits = eid + 4;
-	if (*digits < '0' || *digits > '9')
-	{
-		return 0; /* strtoull would take a sign or blanks. */
-	}
-
-	errno = 0;
-	node = strtoull(digits, &end, 10);
-	if (errno != 0 || (*end != '\0' && *end != '.'))
-	{
-		return 0;
-	}
-
-	return (uint64_t) node;
-}
-
 int qbclIa5String(const unsigned char *der, size_t derLen,
 		const unsigned char **out)
 {
@@ -280,4 +256,116 @@ int qbclIa5String(const unsigned char *der, size_t derLen,
 
 	*out = der + hdr;
 	return (int) len;
+}
+
+int qbclNodeIdOfEid(const char *eid, char *nodeId, size_t size)
+{
+	uint64_t allocator;
+	uint64_t node;
+	size_t	 nameLen;
+	int	 n;
+
+	if (nodeId == NULL || size == 0)
+	{
+		return -1;
+	}
+
+	nodeId[0] = '\0';
+	if (eid == NULL || eid[0] == '\0')
+	{
+		return -1;
+	}
+
+	if (tcpv4NodeIdIpn(eid, &allocator, &node))
+	{
+		if (allocator == 0)
+		{
+			n = snprintf(nodeId, size, "ipn:%llu.0",
+					(unsigned long long) node);
+		}
+		else
+		{
+			n = snprintf(nodeId, size, "ipn:%llu.%llu.0",
+					(unsigned long long) allocator,
+					(unsigned long long) node);
+		}
+	}
+	else if (strncasecmp(eid, "ipn:", 4) == 0)
+	{
+		return -1; /* Not a well-formed ipn EID. */
+	}
+	else if (strncmp(eid, "dtn:", 4) == 0)
+	{
+		if (strncmp(eid + 4, "//", 2) != 0)
+		{
+			return -1; /* dtn:none, or no node name. */
+		}
+
+		nameLen = strcspn(eid + 6, "/");
+		if (nameLen == 0 || nameLen >= size)
+		{
+			return -1;
+		}
+
+		n = snprintf(nodeId, size, "dtn://%.*s/", (int) nameLen, eid + 6);
+	}
+	else
+	{
+		n = snprintf(nodeId, size, "%s", eid);
+	}
+
+	if (n < 0 || (size_t) n >= size)
+	{
+		nodeId[0] = '\0';
+		return -1;
+	}
+
+	return 0;
+}
+
+int qbclPlanNodeId(const char *neighborEid, char *nodeId, size_t size)
+{
+	size_t len;
+
+	if (nodeId != NULL && size > 0)
+	{
+		nodeId[0] = '\0';
+	}
+
+	if (neighborEid == NULL)
+	{
+		return -1;
+	}
+
+	len = strlen(neighborEid);
+	if (len > 0 && neighborEid[len - 1] == '~')
+	{
+		return -1; /* A wild card, for many nodes. */
+	}
+
+	return qbclNodeIdOfEid(neighborEid, nodeId, size);
+}
+
+int qbclCertNodeId(const unsigned char *der, size_t derLen, char *nodeId,
+		size_t size)
+{
+	const unsigned char *id;
+	int		     idLen;
+
+	if (nodeId == NULL || size == 0)
+	{
+		return -1;
+	}
+
+	nodeId[0] = '\0';
+	idLen = qbclIa5String(der, derLen, &id);
+	if (idLen <= 0 || (size_t) idLen >= size ||
+			!tcpv4NodeIdIsWellFormed(id, (size_t) idLen))
+	{
+		return -1;
+	}
+
+	memcpy(nodeId, id, (size_t) idLen);
+	nodeId[idLen] = '\0';
+	return 0;
 }

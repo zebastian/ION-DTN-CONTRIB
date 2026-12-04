@@ -33,7 +33,7 @@ side by side on different ports.
 | Transfer complete once the whole stream is acknowledged | implemented |
 | Stream credit returned as each bundle's stream ends | implemented |
 | Bidirectional streams | none opened, none admitted (`initial_max_streams_bidi` 0) |
-| Peer Node ID from the certificate's BundleEID otherName (6.1) | implemented |
+| Peer Node ID from the certificate's BundleEID otherName (6.1) | implemented, in any scheme (RFC 9174 4.6): sessions are keyed on node IDs, compared as tcpv4cla compares them (`ipn:5`, `ipn:5.0` and `ipn:0.5.0` are one node, anything else is compared literally); ipn and dtn plans are both routed.  A node ID that is not a URI names no node |
 | Authenticating that Node ID (the draft leaves it to TLS) | `-E require` (the default): bundles go to a node only over a session whose certificate verifies; `prefer`: a dialled peer whose certificate does not verify is sent to all the same; `none` (`-n`): the Node ID as the certificate claims it.  A session accepted from a peer whose certificate does not verify only receives |
 | Certificate profile (RFC 9174 4.4.2) and revocation | checked as tcpv4cla does: an extended key usage must name the peer's TLS purpose, id-kp-bundleSecurity or anyExtendedKeyUsage, a key usage must allow digitalSignature; `-B` sets whether id-kp-bundleSecurity is required (default `prefer`: its absence is logged); `-R` checks revocation lists.  A certificate that fails does not authenticate its peer |
 | Dialled peer that authenticates as another node | closed with `QBCL_NO_ERROR`, the dial counted as failed (with `-n` too) |
@@ -91,6 +91,20 @@ and in `ipnrc`, route the neighbour over that outduct:
 a plan 2 qbcl/peerhost:4570
 ```
 
+A node of the dtn scheme, whose certificate names it `dtn://peer/`, is
+routed by a dtn plan, which bpadmin makes as
+
+```
+a scheme dtn 'dtn2fw' 'dtn2adminep'
+a plan dtn://peer/
+a planduct dtn://peer/ qbcl peerhost:4570
+```
+
+and dtn2admin as `a plan peer x qbcl/peerhost:4570`.  The plan's neighbour
+is the node ID the peer's certificate has to name.  ION's wild-card plans,
+whose neighbour ends in `~`, stand for many nodes and name none, so their
+outducts are not drained for them.
+
 Duct names are `host[:port]`; the port defaults to 4570.  The draft requests no
 port from IANA, so 4570 is this implementation's choice - set it explicitly if
 you care.  An IPv6 address goes in brackets, `[::1]:4570`, as in a URI; out
@@ -146,6 +160,22 @@ nodes.  Without `-n`, a peer whose certificate names no node is refused too.
 A peer that offers no
 certificate, or one carrying no Node ID, can still deliver bundles to this node
 but cannot be sent any over the connection it opened.
+
+**Node IDs in any scheme.**  A node ID is a URI of any scheme (RFC 9174
+4.6), and sessions, dials and senders are keyed on node IDs, held in 128
+octets and compared as tcpv4cla compares them: `ipn:5`, `ipn:5.0` and
+`ipn:0.5.0` are one node, and anything else is compared literally, so a
+dtn node ID is `dtn://name/`, as a plan names it, not `dtn://name/in` or
+`dtn://name`.  Every plan whose neighbour is one node counts, an ipn plan,
+which ipnfw routes by, as well as a dtn plan, which dtn2fw routes by; the
+proximate node of a bundle in an outduct no plan cites is a node ID in
+the same way, and an anonymous bundle's destination is reduced to its
+node's, a dtn EID to `dtn://name/`.  A certificate's node ID is kept as
+it spells it, but one that is not a URI, such as one with a NUL in it,
+which would shorten it into another node's ID, names no node.  The log
+names an ipn node by its number, as before, and any other by its node ID.
+The comparison is the TCPCLv4 CLA's own (`CLA/tcpv4/src/tcpv4nodeid.c`),
+compiled here rather than copied.
 
 **Authenticating the node.**  A certificate that names a node proves nothing
 unless it verifies: anyone can make one that claims `ipn:2.0`.  So `-E`
@@ -381,6 +411,7 @@ ION's congestion reaches it as QUIC backpressure on that stream.
 | `src/qbcltls_gnutls.c` | the GnuTLS backend behind `qbcltls.h`, and the certificate's Node ID |
 | `src/qbcludp.c` | UDP GSO/GRO batching (shared design with `CLA/quic`) |
 | `src/qbclparse.c` | dependency-free parsing of duct names, node IDs and the DER around them |
+| `../tcpv4/src/tcpv4nodeid.c` | node ID comparison, the TCPCLv4 CLA's, compiled here |
 | `tests/qbclpeer.c` | a QUIC peer for the tests: holds sessions open, or stops handshakes half way |
 
 ## Benchmarking
@@ -502,6 +533,13 @@ Unimpaired, the same node carries 431 64 KiB bundles a second.
   30 streamed bundles must arrive, over a session qbcla dialled for
   `ipn:1.0`, and no bundle may name no node.  A case whose daemons are not
   there is skipped.
+- `tests/dtnnode-qbcl` - two nodes, node 2's certificate naming it
+  `dtn://node2/`, under the default `-E require`: a dtn plan for it made
+  with bpadmin, and then one made with dtn2admin, must carry node 1's
+  bundle for `dtn://node2/in` over a session to a peer node 1 logs as
+  `dtn://node2/`, authenticated; a plan for `dtn://node3/` naming node 2's
+  address must be refused as the wrong node, naming both.  Before, node
+  1's bundle stayed queued.
 - `tests/idle-qbcl` - one node and `tests/qbclpeer`: with `-I 3`, a session
   that carries nothing must be closed with `QBCL_NO_ERROR`, reason `idle`;
   a bundle a second for 8 s must all go over the one session the node

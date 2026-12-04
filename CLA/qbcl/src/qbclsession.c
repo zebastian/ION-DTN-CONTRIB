@@ -38,6 +38,7 @@
 #include "qbclparse.h"
 #include "qbcltls.h"
 #include "qbcludp.h"
+#include "tcpv4nodeid.h"
 
 /*
  * ngtcp2 1.0 renamed the connection close error ngtcp2_ccerr, and the
@@ -172,16 +173,18 @@ typedef struct QbclConn
 	 * That is what lets a connection this node accepted be matched to
 	 * the egress plan for the node at the far end, and so be used to
 	 * send as well as to receive.  A peer that offers no certificate,
-	 * or one with no Node ID in it, leaves peerNode 0: such a
+	 * or one with no Node ID in it, leaves peerEid empty: such a
 	 * connection can only receive.  An outbound connection is matched
 	 * by node id too, and failing that by the endpoint it was opened
-	 * to (expectNode is the node the plan says lives there).
+	 * to (expectNode is the node the plan says lives there).  Both are
+	 * node IDs in any scheme (RFC 9174 4.6), peerEid as the certificate
+	 * spells it, compared as tcpv4NodeIdMatches compares them; "" is
+	 * none.
 	 */
-	char  peerHost[QBCL_MAX_HOST_LEN];
-	int   peerPort;
-	uvast peerNode;
-	uvast expectNode;
-	char  peerEid[QBCL_MAX_EID_LEN];
+	char peerHost[QBCL_MAX_HOST_LEN];
+	int  peerPort;
+	char peerEid[QBCL_MAX_NODEID_LEN];
+	char expectNode[QBCL_MAX_NODEID_LEN];
 
 	/*
 	 * Whether the peer's certificate verified (-E require and prefer),
@@ -244,7 +247,7 @@ typedef struct QbclConn
 typedef struct QbclDial
 {
 	struct QbclDial *next;
-	uvast		 nodeNbr;
+	char		 nodeId[QBCL_MAX_NODEID_LEN];
 	int		 interval;  /* Current backoff, seconds. */
 	time_t		 notBefore; /* No dial before (monotonic s). */
 } QbclDial;
@@ -290,7 +293,7 @@ struct QbclSession
  * One I/O thread drives every connection, while sender threads claim
  * connections, publish the ones they dial and wait on them.  So every
  * read and write of the connection list, and of the fields a sender
- * reads (failed, handshakeDone, peerNode, sendBusy and the transmit
+ * reads (failed, handshakeDone, peerEid, sendBusy and the transmit
  * state), is made under s->mutex - by the I/O thread too, when it
  * writes them; it alone writes most of them, so its own reads need no
  * lock.  The work a walk does on a connection is not made under the
@@ -800,15 +803,58 @@ static void connAddress(QbclConn *qc, char *buf, int len)
 	}
 }
 
+/*
+ * A node ID as the log names it, into buf of size octets: an ipn node
+ * of the default allocator by its number, as the log always has ("node
+ * 2"), any other node ID as it is ("node dtn://node2/"), and none as
+ * "unnamed".  Returns buf.
+ */
+
+static const char *nodeName(const char *nodeId, char *buf, size_t size)
+{
+	uint64_t allocator;
+	uint64_t node;
+
+	if (nodeId == NULL || nodeId[0] == '\0')
+	{
+		istrcpy(buf, "unnamed", size);
+	}
+	else if (tcpv4NodeIdIpn(nodeId, &allocator, &node) && allocator == 0)
+	{
+		isprintf(buf, size, "%llu", (unsigned long long) node);
+	}
+	else
+	{
+		istrcpy(buf, nodeId, size);
+	}
+
+	return buf;
+}
+
+/*
+ * The node a connection is with, as the log names it, into buf: the one
+ * its peer's certificate names, else the one the plan expected there.
+ * Called on the I/O thread, which alone writes either.
+ */
+
+static const char *connNodeName(const QbclConn *qc, char *buf, size_t size)
+{
+	return nodeName(qc->peerEid[0] != '\0' ? qc->peerEid : qc->expectNode,
+			buf, size);
+}
+
 static int handshakeDoneCb(ngtcp2_conn *conn, void *user_data)
 {
 	QbclConn    *qc = user_data;
 	QbclSession *s = qc->owner;
-	char	     memoBuf[400];
+	char	     memoBuf[QBCL_MAX_HOST_LEN + 2 * QBCL_MAX_NODEID_LEN + 160];
+	char	     peerEid[QBCL_MAX_NODEID_LEN];
+	char	     peerName[QBCL_MAX_NODEID_LEN];
+	char	     expectName[QBCL_MAX_NODEID_LEN];
 
 	(void) conn;
 
-	if (qbclTlsPeerNodeId(qc->tls, qc->peerEid, sizeof(qc->peerEid)) == 0)
+	if (qbclTlsPeerNodeId(qc->tls, peerEid, sizeof(peerEid)) == 0)
 	{
 		int  verified = 0;
 		char where[QBCL_MAX_HOST_LEN + 8];
@@ -818,8 +864,10 @@ static int handshakeDoneCb(ngtcp2_conn *conn, void *user_data)
 			verified = qbclTlsPeerVerified(qc->tls);
 		}
 
+		/* Senders read the node ID, so it is written under the lock. */
+
 		pthread_mutex_lock(&s->mutex);
-		qc->peerNode = qbclNodeFromEid(qc->peerEid);
+		istrcpy(qc->peerEid, peerEid, sizeof(qc->peerEid));
 		qc->authenticated = verified;
 		qc->inboundOnly = !qc->clientRole && !verified &&
 				s->cfg.nodeIdPolicy != QBCL_POL_NONE;
@@ -887,32 +935,37 @@ static int handshakeDoneCb(ngtcp2_conn *conn, void *user_data)
 	 * node, whatever -n says: bundles sent over the connection would go
 	 * to the wrong node.  So the session is ended, and the dial counts
 	 * as failed.  A peer that names no node can only be trusted under
-	 * -E none.
+	 * -E none.  Two spellings of one ipn node ID name the same node;
+	 * node IDs of any other scheme must be spelled alike.
 	 */
 
-	if (qc->clientRole && qc->expectNode != 0 &&
-			qc->peerNode != qc->expectNode &&
-			(qc->peerNode != 0 ||
+	if (qc->clientRole && qc->expectNode[0] != '\0' &&
+			!tcpv4NodeIdMatches(qc->peerEid, qc->expectNode) &&
+			(qc->peerEid[0] != '\0' ||
 					s->cfg.nodeIdPolicy != QBCL_POL_NONE))
 	{
 		char where[QBCL_MAX_HOST_LEN + 8];
 
 		qbclHostPort(where, sizeof(where), qc->peerHost, qc->peerPort);
-		if (qc->peerNode != 0)
+		nodeName(qc->expectNode, expectName, sizeof(expectName));
+		if (qc->peerEid[0] != '\0')
 		{
 			isprintf(memoBuf, sizeof(memoBuf),
-					"[?] qbcl: %s is node " UVAST_FIELDSPEC
-					", not node " UVAST_FIELDSPEC ", which the \
-plan routes there; ending the session.",
-					where, qc->peerNode, qc->expectNode);
+					"[?] qbcl: %s is node %s, not node %s, "
+					"which the plan routes there; ending the "
+					"session.",
+					where,
+					nodeName(qc->peerEid, peerName,
+							sizeof(peerName)),
+					expectName);
 		}
 		else
 		{
 			isprintf(memoBuf, sizeof(memoBuf),
-					"[?] qbcl: %s names no node, not node " UVAST_FIELDSPEC
-					", which the plan routes there; ending the \
-session.",
-					where, qc->expectNode);
+					"[?] qbcl: %s names no node, not node %s, "
+					"which the plan routes there; ending the "
+					"session.",
+					where, expectName);
 		}
 
 		writeMemo(memoBuf);
@@ -1890,8 +1943,8 @@ static void noteNotTaken(QbclSession *s, char *memo)
 	}
 }
 
-static int qbclEngineConnect(QbclSession *s, uvast nodeNbr, const char *host,
-		int port)
+static int qbclEngineConnect(QbclSession *s, const char *nodeId,
+		const char *host, int port)
 {
 	QbclConn	       *qc;
 	struct addrinfo		hints;
@@ -1932,7 +1985,7 @@ static int qbclEngineConnect(QbclSession *s, uvast nodeNbr, const char *host,
 
 	istrcpy(qc->peerHost, host, sizeof(qc->peerHost));
 	qc->peerPort = port;
-	qc->expectNode = nodeNbr;
+	istrcpy(qc->expectNode, nodeId, sizeof(qc->expectNode));
 
 	isprintf(portStr, sizeof(portStr), "%d", port);
 	memset(&hints, 0, sizeof(hints));
@@ -2074,7 +2127,7 @@ static void engineWakeWaiters(QbclSession *s)
  * it has ended on the thread that stops the engine.
  */
 
-static void noteDial(QbclSession *s, uvast nodeNbr, int established);
+static void noteDial(QbclSession *s, const char *nodeId, int established);
 
 /*
  * Log what a session carried, as it ends, once its last bundles are
@@ -2084,8 +2137,9 @@ static void noteDial(QbclSession *s, uvast nodeNbr, int established);
 
 static void logSessionEnd(QbclConn *qc)
 {
-	char  memoBuf[320];
+	char  memoBuf[QBCL_MAX_HOST_LEN + QBCL_MAX_NODEID_LEN + 320];
 	char  peer[QBCL_MAX_HOST_LEN + 8];
+	char  node[QBCL_MAX_NODEID_LEN];
 	uvast cut = qc->inCancelled;
 	int   i;
 
@@ -2105,13 +2159,13 @@ static void logSessionEnd(QbclConn *qc)
 	connAddress(qc, peer, sizeof(peer));
 
 	isprintf(memoBuf, sizeof(memoBuf),
-			"[i] qbcl: session with node " UVAST_FIELDSPEC
+			"[i] qbcl: session with node %s"
 			" at %s ended after %lu s: out " UVAST_FIELDSPEC
 			" bundles (" UVAST_FIELDSPEC
 			" octets), " UVAST_FIELDSPEC " failed, " UVAST_FIELDSPEC
 			" refused; in " UVAST_FIELDSPEC " bundles (" UVAST_FIELDSPEC
 			" octets), " UVAST_FIELDSPEC " cancelled.",
-			qc->peerNode != 0 ? qc->peerNode : qc->expectNode, peer,
+			connNodeName(qc, node, sizeof(node)), peer,
 			(unsigned long) ((qbclNow() - qc->upSince) /
 					NGTCP2_SECONDS),
 			qc->outBundles, qc->outOctets, qc->outFailed,
@@ -2260,7 +2314,8 @@ static int connIdle(QbclConn *qc, ngtcp2_tstamp now)
 static void engineServiceConns(QbclSession *s)
 {
 	QbclConn *qc;
-	char	  memoBuf[200];
+	char	  memoBuf[QBCL_MAX_NODEID_LEN + 120];
+	char	  node[QBCL_MAX_NODEID_LEN];
 
 	for (qc = firstConn(s); qc != NULL; qc = nextConn(s, qc))
 	{
@@ -2274,10 +2329,9 @@ static void engineServiceConns(QbclSession *s)
 		if (!qc->failed && connStalled(qc, qbclNow()))
 		{
 			isprintf(memoBuf, sizeof(memoBuf),
-					"[?] qbcl: no bundle to node " UVAST_FIELDSPEC
-					" has moved for %d s; ending the session.",
-					qc->peerNode != 0 ? qc->peerNode :
-							    qc->expectNode,
+					"[?] qbcl: no bundle to node %s has moved "
+					"for %d s; ending the session.",
+					connNodeName(qc, node, sizeof(node)),
 					s->cfg.idleSec);
 			writeMemo(memoBuf);
 			pthread_mutex_lock(&s->mutex);
@@ -2289,10 +2343,9 @@ static void engineServiceConns(QbclSession *s)
 		if (!qc->failed && connIdle(qc, qbclNow()))
 		{
 			isprintf(memoBuf, sizeof(memoBuf),
-					"[i] qbcl: ending a session with node " UVAST_FIELDSPEC
-					" that has carried no bundle for %d s.",
-					qc->peerNode != 0 ? qc->peerNode :
-							    qc->expectNode,
+					"[i] qbcl: ending a session with node %s "
+					"that has carried no bundle for %d s.",
+					connNodeName(qc, node, sizeof(node)),
 					s->cfg.sessIdleSec);
 			writeMemo(memoBuf);
 		}
@@ -2518,22 +2571,23 @@ static void wakeIo(QbclSession *s)
 }
 
 /*
- * Claim a connection to nodeNbr, pinning it (sendBusy) so the I/O thread
- * will not reap it while the sender uses it.  A connection this node
- * accepted serves just as well as one it opened, provided the peer's
- * certificate identified it as nodeNbr; reusing it spares the pair of
- * nodes a second connection.  A connection opened to host:port counts
- * whatever its peer's certificate said, since the plan, not the
- * certificate, is what places the node at that endpoint; a peer that
- * authenticates as somebody else has already been refused at the
+ * Claim a connection to the node nodeId names, pinning it (sendBusy) so
+ * the I/O thread will not reap it while the sender uses it.  A
+ * connection this node accepted serves just as well as one it opened,
+ * provided the peer's certificate identified it as that node, in
+ * whatever spelling of its node ID (tcpv4NodeIdMatches); reusing it
+ * spares the pair of nodes a second connection.  A connection opened to
+ * host:port counts whatever its peer's certificate said, since the plan,
+ * not the certificate, is what places the node at that endpoint; a peer
+ * that authenticates as somebody else has already been refused at the
  * handshake unless verification is off.  Sets *exists when a live
  * connection to the peer is present (ready or still handshaking), so the
  * caller can tell "not yet ready" from "no connection at all".  Must be
  * called with s->mutex held.
  */
 
-static QbclConn *claimReadyConn(QbclSession *s, uvast nodeNbr, const char *host,
-		int port, int *exists)
+static QbclConn *claimReadyConn(QbclSession *s, const char *nodeId,
+		const char *host, int port, int *exists)
 {
 	QbclConn *qc;
 
@@ -2547,7 +2601,7 @@ static QbclConn *claimReadyConn(QbclSession *s, uvast nodeNbr, const char *host,
 			continue;
 		}
 
-		isPeer = (nodeNbr != 0 && qc->peerNode == nodeNbr &&
+		isPeer = (tcpv4NodeIdMatches(qc->peerEid, nodeId) &&
 					 !qc->inboundOnly) ||
 				(qc->clientRole && qc->peerPort == port &&
 						strcmp(qc->peerHost, host) == 0);
@@ -2746,15 +2800,23 @@ static time_t monotonicSec(void)
 	return ts.tv_sec;
 }
 
-/* The backoff of a node, made on first use.  Called with s->mutex held. */
+/*
+ * The backoff of a node, made on first use; NULL for no node, or when
+ * there is no memory for one.  Called with s->mutex held.
+ */
 
-static QbclDial *findDial(QbclSession *s, uvast nodeNbr)
+static QbclDial *findDial(QbclSession *s, const char *nodeId)
 {
 	QbclDial *dial;
 
+	if (!tcpv4NodeIdIsSet(nodeId))
+	{
+		return NULL;
+	}
+
 	for (dial = s->dials; dial != NULL; dial = dial->next)
 	{
-		if (dial->nodeNbr == nodeNbr)
+		if (tcpv4NodeIdMatches(dial->nodeId, nodeId))
 		{
 			return dial;
 		}
@@ -2767,7 +2829,7 @@ static QbclDial *findDial(QbclSession *s, uvast nodeNbr)
 	}
 
 	memset(dial, 0, sizeof(*dial));
-	dial->nodeNbr = nodeNbr;
+	istrcpy(dial->nodeId, nodeId, sizeof(dial->nodeId));
 	dial->interval = 1;
 	dial->next = s->dials;
 	s->dials = dial;
@@ -2779,13 +2841,13 @@ static QbclDial *findDial(QbclSession *s, uvast nodeNbr)
  * no memory is dialled as if it had none.
  */
 
-static int mayDial(QbclSession *s, uvast nodeNbr)
+static int mayDial(QbclSession *s, const char *nodeId)
 {
 	QbclDial *dial;
 	int	  allowed;
 
 	pthread_mutex_lock(&s->mutex);
-	dial = findDial(s, nodeNbr);
+	dial = findDial(s, nodeId);
 	allowed = (dial == NULL || monotonicSec() >= dial->notBefore);
 	pthread_mutex_unlock(&s->mutex);
 	return allowed;
@@ -2799,13 +2861,13 @@ static int mayDial(QbclSession *s, uvast nodeNbr)
  * together do not come back in lockstep and collide again.
  */
 
-static void noteDial(QbclSession *s, uvast nodeNbr, int established)
+static void noteDial(QbclSession *s, const char *nodeId, int established)
 {
 	QbclDial *dial;
 	int	  half;
 
 	pthread_mutex_lock(&s->mutex);
-	dial = findDial(s, nodeNbr);
+	dial = findDial(s, nodeId);
 	if (dial != NULL)
 	{
 		if (established)
@@ -2830,8 +2892,8 @@ static void noteDial(QbclSession *s, uvast nodeNbr, int established)
 	pthread_mutex_unlock(&s->mutex);
 }
 
-int qbclEngineSendTo(QbclSession *s, uvast nodeNbr, const char *host, int port,
-		Object bundle, uvast len, QbclReadFn read, void *ctx)
+int qbclEngineSendTo(QbclSession *s, const char *nodeId, const char *host,
+		int port, Object bundle, uvast len, QbclReadFn read, void *ctx)
 {
 	QbclConn *qc;
 	int	  exists;
@@ -2843,7 +2905,7 @@ int qbclEngineSendTo(QbclSession *s, uvast nodeNbr, const char *host, int port,
 	for (;;)
 	{
 		pthread_mutex_lock(&s->mutex);
-		qc = claimReadyConn(s, nodeNbr, host, port, &exists);
+		qc = claimReadyConn(s, nodeId, host, port, &exists);
 		pthread_mutex_unlock(&s->mutex);
 		if (qc != NULL)
 		{
@@ -2873,7 +2935,7 @@ int qbclEngineSendTo(QbclSession *s, uvast nodeNbr, const char *host, int port,
 		 * to it failed too recently.
 		 */
 
-		if (dialed || sendersReleased(s) || !mayDial(s, nodeNbr))
+		if (dialed || sendersReleased(s) || !mayDial(s, nodeId))
 		{
 			return -1;
 		}
@@ -2886,10 +2948,10 @@ int qbclEngineSendTo(QbclSession *s, uvast nodeNbr, const char *host, int port,
 		 * took it.  A dial a stop cut short says nothing of the peer.
 		 */
 
-		established = (qbclEngineConnect(s, nodeNbr, host, port) == 0);
+		established = (qbclEngineConnect(s, nodeId, host, port) == 0);
 		if (!established && !sendersReleased(s))
 		{
-			noteDial(s, nodeNbr, 0);
+			noteDial(s, nodeId, 0);
 		}
 
 		if (!established)

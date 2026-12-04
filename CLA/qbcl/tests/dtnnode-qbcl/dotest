@@ -1,0 +1,263 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 Sebastian Jennen
+#
+# dtn node ID test for the Qubicle CLA (qbcla).
+#
+# A node ID is a URI of any scheme (RFC 9174 4.6), and Qubicle takes a
+# peer's from the BundleEID otherName of its certificate (draft 6.1).
+# ION routes a node of the dtn scheme by a plan whose neighbour is the
+# node's dtn node ID, "dtn://name/": the dtn scheme's forwarder, dtn2fw,
+# looks the plan up by the node name of the bundle's destination, and
+# the plan's bpclm hands the bundle to the plan's outduct.  bpadmin makes
+# such a plan ("a plan dtn://name/" and "a planduct"), and so does
+# dtn2admin ("a plan name x qbcl/<duct>").
+#
+# Node 2's certificate names it dtn://node2/.  Node 1 has a dtn plan
+# whose outduct is node 2's induct, and no ipn plan for node 2.  Under
+# the default -E require, node 1 has to dial node 2, find there the node
+# its plan names, authenticated, and send it the bundle.  Three phases:
+#
+#   1. the plan for dtn://node2/ made with bpadmin: node 1's bundle for
+#      dtn://node2/in arrives, over a session to a peer node 1 logs as
+#      dtn://node2/, authenticated.
+#   2. the same plan made with dtn2admin: the same.
+#   3. a plan for dtn://node3/ that names node 2's induct: node 1 ends
+#      each session it dials there, naming the address and both nodes.
+#
+# Requires openssl (1.1.1+ for -addext) plus the standard bp test tools.
+#
+
+# Tear ION down on every exit path, a skip or a failure included.
+trap 'killm f >/dev/null 2>&1' EXIT
+
+HERE=$PWD
+export ION_NODE_LIST_DIR="$HERE"
+
+PORT1="${QBCL_PORT:-4695}"	  # node 1's induct
+PORT2="${QBCL_PEER_PORT:-4696}"	  # node 2's induct
+CONFIGDIR="./config"
+
+# Short path: ION caps an induct command at 255 characters.
+CERTDIR="${TMPDIR:-/tmp}/qbcla-dtn"
+TRUST="$CERTDIR/trust.pem"
+
+echo "########################################"
+echo
+pwd | sed "s/\/.*\///" | xargs echo "NAME: "
+echo
+echo "PURPOSE: Testing that qbcla carries the bundles of a dtn plan to the"
+echo "         node it names, and to no other."
+echo
+echo "########################################"
+
+FAIL=0
+fail() { echo "FAILURE: $1"; FAIL=1; }
+pass() { echo "  PASS: $1"; }
+
+for t in qbcla openssl ionadmin bpadmin dtn2admin ionstop killm \
+    bpsendfile bprecvfile; do
+    if ! command -v "$t" >/dev/null 2>&1; then
+        echo "SKIP: '$t' not found."
+        exit 2
+    fi
+done
+
+echo "Killing old ION..."
+./cleanup
+sleep 1
+
+mkdir -p "$CERTDIR" || { echo "SKIP: cannot create $CERTDIR."; exit 2; }
+
+# mkcert <name> <node ID>: a self-signed certificate for 127.0.0.1, with
+# the profile RFC 9174 4.4.2 asks for, naming the node ID as a NODE-ID.
+mkcert()
+{
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
+        -keyout "$CERTDIR/$1.key" -out "$CERTDIR/$1.pem" -days 1 -nodes \
+        -subj "/CN=localhost" -addext "subjectAltName=DNS:localhost,\
+IP:127.0.0.1,otherName:1.3.6.1.5.5.7.8.11;IA5:$2" \
+        -addext "extendedKeyUsage=serverAuth,clientAuth,1.3.6.1.5.5.7.3.35" \
+        >/dev/null 2>&1
+    [ -s "$CERTDIR/$1.pem" ] && [ -s "$CERTDIR/$1.key" ]
+}
+
+echo "Generating certificates..."
+if ! mkcert n1 ipn:1.0 || ! mkcert n2 dtn://node2/; then
+    echo "SKIP: could not generate the certificates."
+    exit 2
+fi
+cat "$CERTDIR/n1.pem" "$CERTDIR/n2.pem" > "$TRUST"
+
+dd if=/dev/urandom of=sendfile bs=512 count=1 2>/dev/null
+
+# await_node <n>: until node n's forwarders and qbcla are running; 1 if
+# they never are.
+await_node()
+{
+    _an_i=0
+    while [ "$_an_i" -lt 50 ]; do
+        _an_i=$((_an_i + 1))
+        if grep -q "dtn2fw is running" "node$1/ion.log" 2>/dev/null &&
+                grep -q "qbcla is running" "node$1/ion.log"; then
+            return 0
+        fi
+
+        sleep 0.2
+    done
+
+    return 1
+}
+
+# start_node <n> <cert> <options> [<plan>]: node n, its qbcla presenting
+# the named certificate, with the given options, and the bpadmin commands
+# of a plan, if given, before it starts.
+start_node()
+{
+    _sn_cmd="qbcla -c $CERTDIR/$2.pem -k $CERTDIR/$2.key -C $TRUST$3"
+    if [ "${#_sn_cmd}" -gt 255 ]; then
+        echo "  The induct command is too long for ION; TMPDIR is too"
+        echo "  long a path ($CERTDIR)."
+        return 1
+    fi
+    rm -rf "node$1"
+    mkdir -p "node$1"
+    sed -e "s|NODE|$1|g" "$CONFIGDIR/node.ionconfig" \
+        > "node$1/node.ionconfig"
+    sed -e "s|NODE|$1|g" "$CONFIGDIR/node.ionrc" > "node$1/node.ionrc"
+    sed -e "s|PORT1|$PORT1|g" -e "s|PORT2|$PORT2|g" \
+        -e "s|CLICMD|$_sn_cmd|g" "$CONFIGDIR/node$1.bprc" |
+        awk -v x="$4" '$0 == "s" && x != "" { print x } { print }' \
+        > "node$1/node.bprc"
+    (
+        cd "node$1" || exit 1
+        ionadmin node.ionrc >/dev/null 2>&1
+        bpadmin node.bprc > bpadmin.out 2>&1
+    )
+    await_node "$1"
+}
+
+# Stop both nodes the way an operator would, so that a qbcla run under
+# valgrind can still report what it leaked; then make sure.
+stop_nodes()
+{
+    pkill -9 -f "bprecvfile" 2>/dev/null
+    (cd node1 2>/dev/null && ionstop >/dev/null 2>&1) &
+    (cd node2 2>/dev/null && ionstop >/dev/null 2>&1) &
+    wait
+    pkill -9 -f "qbcla -c" 2>/dev/null
+    killm f >/dev/null 2>&1
+    sleep 1
+}
+
+# await_file <file> <cap>: until file is a copy of sendfile, for at most
+# cap seconds.
+await_file()
+{
+    _af_i=0
+    while [ "$_af_i" -lt $(($2 * 10)) ]; do
+        _af_i=$((_af_i + 1))
+        if [ -f "$1" ] && cmp -s sendfile "$1"; then
+            return 0
+        fi
+
+        sleep 0.1
+    done
+
+    return 1
+}
+
+# show_log <n> <text>: the lines of node n's log that hold the text.
+show_log()
+{
+    [ -f "node$1/ion.log" ] || return 0
+    grep -F "$2" "node$1/ion.log" | sed "s/^/      node $1: /"
+}
+
+# logged <n> <text>: whether node n's log holds the text.
+logged()
+{
+    grep -F -q "$2" "node$1/ion.log" 2>/dev/null
+}
+
+# run_phase <n> <what> <plan> <dtn2rc> <dest> <cap> [<options>]: start
+# node 2 with the qbcla options given, then node 1 with the bpadmin
+# commands of the plan and the dtn2admin commands in the dtn2rc file, if
+# either is given; have node 1 send the file to dest, and wait at most
+# cap seconds for node 2 to receive it on dtn://node2/in.  got says
+# whether it did.
+run_phase()
+{
+    echo "Phase $1: $2..."
+    stop_nodes
+    got=0
+    if ! start_node 2 n2 "${7:-}" || ! start_node 1 n1 "" "$3"; then
+        fail "phase $1: the nodes did not start."
+        show_log 1 qbcl
+        show_log 2 qbcl
+        return
+    fi
+    if [ -n "$4" ]; then
+        sed -e "s|PORT2|$PORT2|g" "$CONFIGDIR/$4" > node1/node.dtn2rc
+        (cd node1 && dtn2admin node.dtn2rc >/dev/null 2>&1)
+    fi
+
+    (cd node2 && exec bprecvfile dtn://node2/in 1) &
+    sleep 1
+    (cd node1 && bpsendfile ipn:1.2 "$5" ../sendfile >/dev/null 2>&1)
+    await_file node2/testfile1 "$6" && got=1
+}
+
+# reached <how>: the checks of a phase whose plan routes dtn://node2/ to
+# node 2.
+reached()
+{
+    if [ "$got" = 1 ]; then
+        pass "node 1's bundle for dtn://node2/in arrived ($1)."
+    else
+        fail "node 1's bundle for dtn://node2/in did not arrive ($1)."
+        show_log 1 qbcl
+    fi
+    if logged 1 "peer is 'dtn://node2/', authenticated" &&
+            logged 1 "qbcl: session established"; then
+        pass "node 1's session is with dtn://node2/, authenticated."
+    else
+        fail "node 1 has no authenticated session with dtn://node2/."
+        show_log 1 "peer is"
+    fi
+}
+
+PLAN="a plan dtn://node2/\na planduct dtn://node2/ qbcl 127.0.0.1:$PORT2"
+
+# --- 1: a dtn plan made with bpadmin ------------------------------------
+run_phase 1 "a dtn plan made with bpadmin" "$PLAN" "" dtn://node2/in 10
+reached "bpadmin's plan"
+if logged 2 "peer is 'ipn:1.0', authenticated"; then
+    pass "node 2 authenticated node 1 as ipn:1.0."
+else
+    fail "node 2 did not authenticate node 1."
+    show_log 2 "peer is"
+fi
+
+# --- 2: the same plan made with dtn2admin -------------------------------
+run_phase 2 "the same plan made with dtn2admin" "" node1.dtn2rc \
+    dtn://node2/in 10
+reached "dtn2admin's plan"
+
+# --- 3: a dtn plan whose duct reaches another node ----------------------
+run_phase 3 "a plan for dtn://node3/ naming node 2's induct" \
+    "a plan dtn://node3/\na planduct dtn://node3/ qbcl 127.0.0.1:$PORT2" \
+    "" dtn://node3/in 8
+if logged 1 "127.0.0.1:$PORT2 is node dtn://node2/, not node dtn://node3/, \
+which the plan routes there; ending the session."; then
+    pass "node 1 named the address and both nodes, and ended the session."
+else
+    fail "node 1 did not find node 2 where its plan names dtn://node3/."
+    show_log 1 qbcl
+fi
+
+echo "Cleaning up..."
+stop_nodes
+./cleanup
+
+exit $FAIL

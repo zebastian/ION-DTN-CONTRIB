@@ -124,7 +124,6 @@ extern "C" {
 #define QBCL_MAX_HOST_LEN     256
 #define QBCL_MAX_PATH_LEN     1024
 #define QBCL_MAX_ALPN_LEN     64
-#define QBCL_MAX_EID_LEN      64 /* Node ID from the peer certificate. */
 
 /*
  * Configuration parsed from command-line arguments.  A certificate and key
