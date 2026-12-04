@@ -206,6 +206,75 @@ static void test_plan_node_id(void)
 }
 
 /*
+ * The node ID -N names this node by, as qbclParseNodeId gives it into a
+ * buffer of size octets; NULL when it gives none, in which case the
+ * buffer must have been left empty.
+ */
+static const char *ownIn(const char *arg, size_t size)
+{
+	static char nodeId[QBCL_MAX_NODEID_LEN];
+
+	assert(size > 0 && size <= sizeof(nodeId));
+	memset(nodeId, 'x', sizeof(nodeId));
+	if (qbclParseNodeId(arg, nodeId, size) < 0)
+	{
+		assert(nodeId[0] == '\0');
+		return NULL;
+	}
+
+	assert(strlen(nodeId) < size);
+	return nodeId;
+}
+
+static int ownIs(const char *arg, const char *expected)
+{
+	const char *got = ownIn(arg, QBCL_MAX_NODEID_LEN);
+
+	return expected == NULL ? got == NULL :
+				  got != NULL && strcmp(got, expected) == 0;
+}
+
+static void test_own_node_id(void)
+{
+	char id[QBCL_MAX_NODEID_LEN + 1];
+
+	/* A node ID in any scheme; an ipn one in its own spelling. */
+	assert(ownIs("dtn://node2/", "dtn://node2/"));
+	assert(ownIs("ipn:5.0", "ipn:5.0"));
+	assert(ownIs("ipn:0.5.0", "ipn:5.0"));
+	assert(ownIs("ipn:5.1", "ipn:5.0"));
+	assert(ownIs("ipn:977000.5.0", "ipn:977000.5.0"));
+	assert(ownIs("x-scheme:peer", "x-scheme:peer"));
+
+	/* An endpoint is not its node, and a dtn node ID ends in '/'. */
+	assert(ownIs("dtn://node2/in", NULL));
+	assert(ownIs("dtn://node2", NULL));
+	assert(ownIs("dtn:none", NULL));
+	assert(ownIs("dtn://", NULL));
+
+	/* No URI, or none that names a node. */
+	assert(ownIs(NULL, NULL));
+	assert(ownIs("", NULL));
+	assert(ownIs("node2", NULL));
+	assert(ownIs("2dtn://node2/", NULL));
+	assert(ownIs("dtn://node 2/", NULL));
+	assert(ownIs("dtn://node2/\n", NULL));
+	assert(ownIs("ipn:", NULL));
+	assert(ownIs("ipn:5.x", NULL));
+
+	/* It has to fit, with its NUL. */
+	memset(id, 'a', sizeof(id));
+	memcpy(id, "x-scheme:", 9);
+	id[QBCL_MAX_NODEID_LEN - 1] = '\0';
+	assert(ownIn(id, QBCL_MAX_NODEID_LEN) != NULL);
+	id[QBCL_MAX_NODEID_LEN - 1] = 'a';
+	id[QBCL_MAX_NODEID_LEN] = '\0';
+	assert(ownIn(id, QBCL_MAX_NODEID_LEN) == NULL);
+	assert(ownIn("ipn:5", 8) != NULL);
+	assert(ownIn("ipn:5", 7) == NULL);
+}
+
+/*
  * The node ID a certificate's otherName holds, as qbclCertNodeId gives
  * it into a buffer of size octets from the DER given; NULL when it
  * gives none, in which case the buffer must have been left empty.
@@ -374,6 +443,7 @@ int main(void)
 	test_duct_name();
 	test_node_of_eid();
 	test_plan_node_id();
+	test_own_node_id();
 	test_cert_node_id();
 	test_parse_mru();
 	test_parse_window();

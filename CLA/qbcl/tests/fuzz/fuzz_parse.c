@@ -20,6 +20,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "qbclparse.h"
+#include "tcpv4nodeid.h"
 
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t len)
 {
@@ -74,6 +75,17 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t len)
 		{
 			assert(nodeId[0] != '\0' &&
 					strlen(nodeId) < sizeof(nodeId));
+		}
+		else
+		{
+			assert(nodeId[0] == '\0');
+		}
+
+		if (qbclParseNodeId(text, nodeId, sizeof(nodeId)) == 0)
+		{
+			/* A node ID, as peers compare them: its own node's. */
+			assert(strlen(nodeId) < sizeof(nodeId));
+			assert(tcpv4NodeIdMatches(nodeId, text));
 		}
 		else
 		{

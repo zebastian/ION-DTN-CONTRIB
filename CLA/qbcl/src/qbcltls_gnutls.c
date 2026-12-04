@@ -540,30 +540,14 @@ int qbclTlsPeerVerified(QbclTlsConn *conn)
  */
 #define QBCL_OID_BUNDLE_EID "1.3.6.1.5.5.7.8.11"
 
-int qbclTlsPeerNodeId(QbclTlsConn *conn, char *eid, size_t len)
+/*
+ * The Node ID the certificate crt names in a BundleEID otherName, the
+ * first that is one, into eid.  Returns 0, or -1 if there is none.
+ */
+static int certNodeId(gnutls_x509_crt_t crt, char *eid, size_t len)
 {
-	const gnutls_datum_t *certs;
-	unsigned int	      nCerts = 0;
-	gnutls_x509_crt_t     crt;
-	unsigned int	      seq;
-	int		      result = -1;
-
-	certs = gnutls_certificate_get_peers(conn->session, &nCerts);
-	if (certs == NULL || nCerts == 0)
-	{
-		return -1; /* Peer sent no certificate. */
-	}
-
-	if (gnutls_x509_crt_init(&crt) != 0)
-	{
-		return -1;
-	}
-
-	if (gnutls_x509_crt_import(crt, &certs[0], GNUTLS_X509_FMT_DER) != 0)
-	{
-		gnutls_x509_crt_deinit(crt);
-		return -1;
-	}
+	unsigned int seq;
+	int	     result = -1;
 
 	for (seq = 0; result < 0; seq++)
 	{
@@ -604,6 +588,60 @@ int qbclTlsPeerNodeId(QbclTlsConn *conn, char *eid, size_t len)
 		}
 	}
 
+	return result;
+}
+
+/*
+ * The certificate in data, of the format given, decoded and handed to
+ * certNodeId.  For PEM, the first certificate there.
+ */
+static int dataNodeId(const gnutls_datum_t *data, gnutls_x509_crt_fmt_t format,
+		char *eid, size_t len)
+{
+	gnutls_x509_crt_t crt;
+	int		  result;
+
+	if (gnutls_x509_crt_init(&crt) != 0)
+	{
+		return -1;
+	}
+
+	if (gnutls_x509_crt_import(crt, data, format) != 0)
+	{
+		gnutls_x509_crt_deinit(crt);
+		return -1;
+	}
+
+	result = certNodeId(crt, eid, len);
 	gnutls_x509_crt_deinit(crt);
+	return result;
+}
+
+int qbclTlsPeerNodeId(QbclTlsConn *conn, char *eid, size_t len)
+{
+	const gnutls_datum_t *certs;
+	unsigned int	      nCerts = 0;
+
+	certs = gnutls_certificate_get_peers(conn->session, &nCerts);
+	if (certs == NULL || nCerts == 0)
+	{
+		return -1; /* Peer sent no certificate. */
+	}
+
+	return dataNodeId(&certs[0], GNUTLS_X509_FMT_DER, eid, len);
+}
+
+int qbclTlsCertNodeId(const char *certFile, char *eid, size_t len)
+{
+	gnutls_datum_t data = { NULL, 0 };
+	int	       result;
+
+	if (gnutls_load_file(certFile, &data) < 0)
+	{
+		return -1;
+	}
+
+	result = dataNodeId(&data, GNUTLS_X509_FMT_PEM, eid, len);
+	gnutls_free(data.data);
 	return result;
 }

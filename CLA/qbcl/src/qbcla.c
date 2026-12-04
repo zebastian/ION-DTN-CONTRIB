@@ -25,12 +25,15 @@
 #include "bpP.h"
 #include "contribnum.h"
 #include "ion.h"
+#include "ioncompat.h"
 #include "platform_sm.h"
 #include "psm.h"
 #include "qbclparse.h"
 #include "qbclsession.h"
+#include "qbcltls.h"
 #include "sdrlist.h"
 #include "sdrxn.h"
+#include "tcpv4nodeid.h"
 #include "zco.h"
 
 /*
@@ -128,6 +131,8 @@ static int parsePolicy(const char *arg)
  *   -E <policy>    Node ID authentication: require (default), prefer or
  *                  none
  *   -B <policy>    id-kp-bundleSecurity: require, prefer (default), none
+ *   -N <node ID>   the node ID this node goes by, which its certificate
+ *                  must name (default ipn:N.0, N being ION's node number)
  *   -r <bytes>     UDP socket receive buffer (SO_RCVBUF; 0 = OS default)
  *   -w <bytes>     UDP socket send buffer (SO_SNDBUF; 0 = OS default)
  *   -t <seconds>   idle timeout (default 30)
@@ -198,6 +203,15 @@ int parseQbclArgs(int argc, char *argv[], QbclConfig *cfg)
 			if (cfg->ekuPolicy < 0)
 			{
 				putErrmsg("qbcla: bad -B policy.", argv[i]);
+				return -1;
+			}
+		}
+		else if (strcmp(argv[i], "-N") == 0 && i + 1 < argc)
+		{
+			if (qbclParseNodeId(argv[++i], cfg->nodeId,
+					    sizeof(cfg->nodeId)) < 0)
+			{
+				putErrmsg("qbcla: bad -N node ID.", argv[i]);
 				return -1;
 			}
 		}
@@ -1002,6 +1016,57 @@ static void checkWorkingMemory(const QbclConfig *cfg)
 	writeMemo(txt);
 }
 
+/*
+ * The node ID this node goes by, -N's or else ION's own ipn node ID, and
+ * the one its certificate names, by which its peers know it: Qubicle
+ * sends no node ID, so the certificate is all a peer goes by (draft
+ * 6.1).  Under -N the two have to be the same node, or the node would
+ * draw another node's bundles, or not those of the node it is meant to
+ * be, so qbcla does not start.  Without -N, a certificate that names
+ * another node, or none, is logged: a node named in another scheme than
+ * ipn, dtn://name/ say, says so with -N.  Returns -1 to stop.
+ */
+
+static int checkOwnNodeId(QbclConfig *cfg)
+{
+	char certId[QBCL_MAX_NODEID_LEN];
+	char memo[2 * QBCL_MAX_NODEID_LEN + 200];
+	int  named = cfg->nodeId[0] != '\0';
+
+	if (!named)
+	{
+		isprintf(cfg->nodeId, sizeof(cfg->nodeId),
+				"ipn:" UVAST_FIELDSPEC ".0", getOwnFqnn());
+	}
+
+	if (qbclTlsCertNodeId(cfg->certFile, certId, sizeof(certId)) < 0)
+	{
+		istrcpy(certId, "no node", sizeof(certId));
+	}
+	else if (tcpv4NodeIdMatches(certId, cfg->nodeId))
+	{
+		return 0;
+	}
+
+	if (named)
+	{
+		isprintf(memo, sizeof(memo),
+				"[?] qbcla: its certificate names %s, not -N's "
+				"%s; not starting.",
+				certId, cfg->nodeId);
+		writeMemo(memo);
+		return -1;
+	}
+
+	isprintf(memo, sizeof(memo),
+			"[?] qbcla: its certificate names %s, not this node's "
+			"%s; peers know a node by its certificate, so -N "
+			"should name the node it is.",
+			certId, cfg->nodeId);
+	writeMemo(memo);
+	return 0;
+}
+
 #if defined(ION_LWT)
 int qbcla(saddr a1, saddr a2, saddr a3, saddr a4, saddr a5, saddr a6, saddr a7,
 		saddr a8, saddr a9, saddr a10)
@@ -1030,7 +1095,7 @@ int main(int argc, char *argv[])
 	{
 		PUTS("Usage: qbcla -c cert -k key [-C cafile] [-R crlfile] "
 		     "[-n] [-E require|prefer|none] [-B require|prefer|none] "
-		     "[-A alpn] "
+		     "[-N nodeid] [-A alpn] "
 		     "[-t idlesec] [-M mru[:window]] [-W count[:bytes]] "
 		     "[-L count] [-I idlesec] [-G reno|cubic|bbr] "
 		     "[-r bytes] [-w bytes] <host[:port]>");
@@ -1041,6 +1106,9 @@ int main(int argc, char *argv[])
 		     "lists; -B: whether a certificate with an extended key "
 		     "usage must name id-kp-bundleSecurity (default "
 		     "prefer).");
+		PUTS("  -N: the node ID this node goes by, in any scheme, e.g. "
+		     "dtn://name/ (default ipn:N.0, N being this node's "
+		     "number); its certificate must name it.");
 		return 0;
 	}
 
@@ -1087,6 +1155,11 @@ int main(int argc, char *argv[])
 		return -1;
 	}
 
+	if (checkOwnNodeId(&cfg) < 0)
+	{
+		return -1;
+	}
+
 	/*
 	 * Set up the shared acquisition area and attendant into which every
 	 * inbound bundle is injected.
@@ -1125,10 +1198,10 @@ int main(int argc, char *argv[])
 		char txt[1024];
 
 		isprintf(txt, sizeof(txt),
-				"[i] qbcla is running, duct '%s', congestion "
-				"control %s, node IDs: %s, "
+				"[i] qbcla is running, duct '%s', node ID %s, "
+				"congestion control %s, node IDs: %s, "
 				"id-kp-bundleSecurity: %s%s.",
-				ductName, qbclCcName(cfg.ccAlgo),
+				ductName, cfg.nodeId, qbclCcName(cfg.ccAlgo),
 				qbclPolicyName(cfg.nodeIdPolicy),
 				qbclPolicyName(cfg.ekuPolicy),
 				cfg.crlFile[0] ? ", revocation lists checked" :

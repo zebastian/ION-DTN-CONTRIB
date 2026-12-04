@@ -346,6 +346,40 @@ int qbclPlanNodeId(const char *neighborEid, char *nodeId, size_t size)
 	return qbclNodeIdOfEid(neighborEid, nodeId, size);
 }
 
+int qbclParseNodeId(const char *arg, char *nodeId, size_t size)
+{
+	size_t len;
+
+	if (nodeId != NULL && size > 0)
+	{
+		nodeId[0] = '\0';
+	}
+
+	if (arg == NULL)
+	{
+		return -1;
+	}
+
+	len = strlen(arg);
+	if (len >= size || !tcpv4NodeIdIsWellFormed((const uint8_t *) arg, len))
+	{
+		return -1;
+	}
+
+	if (qbclNodeIdOfEid(arg, nodeId, size) < 0)
+	{
+		return -1;
+	}
+
+	if (!tcpv4NodeIdMatches(nodeId, arg))
+	{
+		nodeId[0] = '\0';
+		return -1; /* An endpoint, not its node. */
+	}
+
+	return 0;
+}
+
 int qbclCertNodeId(const unsigned char *der, size_t derLen, char *nodeId,
 		size_t size)
 {

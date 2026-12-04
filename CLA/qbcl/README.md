@@ -34,6 +34,7 @@ side by side on different ports.
 | Stream credit returned as each bundle's stream ends | implemented |
 | Bidirectional streams | none opened, none admitted (`initial_max_streams_bidi` 0) |
 | Peer Node ID from the certificate's BundleEID otherName (6.1) | implemented, in any scheme (RFC 9174 4.6): sessions are keyed on node IDs, compared as tcpv4cla compares them (`ipn:5`, `ipn:5.0` and `ipn:0.5.0` are one node, anything else is compared literally); ipn and dtn plans are both routed.  A node ID that is not a URI names no node |
+| This node's own Node ID | the one its certificate names, since peers know a node by nothing else: `ipn:N.0` by default, N being ION's node number; `-N` names one in any scheme, `dtn://name/` say, and qbcla does not start if its certificate names another; without `-N`, a certificate naming another node, or none, is logged |
 | Authenticating that Node ID (the draft leaves it to TLS) | `-E require` (the default): bundles go to a node only over a session whose certificate verifies; `prefer`: a dialled peer whose certificate does not verify is sent to all the same; `none` (`-n`): the Node ID as the certificate claims it.  A session accepted from a peer whose certificate does not verify only receives |
 | Certificate profile (RFC 9174 4.4.2) and revocation | checked as tcpv4cla does: an extended key usage must name the peer's TLS purpose, id-kp-bundleSecurity or anyExtendedKeyUsage, a key usage must allow digitalSignature; `-B` sets whether id-kp-bundleSecurity is required (default `prefer`: its absence is logged); `-R` checks revocation lists.  A certificate that fails does not authenticate its peer |
 | Dialled peer that authenticates as another node | closed with `QBCL_NO_ERROR`, the dial counted as failed (with `-n` too) |
@@ -103,7 +104,8 @@ a planduct dtn://peer/ qbcl peerhost:4570
 and dtn2admin as `a plan peer x qbcl/peerhost:4570`.  The plan's neighbour
 is the node ID the peer's certificate has to name.  ION's wild-card plans,
 whose neighbour ends in `~`, stand for many nodes and name none, so their
-outducts are not drained for them.
+outducts are not drained for them.  The peer's own qbcla takes
+`-N dtn://peer/`, the node it goes by, which its certificate names.
 
 Duct names are `host[:port]`; the port defaults to 4570.  The draft requests no
 port from IANA, so 4570 is this implementation's choice - set it explicitly if
@@ -176,6 +178,18 @@ which would shorten it into another node's ID, names no node.  The log
 names an ipn node by its number, as before, and any other by its node ID.
 The comparison is the TCPCLv4 CLA's own (`CLA/tcpv4/src/tcpv4nodeid.c`),
 compiled here rather than copied.
+
+This node goes by `ipn:N.0`, N being ION's node number, unless `-N` names
+another node ID, such as `dtn://node2/` for a node that dtn plans route
+to.  Qubicle sends no node ID, so a peer knows this node by its
+certificate alone, and the two must agree: under `-N`, qbcla does not
+start if its certificate names another node, or none, since it would
+then draw another node's bundles, or none of its own.  Without `-N`, it
+starts all the same and logs a certificate that names another node than
+`ipn:N.0`, or none: a node in another scheme should say which it is with
+`-N`.  `-N` takes a node ID, `dtn://node2/` but not `dtn://node2/in`, an
+endpoint of it, and an ipn one in any spelling, a service number
+ignored.  The start-up message names the node ID.
 
 **Authenticating the node.**  A certificate that names a node proves nothing
 unless it verifies: anyone can make one that claims `ipn:2.0`.  So `-E`
@@ -539,7 +553,11 @@ Unimpaired, the same node carries 431 64 KiB bundles a second.
   bundle for `dtn://node2/in` over a session to a peer node 1 logs as
   `dtn://node2/`, authenticated; a plan for `dtn://node3/` naming node 2's
   address must be refused as the wrong node, naming both.  Before, node
-  1's bundle stayed queued.
+  1's bundle stayed queued.  With `-N dtn://node2/`, node 2's start-up
+  message must name that node ID and it must find no fault with its
+  certificate; without `-N`, it must say that its certificate names
+  `dtn://node2/`, not `ipn:2.0`; with `-N dtn://node3/` it must not start,
+  naming both, and `-N dtn://node2/in` must be refused.
 - `tests/idle-qbcl` - one node and `tests/qbclpeer`: with `-I 3`, a session
   that carries nothing must be closed with `QBCL_NO_ERROR`, reason `idle`;
   a bundle a second for 8 s must all go over the one session the node

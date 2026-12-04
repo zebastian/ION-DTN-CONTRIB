@@ -6,7 +6,7 @@ qbcla - DTN Qubicle (QUIC) convergence layer task
 
 B<qbcla> B<-c> I<cert> B<-k> I<key> [B<-C> I<cafile>] [B<-R> I<crlfile>]
 [B<-n>] [B<-E> B<require>|B<prefer>|B<none>]
-[B<-B> B<require>|B<prefer>|B<none>] [B<-A> I<alpn>]
+[B<-B> B<require>|B<prefer>|B<none>] [B<-N> I<nodeid>] [B<-A> I<alpn>]
 [B<-M> I<mru>[:I<window>]] [B<-W> I<count>[:I<bytes>]] [B<-r> I<bytes>]
 [B<-w> I<bytes>] [B<-t> I<idlesec>] [B<-L> I<count>] [B<-I> I<seconds>]
 [B<-G> B<reno>|B<cubic>|B<bbr>] I<host>[:I<port>]
@@ -63,7 +63,8 @@ certificate with no Extended Key Usage is usable, and the deviation from
 4.4.2 is logged.
 
 A certificate (B<-c>) and private key (B<-k>) are required, since the node
-accepts connections, and the certificate should carry this node's own Node ID:
+accepts connections, and the certificate should carry this node's own Node ID
+(see B<-N>):
 
     openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
         -keyout node1.key -out node1.pem -days 30 -nodes -subj "/CN=node1" \
@@ -149,6 +150,18 @@ id-kp-bundleSecurity in it, as RFC 9174 4.4.5 recommends.  B<require> takes
 one that does not as not verifying; B<prefer> (the default, since requiring
 it would refuse certificates in service) accepts it and logs it; B<none> asks
 only what RFC 5280 asks.  The start-up message names the policy.
+
+=item B<-N> I<nodeid>
+
+The Node ID this node goes by (default C<ipn:>I<N>C<.0>, I<N> being ION's
+node number), in any scheme: C<dtn://node2/> for a node that dtn plans route
+to.  Qubicle sends no node ID, so peers know this node by its certificate
+alone, and with B<-N> B<qbcla> does not start unless its certificate names
+this node.  Without B<-N>, a certificate that names another node than
+C<ipn:>I<N>C<.0>, or none, is logged.  I<nodeid> must be a node ID, not an
+endpoint of it (C<dtn://node2/>, not C<dtn://node2/in>); an ipn one may be
+spelt in any way, a service number ignored.  The start-up message names the
+node ID.
 
 =item B<-A> I<alpn>
 

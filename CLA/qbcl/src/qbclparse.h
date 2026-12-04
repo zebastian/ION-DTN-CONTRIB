@@ -70,6 +70,17 @@ int qbclNodeIdOfEid(const char *eid, char *nodeId, size_t size);
 int qbclPlanNodeId(const char *neighborEid, char *nodeId, size_t size);
 
 /*
+ * Parse -N's node ID, the one this node goes by, into nodeId, which
+ * holds size octets.  It has to be a node ID, a URI (RFC 9174 4.6) that
+ * names a node and is that node's ID as peers compare node IDs:
+ * "dtn://name/", not "dtn://name/in" or "dtn://name"; an ipn EID, whose
+ * service is no part of its node, kept as "ipn:N.0"; any other URI as it
+ * is.  Returns 0, or -1, nodeId left empty, if it is not one or does not
+ * fit.
+ */
+int qbclParseNodeId(const char *arg, char *nodeId, size_t size);
+
+/*
  * The node ID a certificate's BundleEID otherName (RFC 9174 4.4.2.1)
  * holds, given the raw DER of the otherName's value, into nodeId, which
  * holds size octets.  It is kept as the certificate spells it, so long

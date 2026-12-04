@@ -15,6 +15,8 @@
 #ifndef QBCLA_H
 #define QBCLA_H
 
+#include "qbclparse.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -152,6 +154,12 @@ typedef struct
 	int	 ccAlgo;       /* -G: the congestion controller, a QBCL_CC_. */
 	int	 nodeIdPolicy; /* -E: a QBCL_POL_ value. */
 	int	 ekuPolicy;    /* -B: id-kp-bundleSecurity, a QBCL_POL_. */
+
+	/*
+	 * -N: the node ID this node goes by, which its certificate has to
+	 * name; "" until qbcla, attached to ION, sets its own ipn node ID.
+	 */
+	char nodeId[QBCL_MAX_NODEID_LEN];
 } QbclConfig;
 
 /*

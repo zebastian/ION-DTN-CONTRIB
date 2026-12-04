@@ -13,17 +13,27 @@
 # such a plan ("a plan dtn://name/" and "a planduct"), and so does
 # dtn2admin ("a plan name x qbcl/<duct>").
 #
-# Node 2's certificate names it dtn://node2/.  Node 1 has a dtn plan
-# whose outduct is node 2's induct, and no ipn plan for node 2.  Under
-# the default -E require, node 1 has to dial node 2, find there the node
-# its plan names, authenticated, and send it the bundle.  Three phases:
+# Node 2's certificate names it dtn://node2/, and so does its -N, which
+# has qbcla check that its certificate names the node it goes by.  Node
+# 1 has a dtn plan whose outduct is node 2's induct, and no ipn plan for
+# node 2.  Under the default -E require, node 1 has to dial node 2, find
+# there the node its plan names, authenticated, and send it the bundle.
+# Five phases:
 #
 #   1. the plan for dtn://node2/ made with bpadmin: node 1's bundle for
 #      dtn://node2/in arrives, over a session to a peer node 1 logs as
-#      dtn://node2/, authenticated.
-#   2. the same plan made with dtn2admin: the same.
+#      dtn://node2/, authenticated; each node names the node ID it goes
+#      by as it starts, and node 2 has nothing to say of its certificate.
+#   2. the same plan made with dtn2admin, node 2 without -N: the bundle
+#      arrives all the same, since peers know a node by its certificate,
+#      and node 2 says that its certificate names dtn://node2/, not its
+#      ipn node ID.
 #   3. a plan for dtn://node3/ that names node 2's induct: node 1 ends
 #      each session it dials there, naming the address and both nodes.
+#   4. node 2 with -N dtn://node3/: qbcla does not start, saying that
+#      its certificate names dtn://node2/.
+#   5. node 2 with -N dtn://node2/in, an endpoint, not a node ID: qbcla
+#      refuses it.
 #
 # Requires openssl (1.1.1+ for -addext) plus the standard bp test tools.
 #
@@ -101,6 +111,11 @@ await_node()
         if grep -q "dtn2fw is running" "node$1/ion.log" 2>/dev/null &&
                 grep -q "qbcla is running" "node$1/ion.log"; then
             return 0
+        fi
+        if grep -q "not starting" "node$1/ion.log" 2>/dev/null ||
+                grep -q "qbcla: invalid arguments" \
+                    "node$1/bpadmin.out" 2>/dev/null; then
+            return 1
         fi
 
         sleep 0.2
@@ -230,8 +245,24 @@ reached()
 PLAN="a plan dtn://node2/\na planduct dtn://node2/ qbcl 127.0.0.1:$PORT2"
 
 # --- 1: a dtn plan made with bpadmin ------------------------------------
-run_phase 1 "a dtn plan made with bpadmin" "$PLAN" "" dtn://node2/in 10
+run_phase 1 "a dtn plan made with bpadmin" "$PLAN" "" dtn://node2/in 10 \
+    " -N dtn://node2/"
 reached "bpadmin's plan"
+if logged 2 "qbcla is running, duct '127.0.0.1:$PORT2', node ID \
+dtn://node2/," && logged 1 "qbcla is running, duct '127.0.0.1:$PORT1', \
+node ID ipn:1.0,"; then
+    pass "each node said which node ID it goes by."
+else
+    fail "a node did not say which node ID it goes by."
+    show_log 1 "is running"
+    show_log 2 "is running"
+fi
+if logged 2 "its certificate names"; then
+    fail "node 2 found fault with a certificate that names its -N."
+    show_log 2 "its certificate names"
+else
+    pass "node 2's certificate names the node its -N does."
+fi
 if logged 2 "peer is 'ipn:1.0', authenticated"; then
     pass "node 2 authenticated node 1 as ipn:1.0."
 else
@@ -240,9 +271,16 @@ else
 fi
 
 # --- 2: the same plan made with dtn2admin -------------------------------
-run_phase 2 "the same plan made with dtn2admin" "" node1.dtn2rc \
-    dtn://node2/in 10
+run_phase 2 "the same plan made with dtn2admin, node 2 without -N" "" \
+    node1.dtn2rc dtn://node2/in 10
 reached "dtn2admin's plan"
+if logged 2 "its certificate names dtn://node2/, not this node's ipn:2.0"
+then
+    pass "node 2 said its certificate names another node than ipn:2.0."
+else
+    fail "node 2 did not say its certificate names another node."
+    show_log 2 qbcla
+fi
 
 # --- 3: a dtn plan whose duct reaches another node ----------------------
 run_phase 3 "a plan for dtn://node3/ naming node 2's induct" \
@@ -254,6 +292,37 @@ which the plan routes there; ending the session."; then
 else
     fail "node 1 did not find node 2 where its plan names dtn://node3/."
     show_log 1 qbcl
+fi
+
+# --- 4: -N naming a node the certificate does not -----------------------
+echo "Phase 4: node 2 with -N dtn://node3/..."
+stop_nodes
+if start_node 2 n2 " -N dtn://node3/"; then
+    fail "qbcla started with -N naming a node its certificate does not."
+else
+    pass "qbcla did not start."
+fi
+if logged 2 "its certificate names dtn://node2/, not -N's dtn://node3/; \
+not starting."; then
+    pass "it named both node IDs."
+else
+    fail "it did not name both node IDs."
+    show_log 2 qbcla
+fi
+
+# --- 5: -N naming an endpoint -------------------------------------------
+echo "Phase 5: node 2 with -N dtn://node2/in..."
+stop_nodes
+if start_node 2 n2 " -N dtn://node2/in"; then
+    fail "qbcla started with -N naming an endpoint."
+else
+    pass "qbcla did not start."
+fi
+if grep -F -q "bad -N node ID" node2/bpadmin.out 2>/dev/null; then
+    pass "it refused the node ID."
+else
+    fail "it did not refuse the node ID."
+    sed 's/^/      | /' node2/bpadmin.out 2>/dev/null
 fi
 
 echo "Cleaning up..."

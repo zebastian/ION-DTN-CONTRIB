@@ -73,6 +73,14 @@ void *qbclTlsNativeHandle(QbclTlsConn *conn);
 int qbclTlsPeerNodeId(QbclTlsConn *conn, char *eid, size_t len);
 
 /*
+ * The same for this node's own certificate, the first in the PEM file
+ * certFile: the node ID by which its peers know it.  Returns 0 on
+ * success, -1 when the file cannot be read or the certificate carries
+ * no Node ID that fits.
+ */
+int qbclTlsCertNodeId(const char *certFile, char *eid, size_t len);
+
+/*
  * Whether the peer's certificate, as the handshake checked it, verified
  * against the trust anchors and the revocation lists (-R), named the
  * host or address dialled if this node opened the connection, and met
