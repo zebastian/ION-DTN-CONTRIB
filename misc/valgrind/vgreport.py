@@ -98,11 +98,20 @@ GLIBC_DIR = re.compile(
 )
 
 
+# Where vgcheck's isolate() puts the real programs that an integration test's
+# wrappers run: bind mounts of the contributions' own programs, which exist
+# only inside the test's namespaces, so that afterwards no realpath leads
+# from there back to the build tree.  Every object there is ours.
+WRAPPED_PROGS = "/dev/shm/.vgcheck/real/"
+
+
 class Owner:
     def __init__(self, roots):
         self.roots = [os.path.realpath(r).rstrip("/") + "/" for r in roots]
 
     def mine(self, path):
+        if path.startswith(WRAPPED_PROGS):
+            return True
         path = os.path.realpath(path) if path.startswith("/") else path
         return any(path.startswith(r) for r in self.roots)
 

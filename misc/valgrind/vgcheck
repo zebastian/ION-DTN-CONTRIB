@@ -155,7 +155,7 @@ reap()
 # built there is replaced by its wrapper, so that a test that starts it by
 # path (../../prog, or with the build directory first on PATH) runs it
 # under the tool too; the wrapper then runs the real program from
-# $VGCHECK_REALDIR.
+# $VGCHECK_REALDIR, which vgreport.py (WRAPPED_PROGS) knows by its path.
 isolate()
 {
     local t=$1 wrap=$2 R=/dev/shm/.vgcheck P rel bound='' p path
