@@ -45,6 +45,11 @@ KEY="server.key"
 # $UNIBODIR/.unibo-bp/, and a long test path would overflow the ~107-char
 # sun_path limit, so the admin tool could not reach the node.
 UNIBODIR="/tmp/ubp-interop-$$"
+# unibo-bp-send takes a bundle's lifetime in milliseconds, as RFC 9171
+# 4.2.2 has it: this is five minutes.  The 300 this test used to give was
+# 300 ms, which a node slowed down by valgrind outlives on the way, and
+# ION then discards the bundle as expired, logging nothing.
+UNIBO_LIFETIME=300000
 
 echo "########################################"
 echo
@@ -254,7 +259,8 @@ rm -f testfile*
 bprecvfile ipn:1.2 & RP=$!
 sleep 1
 ubp unibo-bp-send --source ipn:2.9 --destination ipn:1.2 \
-    --payload-file "$(pwd)/payload_u2i" --lifetime 300 >/dev/null 2>&1
+    --payload-file "$(pwd)/payload_u2i" --lifetime "$UNIBO_LIFETIME" \
+    >/dev/null 2>&1
 for _ in 1 2 3 4 5 6 7 8; do
     [ -f testfile1 ] && cmp -s payload_u2i testfile1 && break
     sleep 1
@@ -263,6 +269,8 @@ if [ -f testfile1 ] && cmp -s payload_u2i testfile1; then
     echo "  PASS: Unibo-BP replied to ION over the ION-opened session."
 else
     fail "Unibo-BP -> ION reverse delivery failed."
+    grep QUICCLA "$UNIBODIR"/unibo-bp.log 2>/dev/null | tail -8 |
+        sed 's/^/    /'
 fi
 kill $RP 2>/dev/null; wait $RP 2>/dev/null
 
@@ -285,7 +293,7 @@ if [ "$rc" = "0" ]; then
     bprecvfile ipn:1.2 & RP=$!
     sleep 1
     ubp unibo-bp-send --source ipn:2.9 --destination ipn:1.2 \
-        --payload-file "$(pwd)/payload_u2i" --lifetime 300 \
+        --payload-file "$(pwd)/payload_u2i" --lifetime "$UNIBO_LIFETIME" \
         >/dev/null 2>&1
     for _ in 1 2 3 4 5 6 7 8; do
         [ -f testfile1 ] && cmp -s payload_u2i testfile1 && break
@@ -295,6 +303,8 @@ if [ "$rc" = "0" ]; then
         echo "  PASS: Unibo-BP bundle delivered to ION over QUIC."
     else
         fail "Unibo-BP -> ION delivery failed (phase 2)."
+        grep QUICCLA "$UNIBODIR"/unibo-bp.log 2>/dev/null | tail -8 |
+            sed 's/^/    /'
     fi
     kill $RP 2>/dev/null; wait $RP 2>/dev/null
 
