@@ -102,8 +102,13 @@ whether `quiccla` accepted it or opened it.
   session with `SESS_TERM` ("Init failure"), and counts the dial as failed, so
   the backoff above spaces out the next one. The draft (4.4.3) would let such
   a session be established, but only as one to the node it names, which the
-  plan can't use: every bundle would dial a session of its own. The node ID
-  in `SESS_INIT` is the peer's own claim; the certificate doesn't vouch for it.
+  plan can't use: every bundle would dial a session of its own.
+- **Who the peer is:** the node ID in `SESS_INIT` is the peer's own claim,
+  and a session carries bundles to a node only once the peer's certificate
+  vouches for it, or the operator trusts the claim (`-E`; see
+  [Node ID authentication](#node-id-authentication)). A session the peer
+  opened is otherwise inbound only: it delivers the peer's bundles, but
+  this node routes none over it.
 
 ## Conformance to draft-caini-dtn-quiccl
 
@@ -121,13 +126,58 @@ whether `quiccla` accepted it or opened it.
 | Cross-bundle pipelining (multiple transfers in flight) | implemented (window of 64 transfers / 256 KiB per session by default, `-W`; on one stream at a time) |
 | Session / transfer extension items | accepted and skipped (none emitted) |
 | Peer node ID other than the one dialled (4.4.3) | session ended with `SESS_TERM` "Init failure" (the draft permits either) |
+| Node ID that is no URI (4.4.1, "SHALL be a URI") | session ended with `SESS_TERM` "Init failure" |
+| Node ID authentication (not in the draft) | RFC 9174 4.4.1 / 4.4.4.3 applied as local policy: certificate NODE-ID, `-E require` (default), `prefer`, `none`; client certificates requested |
 
 ## TLS
 
-`quiccla` requires a certificate (`-c`) and key (`-k`), used when it accepts a
-connection. When it opens a connection it verifies the peer against the system
-trust store or a CA file (`-C`); `-n` disables verification (e.g. self-signed
-certificates).
+`quiccla` requires a certificate (`-c`) and key (`-k`). It presents them when
+it accepts a connection, and when a peer it connects to asks for them. It
+verifies its peers against the system trust store or a CA file (`-C`): the
+peer it connects to must present a certificate valid for the address it
+dialled, and a peer that connects to it is asked for one, which must verify
+if presented. `-n` disables verification (e.g. self-signed certificates), and
+with it node ID authentication.
+
+### Node ID authentication
+
+The draft leaves security to QUIC's TLS (Appendix A) and says nothing of
+what a certificate has to do with the node ID a peer names in `SESS_INIT`.
+Taken at its word, that name decides which node's bundles a session
+carries, so any peer able to complete a handshake could name itself as some
+other node and collect that node's traffic: the "BP Node Impersonation"
+threat of RFC 9174 7.9, which the draft's security considerations leave out.
+`quiccla` closes it as RFC 9174 does for TCPCLv4, whose certificate rules
+the draft otherwise inherits:
+
+- A certificate vouches for a node through a **NODE-ID**: a subjectAltName
+  `otherName` of type id-on-bundleEID (OID 1.3.6.1.5.5.7.8.11) whose value
+  is that node ID (RFC 9174 4.4.1), e.g. with OpenSSL
+  `-addext "subjectAltName=DNS:host,otherName:1.3.6.1.5.5.7.8.11;IA5:ipn:2.0"`.
+  Only the end-entity certificate counts, and only once it has verified.
+- After the handshake, the node ID a peer names is checked against its
+  certificate's NODE-IDs (4.4.4.3). If the certificate names other nodes
+  only, the session is ended with `SESS_TERM` "Init failure", whatever the
+  policy. If it names none, `-E` decides: **`require`** (the default, as
+  RFC 9174 4.4.5 recommends) ends the session; **`prefer`** keeps it,
+  unauthenticated; **`none`** does not check, and trusts the claim. A client
+  that presents no certificate counts as one naming no node.
+- A session this node opened carries bundles for the node its plan dialled,
+  and the peer must name that node (see "The node at the far end" above). A
+  session the peer opened carries bundles to the node the peer names only
+  when its certificate authenticated that node, or under `-E none`;
+  otherwise it is **inbound only**: it delivers the peer's bundles, but this
+  node routes none over it, and dials the peer's own induct to reach it.
+- `-n`, which verifies no certificate, implies `-E none`, as before this
+  check existed; `-n -E prefer` keeps accepted sessions inbound only.
+- Each session that comes up is logged with its peer and what was
+  established, e.g. `session with 127.0.0.1:4561, node ipn:2.0 (node ID
+  authenticated, bidirectional)`, and each one refused with the reason.
+
+The parsing is TCPCLv4's: `quiccla` is built with CLA/tcpv4's
+dependency-free units for node IDs (`tcpv4nodeid.c`) and for reading a
+NODE-ID out of a certificate (`tcpv4x509.c`), taken from `CLA/tcpv4/src`
+rather than copied; their unit tests and fuzz targets are tcpv4's.
 
 GnuTLS is the only ngtcp2 crypto backend currently packaged on common distros.
 The TLS code is isolated behind `quictls.h`, so an OpenSSL or wolfSSL backend
@@ -146,12 +196,13 @@ a outduct quic 'peer.example:4560' ''
 ```
 
 Flags (on the `quiccla` induct command): `-c`/`-k` cert/key, `-C` CA file,
-`-n` no-verify, `-A` ALPN, `-t` idle timeout (s), `-I` idle-session timeout
-(s, default 0: never), `-L` session limit (default 64), `-u` unreliable
-(datagram) service, `-r`/`-w` UDP socket receive/send buffer sizes in bytes
-(`SO_RCVBUF`/`SO_SNDBUF`; 0 = OS default), `-W count[:bytes]` transmission
-window (default `64:262144`), `-G reno|cubic|bbr` congestion control
-(default `cubic`).
+`-n` no-verify, `-E require|prefer|none` node ID authentication (default
+`require`; `-n` implies `none`), `-A` ALPN, `-t` idle timeout (s), `-I`
+idle-session timeout (s, default 0: never), `-L` session limit (default
+64), `-u` unreliable (datagram) service, `-r`/`-w` UDP socket receive/send
+buffer sizes in bytes (`SO_RCVBUF`/`SO_SNDBUF`; 0 = OS default),
+`-W count[:bytes]` transmission window (default `64:262144`),
+`-G reno|cubic|bbr` congestion control (default `cubic`).
 
 `-W` bounds how many transfers, and how many octets of their frames, may
 await acknowledgement on one session at once. A session carries about one
@@ -194,6 +245,9 @@ src/quictls_gnutls.c   GnuTLS backend
 src/quicsession.{c,h}  ngtcp2 engine: accepts and opens connections, one I/O
                        thread, session state machine, streams, datagrams
 src/quiccla.c          daemon (accepts + opens sessions, drains outducts)
+../tcpv4/src/tcpv4nodeid.c, ../tcpv4/src/tcpv4x509.c
+                       node IDs, and NODE-IDs in certificates (shared with
+                       the TCPCLv4 CLA, built here too)
 doc/*.pod              man page sources
 tests/loopback-quic/         single-node reliable loopback (.optional)
 tests/loopback-quic-dgram/   single-node unreliable loopback (.optional)
@@ -204,13 +258,16 @@ tests/protocol-quic/         error paths against a synthetic peer (.optional)
 tests/quicpeer.c             that peer: a scripted QUICCL client (not
                              installed)
 tests/bpsendreliable.c       sends one bundle ION re-forwards on failure
+tests/nodeid-quic/           two nodes: node ID authentication, each -E
+                             policy (.optional)
 tests/fuzz/                  libFuzzer target for the codec, and its corpus
 bench/bench-quic             throughput benchmark
 ```
 
 ## Testing
 
-- `make check` — codec round-trip unit tests for every message type, and a
+- `make check` — codec round-trip unit tests for every message type, unit
+  tests of the command-line parsing (`tests/quiccla_test.c`), and a
   replay of the fuzz corpus in `tests/fuzz`.
 - `make fuzz` — fuzzes the codec with libFuzzer, AddressSanitizer and UBSan
   for `FUZZ_TIME` seconds (default 60, `FUZZ_JOBS` workers), starting from
@@ -250,6 +307,16 @@ bench/bench-quic             throughput benchmark
   address getting four sessions in negotiation. Phases 1, 3 and 4 also
   check each session's counts as it ends. Phase 7 has the peer acknowledge
   a bundle while one of its own segments is half sent.
+- `tests/nodeid-quic` — two nodes: node 2 opens a session to node 1 and
+  sends it a bundle, and node 1, whose plan for node 2 names an address
+  where nothing answers, can answer only over that session. With
+  certificates naming each node, both bundles get through and each node
+  logs the other's node ID as authenticated; with certificates naming no
+  node, the default `-E require` refuses the session, `-E prefer` keeps it
+  inbound only at node 1 (node 2's bundle gets through, node 1's does not),
+  and `-E none` routes on the claim (both get through); a certificate naming
+  node 3 is refused, by node 1 when node 2 presents it and by node 2, under
+  `-E prefer`, when node 1 does.
 - `tests/dissect-quic` — captures a loopback session, decrypts it with the
   `SSLKEYLOGFILE` key log, and checks that the `quiccl-wireshark` dissector
   decodes the QUICCL messages. SKIPs without `tshark`, capture privilege, or
@@ -289,7 +356,12 @@ messages.
 Some behaviours are verified by inspection rather than by the automated
 suite, as they are awkward to drive with the standard BP tools:
 cumulative `XFER_ACK` transmission on partial transfers and `KEEPALIVE`
-emission on a long-idle session.
+emission on a long-idle session. So are two node ID rules a `quiccla` peer
+never puts to the test: that a client presenting no certificate is let
+through to be judged by `-E` (a `quiccla` always presents its own), and
+that bundle data a peer sends on a session it opened before this node's
+`SESS_INIT`, or after this node refused the session, ends the connection
+rather than being delivered.
 
 ## License
 

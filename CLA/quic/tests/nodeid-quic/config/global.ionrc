@@ -1,0 +1,5 @@
+# Contact plan for both nodes: each may send to the other, for an hour.
+m horizon +0
+a range   +0 +3600 1 2 1
+a contact +0 +3600 1 2 1000000
+a contact +0 +3600 2 1 1000000

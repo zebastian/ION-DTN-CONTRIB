@@ -4,7 +4,8 @@ quiccla - DTN QUIC convergence layer task
 
 =head1 SYNOPSIS
 
-B<quiccla> B<-c> I<cert> B<-k> I<key> [B<-C> I<cafile>] [B<-n>] [B<-u>]
+B<quiccla> B<-c> I<cert> B<-k> I<key> [B<-C> I<cafile>] [B<-n>]
+[B<-E> B<require>|B<prefer>|B<none>] [B<-u>]
 [B<-A> I<alpn>] [B<-r> I<bytes>] [B<-w> I<bytes>] [B<-t> I<idlesec>]
 [B<-W> I<count>[:I<bytes>]] [B<-G> B<reno>|B<cubic>|B<bbr>]
 I<host>[:I<port>]
@@ -29,11 +30,21 @@ A session B<quiccla> opens is for the node that the egress plan routes to
 that address.  If the peer's SESS_INIT names some other node, or no "ipn"
 node, B<quiccla> logs the address and both nodes, ends the session with a
 SESS_TERM ("Init failure"), and counts the dial as failed, so that it backs
-off before dialling that node again.  The node ID in SESS_INIT is the peer's
-own claim; the certificate does not vouch for it.
+off before dialling that node again.
+
+The node ID in SESS_INIT is the peer's own claim.  It is checked against the
+NODE-IDs of the peer's certificate - subjectAltName otherNames of type
+id-on-bundleEID (1.3.6.1.5.5.7.8.11), as RFC 9174 4.4.1 defines them for
+TCPCLv4 - and a certificate whose NODE-IDs name other nodes ends the session
+with a SESS_TERM ("Init failure").  One that names no node is dealt with as
+B<-E> says.  A session the peer opened carries bundles to the node it names
+only when its certificate authenticated that node, or under B<-E none>;
+otherwise it is inbound only.  Each session that comes up is logged with its
+peer, node and whether the node ID was authenticated.
 
 A certificate (B<-c>) and private key (B<-k>) are required, since the node
-accepts connections.  The duct name format is I<host>[:I<port>]; an empty
+accepts connections; they are also presented when a peer this node connects
+to asks for them.  The duct name format is I<host>[:I<port>]; an empty
 I<host> binds all interfaces.
 
 B<quiccla> is spawned automatically by B<bpadmin> in response to the 's'
@@ -56,12 +67,23 @@ Private key (PEM).  Required.
 =item B<-C> I<cafile>
 
 PEM file of trusted CA certificates, used both to verify peers that connect
-to this node and to verify peers this node connects to.
+to this node and to verify peers this node connects to; without it, the
+system trust store.  A peer that connects is asked for a certificate, and
+one it presents must verify.
 
 =item B<-n>
 
-Do not verify the certificate of a peer this node connects to; useful with
-self-signed certificates.
+Verify no peer's certificate; useful with self-signed certificates.  It
+implies B<-E none>, unless B<-E> is given too.
+
+=item B<-E> B<require>|B<prefer>|B<none>
+
+Node ID authentication: whether the peer's certificate has to carry the
+node ID the peer names in SESS_INIT as a NODE-ID.  B<require> (the default,
+as RFC 9174 4.4.5 recommends) ends a session whose peer's certificate names
+no node, or that presented none; B<prefer> keeps it, but a session the peer
+opened is then inbound only; B<none> does not check, and routes to the node
+the peer names.
 
 =item B<-u>
 

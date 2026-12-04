@@ -86,6 +86,25 @@ extern "C" {
 #define QUIC_MAX_ALPN_LEN     64
 
 /*
+ * The longest node ID a SESS_INIT may name and still be routed to:
+ * room for any ipn node ID, whose three numbers are 20 digits at most.
+ */
+#define QUIC_MAX_NODEID_LEN   128
+
+/*
+ * -E: how far a peer's certificate must vouch for the node ID it names
+ * in its SESS_INIT.  QUICCL leaves certificates to QUIC's TLS, so the
+ * NODE-ID of RFC 9174 4.4.1 and the policy of 4.4.4.3 are TCPCLv4's.
+ * REQUIRE ends a session whose peer's certificate carries no NODE-ID;
+ * PREFER keeps it, but one the peer opened is then inbound only; NONE
+ * routes on the node ID as claimed.  A certificate whose NODE-IDs name
+ * other nodes ends the session whatever the policy.
+ */
+#define QUIC_POL_REQUIRE      0
+#define QUIC_POL_PREFER	      1
+#define QUIC_POL_NONE	      2
+
+/*
  * Configuration parsed from command-line arguments.  A certificate and key
  * are required (used when accepting connections); when opening a connection
  * the peer certificate is verified against caFile unless noVerify is set.
@@ -97,7 +116,7 @@ typedef struct
 	char certFile[QUIC_MAX_PATH_LEN]; /* server cert (PEM). */
 	char keyFile[QUIC_MAX_PATH_LEN];  /* server key (PEM). */
 	char caFile[QUIC_MAX_PATH_LEN];	  /* trust anchors (PEM). */
-	int  noVerify;			  /* client: skip verify. */
+	int  noVerify;			  /* -n: verify no peer. */
 	char alpn[QUIC_MAX_ALPN_LEN];
 	int  idleSec;
 	int  unreliable;		  /* use QUIC datagrams, not streams. */
@@ -117,6 +136,9 @@ typedef struct
 
 	/* -L: sessions open at once. */
 	int maxSessions;
+
+	/* -E: node ID authentication, a QUIC_POL_ value. */
+	int eidPolicy;
 } QuicClaConfig;
 
 /*
@@ -244,13 +266,50 @@ static inline int parseQuicCc(const char *arg, QuicClaConfig *cfg)
 }
 
 /*
+ * The name of a QUIC_POL_ policy; and parse one, "require",
+ * "prefer" or "none", into *policy, returning 0, or -1.
+ */
+static inline const char *quicPolicyName(int policy)
+{
+	switch (policy)
+	{
+	case QUIC_POL_PREFER:
+		return "prefer";
+
+	case QUIC_POL_NONE:
+		return "none";
+
+	default:
+		return "require";
+	}
+}
+
+static inline int parseQuicPolicy(const char *arg, int *policy)
+{
+	int p;
+
+	for (p = QUIC_POL_REQUIRE; p <= QUIC_POL_NONE; p++)
+	{
+		if (strcmp(arg, quicPolicyName(p)) == 0)
+		{
+			*policy = p;
+			return 0;
+		}
+	}
+
+	return -1;
+}
+
+/*
  * Parse optional command-line arguments.
  *
  *   -c <certfile>  certificate (PEM)               [required]
  *   -k <keyfile>   private key (PEM)               [required]
  *   -C <cafile>    CA trust anchors (PEM)
  *   -A <alpn>      ALPN protocol id (default "quicclav1")
- *   -n             do not verify the peer certificate
+ *   -n             do not verify the peer certificate (implies -E none)
+ *   -E <policy>    node ID authentication: require (default), prefer,
+ *                  none
  *   -u             use the unreliable (QUIC datagram) service
  *   -S <bytes>     advertised Segment MRU (default = max bundle size)
  *   -r <bytes>     UDP socket receive buffer (SO_RCVBUF; 0 = OS default)
@@ -267,6 +326,7 @@ static inline int parseQuicCc(const char *arg, QuicClaConfig *cfg)
 static inline int parseQuicArgs(int argc, char *argv[], QuicClaConfig *cfg)
 {
 	int i;
+	int eidGiven = 0;
 
 	memset(cfg, 0, sizeof(QuicClaConfig));
 	cfg->port = QUIC_DEFAULT_PORT;
@@ -298,6 +358,16 @@ static inline int parseQuicArgs(int argc, char *argv[], QuicClaConfig *cfg)
 		else if (strcmp(argv[i], "-n") == 0)
 		{
 			cfg->noVerify = 1;
+		}
+		else if (strcmp(argv[i], "-E") == 0 && i + 1 < argc)
+		{
+			if (parseQuicPolicy(argv[++i], &cfg->eidPolicy) < 0)
+			{
+				putErrmsg("quiccla: bad -E policy.", argv[i]);
+				return -1;
+			}
+
+			eidGiven = 1;
 		}
 		else if (strcmp(argv[i], "-u") == 0)
 		{
@@ -363,6 +433,17 @@ static inline int parseQuicArgs(int argc, char *argv[], QuicClaConfig *cfg)
 			putErrmsg("quiccla: unknown argument.", argv[i]);
 			return -1;
 		}
+	}
+
+	/*
+	 * A NODE-ID is only as good as the certificate that carries it,
+	 * so -n, which gives up on checking certificates, gives up on
+	 * node IDs too, unless -E says otherwise.
+	 */
+
+	if (cfg->noVerify && !eidGiven)
+	{
+		cfg->eidPolicy = QUIC_POL_NONE;
 	}
 
 	return 0;

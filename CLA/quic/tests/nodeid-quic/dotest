@@ -1,0 +1,333 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 Sebastian Jennen
+#
+# Node ID authentication test for the QUIC CLA (quiccla).
+#
+# A peer names its node in its SESS_INIT, and the session carries that
+# node's bundles.  The name is the peer's claim, and no more, unless the
+# peer's certificate carries it as a NODE-ID, an id-on-bundleEID
+# otherName (RFC 9174 4.4.1; QUICCL leaves certificates to QUIC's TLS);
+# otherwise any peer could name itself as some node and collect that
+# node's traffic (RFC 9174 7.9).
+#
+# Node 2 opens a session to node 1 and sends a bundle over it.  Node 1's
+# plan for node 2 names an address where nothing answers, so node 1's
+# bundle for node 2 gets through only if node 1 routes it over the
+# session node 2 opened.  Six phases:
+#
+#   1. certificates naming each node, default policy (-E require): both
+#      bundles get through, each node having authenticated the other.
+#   2. certificates naming no node, default policy: node 1 refuses the
+#      session, and no bundle gets through.
+#   3. the same under -E prefer: node 2's bundle gets through, but node
+#      1 holds the session inbound only, so its own bundle does not.
+#   4. the same under -E none: node 1 routes on the node ID node 2
+#      claims, and both bundles get through.
+#   5. node 2's certificate names node 3, default policy: node 1 refuses
+#      the session, and no bundle gets through.
+#   6. node 1's certificate names node 3, under -E prefer: node 2
+#      refuses the session it opened, whatever the policy.
+#
+# Requires openssl (1.1.1+ for -addext) plus the standard bp test tools.
+#
+
+# Tear ION down on every exit path, a skip or a failure included.
+trap 'killm f >/dev/null 2>&1' EXIT
+
+HERE=$PWD
+export ION_NODE_LIST_DIR="$HERE"
+
+PORT1="${QUIC_PORT:-4671}"	  # node 1's induct
+PORT2="${QUIC_PEER_PORT:-4672}"	  # node 2's induct
+DEAD="${QUIC_DEAD_PORT:-4673}"	  # node 1's plan for node 2: no one
+CONFIGDIR="./config"
+
+# Short path: ION caps an induct command at 255 characters.
+CERTDIR="${TMPDIR:-/tmp}/quiccla-nodeid"
+TRUST="$CERTDIR/trust.pem"
+
+echo "########################################"
+echo
+pwd | sed "s/\/.*\///" | xargs echo "NAME: "
+echo
+echo "PURPOSE: Testing that quiccla routes to a peer only on a node ID its"
+echo "         certificate authenticates, as -E has it."
+echo
+echo "########################################"
+
+FAIL=0
+fail() { echo "FAILURE: $1"; FAIL=1; }
+pass() { echo "  PASS: $1"; }
+
+for t in quiccla openssl ionadmin bpadmin ipnadmin killm bpsendfile \
+    bprecvfile; do
+    if ! command -v "$t" >/dev/null 2>&1; then
+        echo "SKIP: '$t' not found."
+        exit 2
+    fi
+done
+
+echo "Killing old ION..."
+./cleanup
+sleep 1
+
+rm -rf "$CERTDIR"
+mkdir -p "$CERTDIR" || { echo "SKIP: cannot create $CERTDIR."; exit 2; }
+
+# mkcert <name> [<node>]: a self-signed certificate for 127.0.0.1, with
+# the profile RFC 9174 4.4.2 asks for, naming the node as a NODE-ID when
+# one is given.
+mkcert()
+{
+    _mc_san="DNS:localhost,IP:127.0.0.1"
+    if [ -n "$2" ]; then
+        _mc_san="$_mc_san,otherName:1.3.6.1.5.5.7.8.11;IA5:ipn:$2.0"
+    fi
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
+        -keyout "$CERTDIR/$1.key" -out "$CERTDIR/$1.pem" -days 1 -nodes \
+        -subj "/CN=localhost" -addext "subjectAltName=$_mc_san" \
+        -addext "extendedKeyUsage=serverAuth,clientAuth,1.3.6.1.5.5.7.3.35" \
+        >/dev/null 2>&1
+    [ -s "$CERTDIR/$1.pem" ] && [ -s "$CERTDIR/$1.key" ]
+}
+
+# has_nodeid <name>: whether the certificate carries id-on-bundleEID.
+has_nodeid()
+{
+    openssl x509 -in "$CERTDIR/$1.pem" -outform DER 2>/dev/null |
+        od -A n -t x1 | tr -d ' \n' | grep -q '06082b0601050507080b'
+}
+
+echo "Generating certificates..."
+if ! mkcert n1 1 || ! mkcert n2 2 || ! mkcert n3 3 || ! mkcert p1 ||
+        ! mkcert p2; then
+    echo "SKIP: could not generate the certificates."
+    exit 2
+fi
+if ! has_nodeid n1 || has_nodeid p1; then
+    echo "SKIP: openssl did not encode the NODE-IDs as asked."
+    exit 2
+fi
+cat "$CERTDIR/n1.pem" "$CERTDIR/n2.pem" "$CERTDIR/n3.pem" \
+    "$CERTDIR/p1.pem" "$CERTDIR/p2.pem" > "$TRUST"
+
+dd if=/dev/urandom of=sendfile1 bs=512 count=1 2>/dev/null
+dd if=/dev/urandom of=sendfile2 bs=512 count=1 2>/dev/null
+
+# await_node <n>: until node n's forwarder and QUIC daemon are running.
+await_node()
+{
+    _an_i=0
+    while [ "$_an_i" -lt 50 ]; do
+        _an_i=$((_an_i + 1))
+        if grep -q "ipnfw is running" "node$1/ion.log" 2>/dev/null &&
+                grep -q "quiccla is running" "node$1/ion.log"; then
+            return 0
+        fi
+
+        sleep 0.2
+    done
+
+    return 1
+}
+
+# start_node <n> <cert> <flags>: node n, its quiccla presenting the named
+# certificate, with the given flags.
+start_node()
+{
+    _sn_cmd="quiccla -c $CERTDIR/$2.pem -k $CERTDIR/$2.key -C $TRUST$3"
+    if [ "${#_sn_cmd}" -gt 255 ]; then
+        echo "  The induct command is too long for ION; TMPDIR is too"
+        echo "  long a path ($CERTDIR)."
+        return 1
+    fi
+    rm -rf "node$1"
+    mkdir -p "node$1"
+    for _sn_f in ionconfig ionrc bprc ipnrc; do
+        _sn_in="$CONFIGDIR/node$1.$_sn_f"
+        [ -f "$_sn_in" ] || _sn_in="$CONFIGDIR/node.$_sn_f"
+        sed -e "s|NODE|$1|g" -e "s|PORT1|$PORT1|g" -e "s|PORT2|$PORT2|g" \
+            -e "s|DEAD|$DEAD|g" -e "s|CLICMD|$_sn_cmd|g" \
+            "$_sn_in" > "node$1/node.$_sn_f"
+    done
+    (
+        cd "node$1" || exit 1
+        ionadmin node.ionrc >/dev/null 2>&1
+        ionadmin ../config/global.ionrc >/dev/null 2>&1
+        bpadmin node.bprc >/dev/null 2>&1
+        ipnadmin node.ipnrc >/dev/null 2>&1
+    )
+    await_node "$1"
+}
+
+# Stop both nodes the way an operator would, so that a quiccla run under
+# valgrind can still report what it leaked; then make sure.
+stop_nodes()
+{
+    pkill -x bprecvfile 2>/dev/null
+    (cd node1 2>/dev/null && ionstop >/dev/null 2>&1) &
+    (cd node2 2>/dev/null && ionstop >/dev/null 2>&1) &
+    wait
+    pkill -9 -x quiccla 2>/dev/null
+    killm f >/dev/null 2>&1
+    sleep 1
+}
+
+# await_file <file> <source> <cap>: until file is a copy of source, for
+# at most cap seconds, or until either node logs that it refused a
+# session, after which no bundle is coming.
+await_file()
+{
+    _af_i=0
+    while [ "$_af_i" -lt $(($3 * 10)) ]; do
+        _af_i=$((_af_i + 1))
+        if [ -f "$1" ] && cmp -s "$2" "$1"; then
+            return 0
+        fi
+
+        if grep -q "ending the session" node1/ion.log node2/ion.log \
+                2>/dev/null; then
+            return 1
+        fi
+
+        sleep 0.1
+    done
+
+    return 1
+}
+
+# run_phase <n> <what> <cert1> <flags1> <cert2> <flags2>: start both
+# nodes, have node 2 send node 1 a bundle and then node 1 send node 2
+# one; got21 and got12 say which arrived.
+run_phase()
+{
+    echo "Phase $1: $2..."
+    stop_nodes
+    got21=0
+    got12=0
+    if ! start_node 1 "$3" "$4" || ! start_node 2 "$5" "$6"; then
+        fail "phase $1: the nodes did not start."
+        tail -5 node1/ion.log node2/ion.log 2>/dev/null
+        return
+    fi
+
+    (cd node1 && exec bprecvfile ipn:1.1 1) &
+    (cd node2 && exec bprecvfile ipn:2.1 1) &
+    sleep 1
+    (cd node2 && bpsendfile ipn:2.2 ipn:1.1 ../sendfile2 >/dev/null 2>&1)
+    if await_file node1/testfile1 sendfile2 8; then
+        got21=1
+        (cd node1 && bpsendfile ipn:1.2 ipn:2.1 ../sendfile1 >/dev/null 2>&1)
+        await_file node2/testfile1 sendfile1 6 && got12=1
+    fi
+}
+
+# logged <n> <text>: whether node n's log holds the text.
+logged()
+{
+    grep -F -q "$2" "node$1/ion.log"
+}
+
+# --- 1: NODE-IDs, default policy ---------------------------------------
+run_phase 1 "certificates naming each node, default policy" n1 "" n2 ""
+if [ "$got21" = 1 ] && [ "$got12" = 1 ]; then
+    pass "both bundles got through."
+else
+    fail "bundles through: node 2 to 1 $got21, node 1 to 2 $got12."
+fi
+if logged 1 "session with 127.0.0.1:$PORT2, node ipn:2.0 (node ID \
+authenticated, bidirectional)" && logged 2 "session with \
+127.0.0.1:$PORT1, node ipn:1.0 (node ID authenticated, bidirectional)"
+then
+    pass "each node authenticated the other's node ID."
+else
+    fail "node IDs not reported authenticated:"
+    grep -h "session with" node1/ion.log node2/ion.log | sed 's/^/    | /'
+fi
+
+# --- 2: no NODE-ID, default policy -------------------------------------
+run_phase 2 "certificates naming no node, default policy" p1 "" p2 ""
+if logged 1 "127.0.0.1:$PORT2 names itself ipn:2.0, but its certificate \
+carries no NODE-ID, which -E require asks for; ending the session."; then
+    pass "node 1 refused the session, saying why."
+else
+    fail "node 1 did not refuse the session for want of a NODE-ID."
+fi
+if [ "$got21" = 0 ] && ! grep -q "session with" node1/ion.log; then
+    pass "no session came up, and no bundle got through."
+else
+    fail "a session came up, or a bundle got through ($got21)."
+fi
+
+# --- 3: no NODE-ID, -E prefer ------------------------------------------
+run_phase 3 "certificates naming no node, -E prefer" p1 " -E prefer" \
+    p2 " -E prefer"
+if [ "$got21" = 1 ]; then
+    pass "node 2's bundle got through."
+else
+    fail "node 2's bundle did not get through under -E prefer."
+fi
+if logged 1 "node ipn:2.0 (node ID not authenticated, inbound only)"; then
+    pass "node 1 holds the session node 2 opened inbound only."
+else
+    fail "node 1 did not hold the session inbound only."
+    grep -h "session with" node1/ion.log | sed 's/^/    | /'
+fi
+if [ "$got12" = 0 ]; then
+    pass "node 1's bundle did not go over it."
+else
+    fail "node 1 routed to a node ID nothing authenticated."
+fi
+
+# --- 4: no NODE-ID, -E none --------------------------------------------
+run_phase 4 "certificates naming no node, -E none" p1 " -E none" \
+    p2 " -E none"
+if [ "$got21" = 1 ] && [ "$got12" = 1 ]; then
+    pass "both bundles got through, routed on the claimed node ID."
+else
+    fail "bundles through: node 2 to 1 $got21, node 1 to 2 $got12."
+fi
+if logged 1 "node ipn:2.0 (node ID not authenticated, bidirectional)"; then
+    pass "node 1 reported the node ID unauthenticated."
+else
+    fail "node 1 did not report the session as expected."
+fi
+
+# --- 5: node 2's certificate names node 3 ------------------------------
+run_phase 5 "node 2's certificate names node 3, default policy" n1 "" \
+    n3 ""
+if logged 1 "127.0.0.1:$PORT2 names itself ipn:2.0, but its \
+certificate's NODE-IDs name other nodes; ending the session."; then
+    pass "node 1 refused node 2, saying why."
+else
+    fail "node 1 did not refuse a certificate naming another node."
+fi
+if [ "$got21" = 0 ]; then
+    pass "no bundle got through."
+else
+    fail "a bundle got through a session that should have been refused."
+fi
+
+# --- 6: node 1's certificate names node 3 ------------------------------
+run_phase 6 "node 1's certificate names node 3, -E prefer" n3 \
+    " -E prefer" n2 " -E prefer"
+if logged 2 "127.0.0.1:$PORT1 names itself ipn:1.0, but its \
+certificate's NODE-IDs name other nodes; ending the session."; then
+    pass "node 2 refused the session it opened, under -E prefer."
+else
+    fail "node 2 did not refuse a peer whose certificate names another \
+node."
+fi
+if [ "$got21" = 0 ]; then
+    pass "no bundle got through."
+else
+    fail "a bundle got through a session that should have been refused."
+fi
+
+echo "Cleaning up..."
+stop_nodes
+./cleanup
+rm -rf "$CERTDIR" sendfile1 sendfile2
+
+exit $FAIL

@@ -12,6 +12,7 @@
 
 #include "quicudp.h"
 #include <errno.h>
+#include <netdb.h>
 #include <netinet/udp.h>
 #include <stdint.h>
 #include <string.h>
@@ -318,4 +319,23 @@ int quicUdpForEachPacket(uint8_t *buf, size_t n, int seg,
 	}
 
 	return 0;
+}
+
+void quicUdpAddrName(const struct sockaddr *sa, socklen_t len, char *name,
+		size_t size)
+{
+	char host[NI_MAXHOST];
+	char port[NI_MAXSERV];
+
+	if (sa == NULL ||
+			getnameinfo(sa, len, host, sizeof host, port, sizeof port,
+					NI_NUMERICHOST | NI_NUMERICSERV) != 0)
+	{
+		istrcpy(name, "?", size);
+		return;
+	}
+
+	isprintf(name, (int) size,
+			sa->sa_family == AF_INET6 ? "[%s]:%s" : "%s:%s", host,
+			port);
 }

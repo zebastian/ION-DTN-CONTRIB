@@ -4,7 +4,13 @@
 # ION header that ION does not install; a copy is vendored under the top-level
 # include/ (see include/README).
 
-AM_CPPFLAGS = -I$(top_srcdir)/include $(ION_CFLAGS) $(QUIC_CFLAGS)
+# The node ID and certificate units of the TCPCLv4 CLA (see below), by an
+# absolute path: the dependency files record it, and must still hold in a
+# copy of this directory (misc/analyze, misc/valgrind).
+TCPV4_SRC = $(abs_top_srcdir)/CLA/tcpv4/src
+
+AM_CPPFLAGS = -I$(top_srcdir)/include -I$(TCPV4_SRC) $(ION_CFLAGS) \
+	$(QUIC_CFLAGS)
 
 bin_PROGRAMS = quiccla
 
@@ -15,8 +21,18 @@ noinst_HEADERS = src/quiccla.h src/quicsession.h src/quictls.h \
 # wolfSSL quictls_*.c can be swapped in here behind the same interface).
 QUIC_TLS_SOURCES = src/quictls_gnutls.c
 
+# QUICCL leaves certificates to QUIC's TLS, so a peer's node ID is
+# authenticated as RFC 9174 has TCPCLv4 do it.  The TCPCLv4 CLA's units for
+# that are free of any dependency, and are compiled here from CLA/tcpv4/src
+# rather than copied, so that a fix to one is a fix to both; CLA/tcpv4's
+# make check and make fuzz test them.  vpath finds them there, and their
+# objects stay in this directory.
+vpath tcpv4%.c $(TCPV4_SRC)
+TCPV4_SHARED_SOURCES = tcpv4nodeid.c tcpv4x509.c
+
 quiccla_SOURCES = src/quiccla.c src/quicsession.c src/quicmsg.c \
 	src/quicudp.c $(QUIC_TLS_SOURCES)
+nodist_quiccla_SOURCES = $(TCPV4_SHARED_SOURCES)
 quiccla_LDADD = $(ION_LIBS) $(QUIC_LIBS) -lpthread
 
 # --- unit tests (make check) --- #
@@ -43,6 +59,13 @@ tests_quicpeer_LDADD = $(QUIC_LIBS)
 noinst_PROGRAMS += tests/bpsendreliable
 tests_bpsendreliable_SOURCES = tests/bpsendreliable.c
 tests_bpsendreliable_LDADD = $(ION_LIBS)
+
+# quiccla.h's command-line parsers need ION's headers but none of its
+# libraries: the test defines the two ION functions they call.
+check_PROGRAMS += quiccla_test
+TESTS += quiccla_test
+quiccla_test_SOURCES = tests/quiccla_test.c
+quiccla_test_CPPFLAGS = -I$(srcdir)/src $(AM_CPPFLAGS)
 
 # --- fuzzing --- #
 # tests/fuzz/fuzz_quicmsg.c is a libFuzzer entry point over src/quicmsg.c.

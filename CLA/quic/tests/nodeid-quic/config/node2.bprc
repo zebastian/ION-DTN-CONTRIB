@@ -1,0 +1,10 @@
+# bprc for node 2, which opens the sessions.  PORT1, PORT2 and CLICMD
+# are substituted by dotest.
+1
+a scheme ipn 'ipnfw' 'ipnadminep'
+a endpoint ipn:2.1 q
+a endpoint ipn:2.2 q
+a protocol quic
+a induct  quic 127.0.0.1:PORT2 'CLICMD'
+a outduct quic 127.0.0.1:PORT1 ''
+s

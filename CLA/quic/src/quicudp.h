@@ -111,6 +111,13 @@ int quicUdpForEachPacket(uint8_t *buf, size_t n, int seg,
 		int (*cb)(void *user, const uint8_t *pkt, size_t len),
 		void *user);
 
+/*
+ * Write the address sa (len octets) as text for a log: "host:port",
+ * numeric, an IPv6 host in brackets.  name is always terminated.
+ */
+void quicUdpAddrName(const struct sockaddr *sa, socklen_t len, char *name,
+		size_t size);
+
 #ifdef __cplusplus
 }
 #endif

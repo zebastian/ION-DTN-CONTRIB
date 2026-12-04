@@ -37,6 +37,7 @@
 #include "quictls.h"
 #include "quicudp.h"
 #include "sdrxn.h"
+#include "tcpv4nodeid.h"
 
 /*
  * One queued outbound QUIC DATAGRAM (a single XFER_SEGMENT) for the
@@ -116,8 +117,11 @@ typedef struct QuicConn
 	int			clientRole; /* 1 = we opened it (active). */
 	char			peerHost[QUIC_MAX_HOST_LEN]; /* opened to. */
 	int			peerPort;		     /* opened to. */
-	uvast			dialNode; /* node the egress plan dialled. */
-	uvast			peerNode; /* peer node nbr from SESS_INIT. */
+	uvast			dialNode;  /* node the egress plan dialled. */
+	uvast			peerNode;  /* peer node nbr from SESS_INIT. */
+	uvast			routeNode; /* it carries bundles to; 0: none. */
+	int			nodeIdAuthenticated; /* by the peer's cert. */
+	int			refused;  /* at SESS_INIT: carries nothing. */
 	int			sendBusy; /* a sender holds this conn. */
 
 	/* QUICCL session state (draft-caini-dtn-quiccl). */
@@ -513,41 +517,115 @@ static void sessNegotiate(QuicConn *qc, const QuicSessInit *peer)
 }
 
 /*
- * Record the peer's node number from its SESS_INIT node id (an
- * "ipn:<node>.<service>" EID), so the engine can match a session to the
- * egress plan for that node.
+ * Read the node ID of the peer's SESS_INIT into claimed (left empty
+ * when it names none, or one too long to be an ipn node ID), and the
+ * node number it names into qc->peerNode: quiccla keys nodes by ION's
+ * ipn node numbers, which have the default allocator, so any other
+ * node ID names no node it can route to.  Returns -1 when the node ID
+ * is no URI at all (RFC 9174 4.6, which the draft follows), so that
+ * neither a NUL, which would shorten it, nor a control character
+ * reaches the log.
  */
 
-static void notePeerNode(QuicConn *qc, const QuicSessInit *peer)
+static int readPeerNode(QuicConn *qc, const QuicSessInit *peer, char *claimed)
 {
-	char  idbuf[64];
-	char *end;
-	int   len;
-	uvast node = 0;
+	uint64_t allocator;
+	uint64_t node;
 
-	if (peer->nodeId == NULL || peer->nodeIdLen <= 4)
+	claimed[0] = '\0';
+	if (peer->nodeIdLen == 0)
 	{
-		return;
+		return 0; /* The draft lets a peer name no node ID. */
 	}
 
-	len = peer->nodeIdLen < (int) sizeof(idbuf) - 1 ?
-			peer->nodeIdLen :
-			(int) sizeof(idbuf) - 1;
-	memcpy(idbuf, peer->nodeId, len);
-	idbuf[len] = '\0';
-	if (strncmp(idbuf, "ipn:", 4) == 0)
+	if (!tcpv4NodeIdIsWellFormed(peer->nodeId, peer->nodeIdLen))
 	{
-		errno = 0;
-		node = strtoull(idbuf + 4, &end, 10);
-		if (errno == 0 && end != idbuf + 4 &&
-				(*end == '.' || *end == '\0'))
+		return -1;
+	}
+
+	if (peer->nodeIdLen < QUIC_MAX_NODEID_LEN)
+	{
+		memcpy(claimed, peer->nodeId, peer->nodeIdLen);
+		claimed[peer->nodeIdLen] = '\0';
+		if (tcpv4NodeIdIpn(claimed, &allocator, &node) && allocator == 0)
 		{
-			qc->peerNode = node;
+			qc->peerNode = (uvast) node;
 		}
+	}
+
+	return 0;
+}
+
+/*
+ * Check the node ID the peer names against the NODE-IDs of its
+ * certificate (RFC 9174 4.4.4.3), as -E has it.  Returns NULL when
+ * the session may go on, with nodeIdAuthenticated set if the
+ * certificate vouched for the node ID; otherwise why it may not.
+ */
+
+static const char *authenticatePeer(QuicConn *qc, const char *claimed)
+{
+	QuicSession *s = qc->owner;
+	int	     require = (s->cfg.eidPolicy == QUIC_POL_REQUIRE);
+
+	/*
+	 * Only a certificate that was itself verified can vouch for
+	 * anything, so under -n the node ID is never authenticated; nor
+	 * under -E none, which does not ask; and a peer that names no
+	 * node ID claims nothing to authenticate.
+	 */
+
+	if (s->cfg.noVerify || s->cfg.eidPolicy == QUIC_POL_NONE ||
+			claimed[0] == '\0')
+	{
+		return NULL;
+	}
+
+	switch (quicTlsMatchNodeId(qc->tls, claimed))
+	{
+	case QUIC_NODEID_SUCCESS:
+		qc->nodeIdAuthenticated = 1;
+		return NULL;
+
+	case QUIC_NODEID_FAILURE:
+		/*
+		 * The certificate says who the peer is, and it is not
+		 * the node it names: refused whatever the policy.
+		 */
+
+		return "but its certificate's NODE-IDs name other nodes";
+
+	case QUIC_NODEID_ABSENT:
+		return require ? "but its certificate carries no NODE-ID, which"
+				 " -E require asks for" :
+				 NULL;
+
+	default: /* No verified certificate: a client that had none. */
+		return require ? "but it presented no certificate, which -E"
+				 " require asks for" :
+				 NULL;
 	}
 }
 
 static int sendSessTerm(QuicConn *qc, uint8_t reason, int reply);
+
+/*
+ * End a session at SESS_INIT with "Init failure", its reason logged
+ * already.  It carries no bundle either way (recvStreamDataCb), and a
+ * dial it was counts as failed.
+ */
+
+static int refuseSession(QuicConn *qc)
+{
+	QuicSession *s = qc->owner;
+
+	pthread_mutex_lock(&s->mutex);
+	qc->refused = 1;
+	qc->sessState = QSS_ENDING;
+	pthread_cond_broadcast(&s->cond);
+	pthread_mutex_unlock(&s->mutex);
+	return sendSessTerm(qc, QMSG_TERM_INIT_FAILURE, 0);
+}
 
 /*
  * Log that the peer of a session this node opened is not the node the
@@ -577,12 +655,65 @@ static void noteWrongNode(const QuicConn *qc)
 	writeMemo(memo);
 }
 
+/*
+ * Log who the peer of a session that has come up is, and whether it
+ * carries bundles to it.
+ */
+
+static void noteSession(const QuicConn *qc, const char *name, const char *claimed)
+{
+	char	    memo[QUIC_MAX_NODEID_LEN + QUIC_MAX_HOST_LEN + 128];
+	const char *security;
+
+	if (!quicTlsPeerAuthenticated(qc->tls))
+	{
+		security = "peer not verified";
+	}
+	else if (qc->nodeIdAuthenticated)
+	{
+		security = "node ID authenticated";
+	}
+	else
+	{
+		security = "node ID not authenticated";
+	}
+
+	isprintf(memo, sizeof memo,
+			"[i] quic: session with %s, node %s (%s, %s).", name,
+			claimed[0] ? claimed : "unnamed", security,
+			qc->routeNode ? "bidirectional" : "inbound only");
+	writeMemo(memo);
+}
+
 static int handleSessInit(QuicConn *qc, const QuicSessInit *peer)
 {
 	QuicSession *s = qc->owner;
+	char	     claimed[QUIC_MAX_NODEID_LEN];
+	char	     name[QUIC_MAX_HOST_LEN + 16];
+	char	     memo[QUIC_MAX_NODEID_LEN + QUIC_MAX_HOST_LEN + 128];
+	const char  *why;
 
 	sessNegotiate(qc, peer);
-	notePeerNode(qc, peer);
+	quicUdpAddrName((const struct sockaddr *) &qc->remote, qc->remoteLen,
+			name, sizeof name);
+	if (readPeerNode(qc, peer, claimed) < 0)
+	{
+		writeMemoNote("[?] quic: ending a session whose SESS_INIT holds"
+			      " a malformed node ID;",
+				name);
+		return refuseSession(qc);
+	}
+
+	why = authenticatePeer(qc, claimed);
+	if (why != NULL)
+	{
+		isprintf(memo, sizeof memo,
+				"[?] quic: %s names itself %s, %s; ending the"
+				" session.",
+				name, claimed, why);
+		writeMemo(memo);
+		return refuseSession(qc);
+	}
 
 	/*
 	 * A session this node opened is for the node its egress plan
@@ -598,11 +729,7 @@ static int handleSessInit(QuicConn *qc, const QuicSessInit *peer)
 	if (qc->clientRole && qc->peerNode != qc->dialNode)
 	{
 		noteWrongNode(qc);
-		pthread_mutex_lock(&s->mutex);
-		qc->sessState = QSS_ENDING;
-		pthread_cond_broadcast(&s->cond);
-		pthread_mutex_unlock(&s->mutex);
-		return sendSessTerm(qc, QMSG_TERM_INIT_FAILURE, 0);
+		return refuseSession(qc);
 	}
 
 	/*
@@ -618,12 +745,32 @@ static int handleSessInit(QuicConn *qc, const QuicSessInit *peer)
 		}
 	}
 
+	/*
+	 * The node this session carries bundles to.  One this node
+	 * opened is for the node its plan dialled, as the peer has just
+	 * confirmed.  One the peer opened is for the node the peer names
+	 * only if its certificate vouched for that, or -E none trusts
+	 * the claim: else any peer could name itself as some node and
+	 * collect that node's traffic (RFC 9174 7.9).  It is then
+	 * inbound only, and still delivers bundles to this node.
+	 */
+
 	pthread_mutex_lock(&s->mutex);
+	if (qc->clientRole)
+	{
+		qc->routeNode = qc->dialNode;
+	}
+	else if (qc->nodeIdAuthenticated || s->cfg.eidPolicy == QUIC_POL_NONE)
+	{
+		qc->routeNode = qc->peerNode;
+	}
+
 	qc->sessState = QSS_ESTABLISHED;
 	pthread_cond_broadcast(&s->cond);
 	pthread_mutex_unlock(&s->mutex);
 	qc->lastXfer = quicNow();
 	qc->established = 1;
+	noteSession(qc, name, claimed);
 	return 0;
 }
 
@@ -1462,6 +1609,20 @@ static int recvStreamDataCb(ngtcp2_conn *conn, uint32_t flags,
 	else if (datalen > 0)
 	{
 		/*
+		 * Bundles come only over a session whose SESS_INITs have
+		 * settled who the peer is: a peer that opened it waits
+		 * for this node's SESS_INIT before sending any, and one
+		 * refused at SESS_INIT carries none.
+		 */
+
+		if (qc->refused ||
+				(!qc->clientRole &&
+						qc->sessState == QSS_CONNECTING))
+		{
+			return NGTCP2_ERR_CALLBACK_FAILURE;
+		}
+
+		/*
 		 * One of the peer's data streams carries its bundles;
 		 * track the current transfer's stream so XFER_ACKs go
 		 * back on it.  Transfers do not interleave - a sender
@@ -1676,6 +1837,11 @@ static int recvDatagramCb(ngtcp2_conn *conn, uint32_t flags,
 
 	(void) conn;
 	(void) flags;
+
+	if (qc->refused || (!qc->clientRole && qc->sessState == QSS_CONNECTING))
+	{
+		return 0; /* Dropped, as recvStreamDataCb says. */
+	}
 
 	hdr = quicMsgDecodeXferSegmentHdr(data, datalen, &seg);
 	if (hdr <= 0 || (size_t) (datalen - hdr) < seg.segmentLength)
@@ -3511,7 +3677,7 @@ static QuicConn *claimReadyConn(QuicSession *s, uvast nodeNbr, int *exists)
 	*exists = 0;
 	for (qc = s->conns; qc != NULL; qc = qc->next)
 	{
-		if (qc->failed || qc->peerNode != nodeNbr)
+		if (qc->failed || qc->routeNode != nodeNbr)
 		{
 			continue;
 		}

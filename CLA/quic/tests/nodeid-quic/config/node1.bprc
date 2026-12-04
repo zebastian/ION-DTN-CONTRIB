@@ -1,0 +1,11 @@
+# bprc for node 1.  Its plan for node 2 names an address where nothing
+# answers, so a bundle reaches node 2 only over a session node 2 opened.
+# PORT1, DEAD and CLICMD are substituted by dotest.
+1
+a scheme ipn 'ipnfw' 'ipnadminep'
+a endpoint ipn:1.1 q
+a endpoint ipn:1.2 q
+a protocol quic
+a induct  quic 127.0.0.1:PORT1 'CLICMD'
+a outduct quic 127.0.0.1:DEAD ''
+s

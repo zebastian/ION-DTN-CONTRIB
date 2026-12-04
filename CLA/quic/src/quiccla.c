@@ -461,10 +461,13 @@ int main(int argc, char *argv[])
 
 	if (ductName == NULL)
 	{
-		PUTS("Usage: quiccla -c cert -k key [-C cafile] [-n] [-u] "
-		     "[-A alpn] [-t idlesec] [-I sessidlesec] "
-		     "[-L sessions] [-W count[:bytes]] "
+		PUTS("Usage: quiccla -c cert -k key [-C cafile] [-n] "
+		     "[-E require|prefer|none] [-u] [-A alpn] [-t idlesec] "
+		     "[-I sessidlesec] [-L sessions] [-W count[:bytes]] "
 		     "[-G reno|cubic|bbr] <host[:port]>");
+		PUTS("  -E: whether a peer's certificate must name the node "
+		     "it claims to be before bundles are routed to it "
+		     "(default require; -n implies none).");
 		PUTS("  -L bounds the sessions open at once (default 64); "
 		     "one past it is refused with SESS_TERM \"Busy\".");
 		PUTS("  -I ends a session that has carried no transfer "
@@ -553,8 +556,10 @@ int main(int argc, char *argv[])
 
 		isprintf(txt, sizeof(txt),
 				"[i] quiccla is running, duct '%s', congestion "
-				"control %s.",
-				ductName, quicCcName(cfg.ccAlgo));
+				"control %s, node ID policy %s%s.",
+				ductName, quicCcName(cfg.ccAlgo),
+				quicPolicyName(cfg.eidPolicy),
+				cfg.noVerify ? " (peers not verified)" : "");
 		writeMemo(txt);
 	}
 
