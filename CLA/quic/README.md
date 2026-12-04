@@ -353,8 +353,12 @@ tests/certprofile-quic/      certificate profile, key usage, -B (.optional)
 tests/revocation-quic/       path validation against a CRL, -R (.optional)
 tests/unplanned-quic/        an outduct no plan cites, behind quotaclo and
                              zclo (.optional)
+tests/latency-quic/          latency guard: warm, loaded, delayed, new
+                             session (.optional)
 tests/fuzz/                  libFuzzer target for the codec, and its corpus
 bench/bench-quic             throughput benchmark
+bench/bench-quic-latency     round-trip latency: idle, new session, under
+                             load, over a delayed link
 ```
 
 ## Testing
@@ -428,10 +432,79 @@ bench/bench-quic             throughput benchmark
   streamed bundles must arrive, and `quiccla` must have opened a session to
   the duct's address for node `ipn:1.0`. A case whose daemons aren't built
   or installed is skipped.
+- `tests/latency-quic` — a guard on how long a bundle takes. It pings
+  `bpecho` across the loopback and fails when the median round trip passes
+  its limit: 10 ms on a warm session (p90 25 ms), 15 ms beside a 50 Mbit/s
+  bulk stream, 50 + 10 ms over a link netem delays 25 ms each way, and 45 ms
+  on a session the ping has to open (`quiccla` restarted before each). The
+  first three are about ten times what an idle desktop measures (see
+  "Latency" below), headroom for slower or busier machines; the last leaves
+  less over its 23 ms, which looks like a timer rather than work, so that a
+  second such wait fails it. `LATENCY_SCALE` multiplies every limit; a
+  phase over its limit is measured again before it fails; under `vgcheck`
+  it measures without applying limits. It runs itself in private
+  namespaces, so it can neither stop nor be stopped by another node on the
+  host.
 - `tests/dissect-quic` — captures a loopback session, decrypts it with the
   `SSLKEYLOGFILE` key log, and checks that the `quiccl-wireshark` dissector
   decodes the QUICCL messages. SKIPs without `tshark`, capture privilege, or
   the dissector plugin (see below).
+
+## Benchmarking
+
+`bench/bench-quic` sweeps bundle size over the loopback and reports how many
+bundles a link moves.
+
+### Latency
+
+`bench/bench-quic-latency` measures how long one bundle takes instead, as
+`bench-tcpv4-latency` does for TCPCLv4. It pings across a single-node
+loopback, `bping` -> CL -> `bpecho` -> CL -> `bping`, so every sample is a
+round trip that crosses the convergence layer twice, and it reports
+min/p50/p90/p99/max per mode and scenario: an idle link swept over payload
+sizes; a ping that has to open the session (`quiccla` is stopped and started
+before each one, since its keepalive holds an idle session open); pings
+beside a `bpdriver` bulk stream, at standard and expedited priority; and a
+link netem delays. It runs itself in private namespaces, so it cannot meet
+another ION node on the host, and netem needs no root there.
+
+A 24-thread x86-64 desktop, 100 pings a row (10 on a new session), round
+trip p50 / p99 in ms:
+
+| scenario | quic | TCPCLv3 (`tcpcli`) |
+|----------|-----:|-------------------:|
+| idle, 64 B | 0.71 / 1.01 | 82.0 / 83.3 |
+| idle, 8 KiB | 0.73 / 0.98 | 81.9 / 83.2 |
+| new session | 23.4 / 24.6 | - |
+| beside 100 Mbit/s of 64 KiB bundles | 0.68 / 1.06 | 3.16 / 5.98 |
+| beside ~383 Mbit/s, standard | 0.84 / 1.21 | 1.37 / 2.07 |
+| beside ~383 Mbit/s, expedited | 0.78 / 1.19 | 1.51 / 2.13 |
+| 5 ms each way | 10.70 / 10.96 | 66.0 / 67.0 |
+| 25 ms each way | 50.80 / 50.95 | 166.0 / 167.1 |
+| 100 ms each way | 200.87 / 201.68 | 541.1 / 542.3 |
+| 25 ms each way, 1% loss | 50.94 / 127.0 | 166.1 / 484.6 |
+
+Reading it:
+
+- On a warm session a round trip takes under a millisecond, size hardly
+  matters up to 8 KiB, and a bulk stream beside the pings, up to the ~383
+  Mbit/s `bpdriver` reaches here, adds about a tenth of a millisecond to
+  the median and two tenths to the 99th percentile, at standard priority as
+  at expedited.
+- Over a delayed link the round trip is twice the delay plus the same
+  0.8 ms, so the CL adds no round trips of its own. With 1% loss a ping
+  whose packet is dropped waits for QUIC's loss recovery, about 75 ms here,
+  where TCP took tcpcli 300 ms or more.
+- Opening a session costs the first bundle about 22 ms, against about 3 ms
+  for TCPCLv4 over TLS (`CLA/tcpv4/README.md`, "Latency"). That is more
+  than the QUIC and TLS 1.3 handshake and `SESS_INIT` take in work on a
+  loopback, and so close to ngtcp2's 25 ms maximum ACK delay that a delayed
+  acknowledgement on the set-up path is the first suspect; it is not
+  diagnosed yet.
+- `tcpcli` loses 40 ms on every crossing of an idle link to Nagle and the
+  delayed ACK (see `CLA/tcpv4/README.md`, "Latency").
+
+`tests/latency-quic` (see "Testing") turns these figures into limits.
 
 ## Observing traffic in Wireshark
 

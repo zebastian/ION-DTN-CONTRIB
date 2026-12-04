@@ -1,0 +1,420 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 Sebastian Jennen
+#
+# Latency guard for the QUICCL CLA (quiccla).
+#
+# Pings across a single-node loopback,
+#
+#	bping -> [quiccla] -> bpecho -> [quiccla] -> bping
+#
+# and fails when the round trips get much slower than they should be.
+# QUIC always runs TLS, so there is one mode:
+#
+#   1. warm      40 pings each of 64 B and 8 KiB over an established
+#                session.  Catches a stall on the way through the CL, such
+#                as a hand-off between its threads that polls instead of
+#                being signalled, or a packet held back for an ACK or by
+#                the pacer.
+#   2. loaded    40 pings while bpdriver streams 64 KiB bundles through the
+#                same session at 50 Mbit/s.  Catches pings held up behind
+#                bulk transfers.
+#   3. delayed   netem holds every packet 25 ms, so a round trip is 50 ms
+#                plus processing.  Catches extra round trips per bundle.
+#   4. cold      five pings, each sent once quiccla has been stopped and
+#                started again, so that it opens a new session for it (the
+#                keepalive holds an idle one open).  Catches slow session
+#                establishment: the QUIC and TLS handshake and SESS_INIT.
+#
+# Limits on the round trip's median (p50), against what
+# bench/bench-quic-latency measures on an otherwise idle 24-thread x86-64
+# desktop:
+#
+#   phase      limit         measured
+#   warm       10 ms         0.7 ms     (p90: limit 25 ms, 0.9 ms)
+#   loaded     15 ms         0.7 ms     (beside 100 Mbit/s)
+#   delayed    50 + 10 ms    50 + 0.8 ms
+#   cold       45 ms         23.4 ms
+#
+# The headroom is for slower machines and for busy ones, as in
+# CLA/tcpv4/tests/latency-tcpv4; the limits still sit well below the
+# failures they are there to catch - one extra round trip on the delayed
+# link costs 50 ms.  A new session costs about 22 ms more than a warm one,
+# which looks like a timer (ngtcp2's 25 ms maximum ACK delay is the first
+# suspect) rather than work, so its limit leaves less headroom than the
+# others: a second such wait, about 48 ms in all, fails it.  LATENCY_SCALE
+# multiplies every limit, for a machine slower still.  A phase over its
+# limit is measured once more before it fails, so that one burst of load
+# elsewhere does not fail the test.
+#
+# Under misc/valgrind/vgcheck the tools slow everything many times over.
+# The phases still run there, for coverage, and print what they measure,
+# but the limits are not applied.
+#
+# The test runs itself in private user, PID, network, IPC and mount
+# namespaces when the kernel allows.  Its node then cannot stop, or be
+# stopped by, another ION node on the host, and netem needs no privilege.
+# Where it cannot, it runs on the host and skips the delayed phase rather
+# than delay the host's whole loopback.
+#
+# Requires openssl, tc for the delayed phase, and the bp test tools.
+
+# Tear ION down on every exit path, a skip or a failure included.
+trap 'killm f >/dev/null 2>&1' EXIT
+
+QUIC_PORT="${QUIC_PORT:-4677}"
+DUCT="127.0.0.1:${QUIC_PORT}"
+CONFIGDIR="./config"
+SCALE="${LATENCY_SCALE:-1}"
+
+# Into private namespaces first, unless this already is the inner run or
+# vgcheck has put the test in namespaces of its own.
+if [ -z "${LATENCY_INNER:-}" ] && [ -z "${VGCHECK_LOGDIR:-}" ] \
+        && command -v unshare >/dev/null 2>&1 \
+        && unshare --user --map-current-user --net --ipc true \
+            >/dev/null 2>&1; then
+    export LATENCY_INNER=1
+    # The inner shell expands $0 and $@ itself.
+    # shellcheck disable=SC2016
+    exec unshare --user --map-current-user --keep-caps --pid --fork \
+        --mount-proc --net --ipc --mount --propagation private -- \
+        sh -c 'mount -t tmpfs tmpfs /dev/shm && ip link set lo up &&
+            exec "$0" "$@"' "$PWD/dotest" "$@"
+fi
+
+echo "########################################"
+echo
+pwd | sed "s/\/.*\///" | xargs echo "NAME: "
+echo
+echo "PURPOSE: Guarding the QUICCL CLA's bundle latency (warm, under"
+echo "         load, over a delayed link, and on a new session)."
+echo
+echo "########################################"
+
+FAIL=0
+fail() { echo "FAILURE: $1"; FAIL=1; }
+
+for t in quiccla openssl bping bpecho bpdriver bpcounter timeout \
+        ionadmin bpadmin; do
+    if ! command -v "$t" >/dev/null 2>&1; then
+        echo "SKIP: '$t' not found."
+        exit 2
+    fi
+done
+
+APPLY=1
+if [ -n "${VGCHECK_LOGDIR:-}" ]; then
+    APPLY=0
+    echo "Under vgcheck: measuring only, limits not applied."
+fi
+
+# The induct's command is an SDR string of at most 255 characters, which a
+# deep checkout's absolute paths would overrun; the CLA runs here, so the
+# plain names do.
+CERT="server.pem"
+KEY="server.key"
+
+stop_ion()
+{
+    pkill -TERM -x bpecho 2>/dev/null
+    pkill -INT -x bpdriver 2>/dev/null
+    pkill -INT -x bpcounter 2>/dev/null
+    pkill -TERM -x quiccla 2>/dev/null
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+        pgrep -x quiccla >/dev/null 2>&1 || break
+        sleep 1
+    done
+
+    pkill -9 -x bpecho 2>/dev/null
+    pkill -9 -x bping 2>/dev/null
+    pkill -9 -x bpdriver 2>/dev/null
+    pkill -9 -x bpcounter 2>/dev/null
+    pkill -9 -x quiccla 2>/dev/null
+    ionstop >/dev/null 2>&1
+    killm f >/dev/null 2>&1
+}
+
+clear_netem()
+{
+    tc qdisc del dev lo root >/dev/null 2>&1
+}
+
+# ping_rtts <count> <interval> <size> <priority>: one round trip in ms
+# per line in ping.out.  bping is told to wait for every answer (-q -1),
+# and interrupted - which it handles by reporting and exiting - if some
+# never come.
+ping_rtts()
+{
+    _pr_limit=$(awk -v c="$1" -v i="$2" \
+        'BEGIN { printf "%d", c * i + 10 }')
+    SENT="$1"
+    timeout -s INT "$_pr_limit" bping -c "$1" -i "$2" -s "$3" -p "$4" -q -1 \
+        ipn:1.3 ipn:1.4 2>/dev/null \
+        | sed -nE 's/.* time=([0-9]+\.[0-9]+) s$/\1/p' \
+        | awk '{ printf "%.3f\n", $1 * 1000 }' > ping.out
+}
+
+# Sets RCVD, P50 and P90 (nearest rank, ms) from ping.out.
+stats()
+{
+    RCVD=$(wc -l < ping.out)
+    P50=""
+    P90=""
+    if [ "$RCVD" -gt 0 ]; then
+        _st_q=$(sort -n ping.out | awk '{ v[NR] = $1 }
+            function q(p,  k) { k = int(p * NR + 0.999999)
+                if (k < 1) k = 1; return v[k] }
+            END { print q(0.5), q(0.9) }')
+        P50=${_st_q% *}
+        P90=${_st_q#* }
+    fi
+}
+
+# within <value> <limit>: the value is at most limit x LATENCY_SCALE.
+within()
+{
+    awk -v v="$1" -v l="$2" -v s="$SCALE" 'BEGIN { exit !(v <= l * s) }'
+}
+
+# guard <what> <p50 limit> <p90 limit or -> <measuring command...>
+# Runs the measurement, and once more if it is over a limit, and fails
+# only if both are.  A ping that never came back is a failure in itself:
+# the CL is reliable, so it was lost to something other than the link.
+guard()
+{
+    _g_what="$1"
+    _g_l50="$2"
+    _g_l90="$3"
+    shift 3
+
+    for _g_attempt in 1 2; do
+        "$@" || return
+        stats
+        if [ "$RCVD" -lt "$SENT" ] && [ "$APPLY" -eq 1 ]; then
+            fail "$_g_what: $((SENT - RCVD)) of $SENT pings never came back."
+            return
+        fi
+
+        if [ "$APPLY" -eq 0 ]; then
+            echo "  INFO: $_g_what: p50 ${P50:-n/a} ms, p90 ${P90:-n/a}" \
+                "ms, $RCVD of $SENT back."
+            return
+        fi
+
+        _g_over=""
+        within "$P50" "$_g_l50" || _g_over="p50 $P50 ms > $_g_l50 ms"
+        if [ "$_g_l90" != "-" ] && ! within "$P90" "$_g_l90"; then
+            _g_over="${_g_over:+$_g_over, }p90 $P90 ms > $_g_l90 ms"
+        fi
+
+        if [ -z "$_g_over" ]; then
+            echo "  PASS: $_g_what: p50 $P50 ms, p90 $P90 ms."
+            return
+        fi
+
+        [ "$_g_attempt" -eq 1 ] &&
+            echo "  $_g_what: $_g_over; measuring again..."
+    done
+
+    fail "$_g_what: $_g_over (x$SCALE)."
+}
+
+# started: how many times ion.log says quiccla started.
+started()
+{
+    grep -c "quiccla is running" ion.log 2>/dev/null
+}
+
+# await_start <count before>: wait for quiccla to log one start more.
+await_start()
+{
+    _as_n=0
+    while [ "$_as_n" -lt 50 ]; do
+        _as_n=$((_as_n + 1))
+        [ "$(started)" -gt "${1:-0}" ] && return 0
+        sleep 0.2
+    done
+
+    return 1
+}
+
+# start_node: the node, bpecho, and a first ping that opens the session,
+# so that what follows is warm.
+start_node()
+{
+    stop_ion
+    clear_netem
+    sed -e "s|DUCT|${DUCT}|g" \
+        -e "s|CLICMD|quiccla -c $CERT -k $KEY -n|g" \
+        "${CONFIGDIR}/latency.bprc" > "${CONFIGDIR}/latency_runtime.bprc"
+    sed -e "s|DUCT|${DUCT}|g" \
+        "${CONFIGDIR}/latency.ipnrc" > "${CONFIGDIR}/latency_runtime.ipnrc"
+
+    # ion.log goes on from the node before; wait for a new start-up line.
+    _sn_started=$(started)
+    ionadmin "${CONFIGDIR}/latency.ionrc" >/dev/null 2>&1
+    bpadmin "${CONFIGDIR}/latency_runtime.bprc" >/dev/null 2>&1
+    await_start "$_sn_started"
+
+    if ! pgrep -x quiccla >/dev/null; then
+        fail "quiccla did not start."
+        tail -20 ion.log 2>/dev/null
+        return 1
+    fi
+
+    bpecho ipn:1.4 >/dev/null 2>&1 &
+    sleep 1
+    ping_rtts 1 0.1 64 1
+    stats
+    if [ "$RCVD" -lt 1 ]; then
+        fail "no answer to a first ping."
+        return 1
+    fi
+}
+
+# The measuring functions, and what only they use, are called through
+# guard.
+# shellcheck disable=SC2317
+measure_pings() { ping_rtts "$@"; }
+
+# shellcheck disable=SC2317
+received_so_far()
+{
+    grep -oiE "bundles received: [0-9]+" counter.out 2>/dev/null \
+        | tail -1 | grep -oE "[0-9]+"
+}
+
+# 40 pings while bpdriver streams 64 KiB bundles at 50 Mbit/s, starting a
+# second before them and outlasting them by two.  The stream must have
+# reached bpcounter, or the pings measured an idle link.  bpcounter ends
+# by itself once all of it is in; it reports its count only every five
+# seconds, so it is waited for rather than watched.
+# shellcheck disable=SC2317
+measure_loaded()
+{
+    : > counter.out
+    bpcounter ipn:1.2 476 > counter.out 2>&1 &
+    _ml_cpid=$!
+    sleep 1
+    bpdriver 476 ipn:1.1 ipn:1.2 -65536 i50000000 > driver.out 2>&1 &
+    _ml_dpid=$!
+    sleep 1
+    ping_rtts 40 0.05 64 1
+    wait "$_ml_dpid" 2>/dev/null
+
+    _ml_n=0
+    while [ "$_ml_n" -lt 300 ]; do
+        _ml_n=$((_ml_n + 1))
+        kill -0 "$_ml_cpid" 2>/dev/null || break
+        sleep 0.1
+    done
+    if kill -0 "$_ml_cpid" 2>/dev/null; then
+        kill -INT "$_ml_cpid" 2>/dev/null
+        sleep 1
+        kill -9 "$_ml_cpid" 2>/dev/null
+    fi
+    wait "$_ml_cpid" 2>/dev/null
+
+    if [ "$(received_so_far)" != 476 ] && [ "$APPLY" -eq 1 ]; then
+        fail "the bulk stream delivered $(received_so_far) of 476 bundles."
+        return 1
+    fi
+}
+
+# shellcheck disable=SC2317
+established()
+{
+    grep -c "QUICCL session established" ion.log 2>/dev/null
+}
+
+# Five pings, each once quiccla has been stopped and started again: bpadmin
+# stops the induct, which stops the daemon, and starts it anew.  The ping
+# then finds no session, and its outbound leg dials one; ion.log says
+# whether each did.
+# shellcheck disable=SC2317
+measure_cold()
+{
+    : > cold.out
+    _mc_before=$(established)
+    for _ in 1 2 3 4 5; do
+        echo "x induct quic $DUCT" | bpadmin >/dev/null 2>&1
+        _mc_n=0
+        while [ "$_mc_n" -lt 100 ]; do
+            _mc_n=$((_mc_n + 1))
+            pgrep -x quiccla >/dev/null 2>&1 || break
+            sleep 0.1
+        done
+
+        _mc_started=$(started)
+        echo "s induct quic $DUCT" | bpadmin >/dev/null 2>&1
+        if ! await_start "$_mc_started"; then
+            fail "quiccla did not start again."
+            return 1
+        fi
+
+        # Its senders start as it logs that; give them a moment.
+        sleep 1
+        ping_rtts 1 0.1 64 1
+        cat ping.out >> cold.out
+    done
+
+    SENT=5
+    cp cold.out ping.out
+    _mc_opened=$(( $(established) - _mc_before ))
+    if [ "$_mc_opened" -lt 5 ] && [ "$APPLY" -eq 1 ]; then
+        fail "only $_mc_opened of 5 pings opened a session."
+        return 1
+    fi
+}
+
+# On the host there may be an old node to stop, and the cleanup script
+# is told so (hostrun); in namespaces there is neither.
+rm -f hostrun
+if [ -z "${LATENCY_INNER:-}" ]; then
+    : > hostrun
+    echo "Killing old ION..."
+    stop_ion
+fi
+rm -f ion.log ping.out cold.out counter.out driver.out "$CERT" "$KEY"
+
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
+    -keyout "$KEY" -out "$CERT" -days 1 -nodes -subj "/CN=localhost" \
+    >/dev/null 2>&1
+if [ ! -f "$CERT" ] || [ ! -f "$KEY" ]; then
+    echo "SKIP: could not generate a certificate."
+    exit 2
+fi
+
+NETEM=0
+if [ -n "${LATENCY_INNER:-}" ] || [ -n "${VGCHECK_LOGDIR:-}" ]; then
+    if tc qdisc add dev lo root netem delay 0ms >/dev/null 2>&1; then
+        NETEM=1
+        clear_netem
+    fi
+fi
+
+if start_node; then
+    guard "warm, 64 B" 10 25 measure_pings 40 0.05 64 1
+    guard "warm, 8 KiB" 10 25 measure_pings 40 0.05 8192 1
+    guard "during 50 Mbit/s of bulk" 15 - measure_loaded
+
+    if [ "$NETEM" -eq 1 ]; then
+        tc qdisc add dev lo root netem delay 25ms >/dev/null 2>&1
+        guard "25 ms each way" 60 - measure_pings 25 0.25 64 1
+        clear_netem
+    else
+        echo "  SKIP: 25 ms each way: no netem outside a" \
+            "private network namespace."
+    fi
+
+    guard "on a new session" 45 - measure_cold
+fi
+
+echo "Cleaning up..."
+clear_netem
+stop_ion
+rm -f hostrun ping.out cold.out counter.out driver.out bpdriverAduFile
+rm -f bpacq.* "$CERT" "$KEY"
+rm -f "${CONFIGDIR}/latency_runtime.bprc" "${CONFIGDIR}/latency_runtime.ipnrc"
+
+exit $FAIL

@@ -18,6 +18,10 @@ tests/*/peer*.out
 !tests/dissect-quic/sample.pcapng
 !tests/dissect-quic/sample.keys
 tests/*/bpdriverAduFile
+tests/*/ping.out
+tests/*/cold.out
+tests/*/driver.out
+tests/*/hostrun
 # two-node tests: each node's generated config and log, and ION's node list
 tests/*/node[0-9]/
 tests/*/ion_nodes
@@ -28,6 +32,11 @@ bench/server.key
 bench/config/*_runtime.*
 bench/bpacq.*
 bench/bpdriverAduFile
+bench/results-latency.csv
+bench/ping.out
+bench/cold.out
+bench/counter.out
+bench/driver.out
 
 # Generated man pages
 doc/*.1

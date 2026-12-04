@@ -1,0 +1,18 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 Sebastian Jennen
+# A run in private namespaces takes its node with it when it ends; only a
+# run on the host (which leaves hostrun behind) has one to stop here.
+if [ -f hostrun ]; then
+    pkill -9 -x bpecho 2>/dev/null
+    pkill -9 -x bping 2>/dev/null
+    pkill -9 -x bpdriver 2>/dev/null
+    pkill -9 -x bpcounter 2>/dev/null
+    pkill -9 -x quiccla 2>/dev/null
+    ionstop >/dev/null 2>&1
+    killm f >/dev/null 2>&1
+fi
+rm -f hostrun ion.log ping.out cold.out counter.out driver.out bpdriverAduFile bpacq.*
+rm -f server.pem server.key
+rm -f config/latency_runtime.bprc config/latency_runtime.ipnrc
+exit 0
