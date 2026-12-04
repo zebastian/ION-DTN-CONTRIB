@@ -142,8 +142,8 @@ while [ "$(date +%s)" -lt "$end" ]; do
     sleep 1
 done
 
-WRONG="127\.0\.0\.1:${PORT3} is node 3, not node 2, which the plan routes \
-there; ending the session\."
+WRONG="127\.0\.0\.1:${PORT3} is node ipn:3\.0, not node ipn:2\.0, which the \
+plan routes there; ending the session\."
 wrong=$(grep -c "$WRONG" node1/ion.log)
 opened=$(grep -c "QUICCL session established" node1/ion.log)
 dials=$((wrong + opened))

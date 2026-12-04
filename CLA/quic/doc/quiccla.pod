@@ -38,10 +38,16 @@ bundles - goes to the node it is destined for instead.  Either node ID is
 matched against the peer's SESS_INIT as a plan's is.
 
 A session B<quiccla> opens is for the node that the egress plan routes to
-that address.  If the peer's SESS_INIT names some other node, or no "ipn"
-node, B<quiccla> logs the address and both nodes, ends the session with a
+that address.  If the peer's SESS_INIT names some other node, or none,
+B<quiccla> logs the address and both nodes, ends the session with a
 SESS_TERM ("Init failure"), and counts the dial as failed, so that it backs
 off before dialling that node again.
+
+Nodes are named by their node IDs, in any scheme (RFC 9174 4.6, which the
+draft follows), not by "ipn" node numbers: sessions, dials and their
+backoff are keyed on them.  Two spellings of the same "ipn" node ID
+("ipn:5", "ipn:5.0", "ipn:0.5.0") name the same node; any other node ID is
+compared literally.
 
 The node ID in SESS_INIT is the peer's own claim.  It is checked against the
 NODE-IDs of the peer's certificate - subjectAltName otherNames of type

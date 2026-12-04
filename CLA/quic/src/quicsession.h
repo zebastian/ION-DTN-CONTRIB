@@ -72,13 +72,14 @@ QuicSession *quicEngineStart(const QuicClaConfig *cfg, const QuicRxOps *rx,
 		QuicXmitCb done, void *user);
 
 /*
- * Send one bundle to node nodeNbr, whose QUICCL induct is at host:port.
- * If a live session to that node already exists - whether this node
- * accepted it or opened it - it is reused; otherwise a new connection is
- * opened.  The bundle is sent as QUICCL XFER_SEGMENT(s) on the data
- * stream selected by ordinal (the bundle's ECOS ordinal, 0-254; higher
- * is more urgent), or as QUIC datagrams when the unreliable service is
- * configured.
+ * Send one bundle to the node named by nodeId, a node ID in any scheme,
+ * whose QUICCL induct is at host:port.  If a live session to that node
+ * already exists - whether this node accepted it or opened it - it is
+ * reused; otherwise a new connection is opened, and its peer has to
+ * name that node in its SESS_INIT.  The bundle is sent as QUICCL
+ * XFER_SEGMENT(s) on the data stream selected by ordinal (the bundle's
+ * ECOS ordinal, 0-254; higher is more urgent), or as QUIC datagrams
+ * when the unreliable service is configured.
  *
  * The len octets of the bundle are read with read, a ring's room at a
  * time, into the session's transmission ring, so a bundle may be larger
@@ -89,8 +90,8 @@ QuicSession *quicEngineStart(const QuicClaConfig *cfg, const QuicRxOps *rx,
  * was not, in which case the caller still owns it and done is never
  * called.
  */
-int quicEngineSendTo(QuicSession *s, uvast nodeNbr, const char *host, int port,
-		int len, QuicReadFn read, void *readCtx, int ordinal,
+int quicEngineSendTo(QuicSession *s, const char *nodeId, const char *host,
+		int port, int len, QuicReadFn read, void *readCtx, int ordinal,
 		Object bundleObj);
 
 /*

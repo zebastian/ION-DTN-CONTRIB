@@ -266,12 +266,98 @@ static void test_duct_names(void)
 	assert(duct(longName, host, &port) < 0);
 }
 
+/*
+ * The node ID of the node eid names, as quicNodeIdOfEid gives it into
+ * a buffer of size octets; NULL when it gives none, in which case the
+ * buffer must have been left empty.
+ */
+static const char *nodeOf(const char *eid, size_t size)
+{
+	static char nodeId[QUIC_MAX_NODEID_LEN];
+
+	assert(size <= sizeof(nodeId));
+	memset(nodeId, 'x', sizeof(nodeId));
+	if (quicNodeIdOfEid(eid, nodeId, size) < 0)
+	{
+		assert(size == 0 || nodeId[0] == '\0');
+		return NULL;
+	}
+
+	assert(strlen(nodeId) < size);
+	return nodeId;
+}
+
+static int nodeIsIn(const char *eid, size_t size, const char *expected)
+{
+	const char *got = nodeOf(eid, size);
+
+	return got != NULL && strcmp(got, expected) == 0;
+}
+
+static int nodeIs(const char *eid, const char *expected)
+{
+	return nodeIsIn(eid, QUIC_MAX_NODEID_LEN, expected);
+}
+
+static void test_node_of_eid(void)
+{
+	char longEid[QUIC_MAX_NODEID_LEN + 16];
+
+	/* An ipn EID's node, whatever its service and spelling. */
+	assert(nodeIs("ipn:5.0", "ipn:5.0"));
+	assert(nodeIs("ipn:5.7", "ipn:5.0"));
+	assert(nodeIs("ipn:5", "ipn:5.0"));
+	assert(nodeIs("ipn:0.5.3", "ipn:5.0"));
+	assert(nodeIs("IPN:5.1", "ipn:5.0"));
+	assert(nodeIs("ipn:977000.5.0", "ipn:977000.5.0"));
+	assert(nodeIs("ipn:18446744073709551615.0", "ipn:18446744073709551615.0"));
+
+	/* A dtn EID's node name, and nothing after it. */
+	assert(nodeIs("dtn://peer-b/", "dtn://peer-b/"));
+	assert(nodeIs("dtn://peer-b/in", "dtn://peer-b/"));
+	assert(nodeIs("dtn://peer-b/~mc/x", "dtn://peer-b/"));
+	assert(nodeIs("dtn://peer-b", "dtn://peer-b/"));
+
+	/* Other schemes have no rule to apply, so are taken whole. */
+	assert(nodeIs("imc:3.1", "imc:3.1"));
+	assert(nodeIs("x-scheme:anything", "x-scheme:anything"));
+
+	/* No node: nothing at all, a malformed ipn EID, dtn:none, a dtn
+	 * EID with no node name. */
+	assert(nodeOf(NULL, QUIC_MAX_NODEID_LEN) == NULL);
+	assert(nodeOf("", QUIC_MAX_NODEID_LEN) == NULL);
+	assert(nodeOf("ipn:", QUIC_MAX_NODEID_LEN) == NULL);
+	assert(nodeOf("ipn:5.x", QUIC_MAX_NODEID_LEN) == NULL);
+	assert(nodeOf("ipn:1.2.3.4", QUIC_MAX_NODEID_LEN) == NULL);
+	assert(nodeOf("ipn:18446744073709551616.0", QUIC_MAX_NODEID_LEN) == NULL);
+	assert(nodeOf("dtn:none", QUIC_MAX_NODEID_LEN) == NULL);
+	assert(nodeOf("dtn:", QUIC_MAX_NODEID_LEN) == NULL);
+	assert(nodeOf("dtn://", QUIC_MAX_NODEID_LEN) == NULL);
+	assert(nodeOf("dtn:///in", QUIC_MAX_NODEID_LEN) == NULL);
+
+	/* The node ID has to fit, with its NUL. */
+	assert(nodeOf("ipn:5.0", 0) == NULL);
+	assert(nodeOf("ipn:5.0", 7) == NULL);
+	assert(nodeIsIn("ipn:5.1", 8, "ipn:5.0"));
+	assert(nodeOf("dtn://peer-b/in", 13) == NULL);
+	assert(nodeIsIn("dtn://peer-b/in", 14, "dtn://peer-b/"));
+	assert(nodeOf("imc:3.1", 7) == NULL);
+	assert(nodeIsIn("imc:3.1", 8, "imc:3.1"));
+	memset(longEid, 'a', sizeof(longEid));
+	memcpy(longEid, "dtn://", 6);
+	longEid[sizeof(longEid) - 1] = '\0';
+	assert(nodeOf(longEid, QUIC_MAX_NODEID_LEN) == NULL);
+	memcpy(longEid, "x-scheme:", 9);
+	assert(nodeOf(longEid, QUIC_MAX_NODEID_LEN) == NULL);
+}
+
 int main(void)
 {
 	test_policy_names();
 	test_node_id_policy();
 	test_profile_options();
 	test_duct_names();
+	test_node_of_eid();
 	printf("quiccla_test: all tests passed\n");
 	return 0;
 }

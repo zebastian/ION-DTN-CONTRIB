@@ -33,7 +33,6 @@
 #include "sdrstring.h"
 #include "sdrxn.h"
 #include "smlist.h"
-#include "tcpv4nodeid.h"
 #include "zco.h"
 
 /*
@@ -58,8 +57,9 @@ typedef struct
 
 /*
  * One egress neighbour: a node reachable via a quic outduct.  A sender
- * thread drains the outduct and transmits over the session to nodeNbr,
- * opening one to host:port if none exists yet.  nodeNbr is 0 for an
+ * thread drains the outduct and transmits over the session to the node
+ * nodeId names, the neighbour of the plan that cites the outduct,
+ * opening one to host:port if none exists yet.  nodeId is empty for an
  * outduct that no plan cites; each of its bundles then goes to its own
  * proximate node (see bundleProxNode).
  */
@@ -67,7 +67,7 @@ typedef struct
 typedef struct QuicNeighbor
 {
 	struct QuicNeighbor *next;
-	uvast		     nodeNbr;
+	char		     nodeId[QUIC_MAX_NODEID_LEN];
 	char		     host[QUIC_MAX_HOST_LEN];
 	int		     port;
 	char		     outductName[MAX_CL_DUCT_NAME_LEN + 1];
@@ -302,41 +302,21 @@ static void xmitDone(void *user, Object bundleZco, int succeeded)
 }
 
 /*
- * The node number of an ipn EID with the default allocator, the only
- * nodes quiccla keys sessions by, as SESS_INIT's node ID is read; 0
- * for any other EID.
+ * The node ID of the node an anonymous bundle is destined for, read
+ * from the bundle itself, into nodeId (QUIC_MAX_NODEID_LEN octets);
+ * left empty if none.
  */
 
-static uvast ipnNode(const char *eid)
-{
-	uint64_t allocator;
-	uint64_t node;
-
-	if (eid == NULL || !tcpv4NodeIdIpn(eid, &allocator, &node) ||
-			allocator != 0)
-	{
-		return 0;
-	}
-
-	return (uvast) node;
-}
-
-/*
- * The node an anonymous bundle is destined for, read from the bundle
- * itself; 0 if none.
- */
-
-static uvast destinationNode(Sdr sdr, Object bundleZco)
+static void destinationNode(Sdr sdr, Object bundleZco, char *nodeId)
 {
 	unsigned char *buffer;
 	Bundle	       image;
 	char	      *dest = NULL;
-	uvast	       node;
 
 	buffer = MTAKE(BP_MAX_BLOCK_SIZE);
 	if (buffer == NULL)
 	{
-		return 0;
+		return;
 	}
 
 	memset((char *) &image, 0, sizeof image);
@@ -346,16 +326,15 @@ static uvast destinationNode(Sdr sdr, Object bundleZco)
 	}
 
 	MRELEASE(buffer);
-	node = ipnNode(dest);
 	if (dest != NULL)
 	{
+		oK(quicNodeIdOfEid(dest, nodeId, QUIC_MAX_NODEID_LEN));
 		MRELEASE(dest);
 	}
 
 	eraseEid(&image.id.source);
 	eraseEid(&image.destination);
 	eraseEid(&image.reportTo);
-	return node;
 }
 
 /*
@@ -373,23 +352,27 @@ static uvast destinationNode(Sdr sdr, Object bundleZco)
  * way.  Such a bundle goes to the node it is destined for, which for a
  * carrier is the peer's zcl endpoint and so the neighbour; should the
  * node at the duct's address be another, its SESS_INIT will not match
- * and the session is not used.  Returns 0 if neither yields a node.
+ * and the session is not used.
+ *
+ * Either is a node ID in any scheme.  Fills nodeId, which holds
+ * QUIC_MAX_NODEID_LEN octets, and returns 0; or leaves it empty and
+ * returns -1 if neither yields a node.
  */
 
-static uvast bundleProxNode(Object bundleZco)
+static int bundleProxNode(Object bundleZco, char *nodeId)
 {
 	Sdr    sdr = getIonsdr();
 	Object bundleObj = 0;
 	char   eid[SDRSTRING_BUFSZ];
-	uvast  node = 0;
 	OBJ_POINTER(Bundle, bundle);
 
-	CHKZERO(sdr_begin_xn(sdr));
+	nodeId[0] = '\0';
+	CHKERR(sdr_begin_xn(sdr));
 	if (retrieveSerializedBundle(bundleZco, &bundleObj) == 0)
 	{
 		if (bundleObj == 0) /* Not catalogued. */
 		{
-			node = destinationNode(sdr, bundleZco);
+			destinationNode(sdr, bundleZco, nodeId);
 		}
 		else
 		{
@@ -397,13 +380,14 @@ static uvast bundleProxNode(Object bundleZco)
 			if (bundle->proxNodeEid)
 			{
 				sdr_string_read(sdr, eid, bundle->proxNodeEid);
-				node = ipnNode(eid);
+				oK(quicNodeIdOfEid(eid, nodeId,
+						QUIC_MAX_NODEID_LEN));
 			}
 		}
 	}
 
 	sdr_exit_xn(sdr);
-	return node;
+	return nodeId[0] != '\0' ? 0 : -1;
 }
 
 /*
@@ -460,7 +444,8 @@ static void *senderThread(void *parm)
 	unsigned int	bundleLength;
 	ZcoReader	reader;
 	int		refusals = 0;
-	uvast		nodeNbr = nb->nodeNbr;
+	const char     *nodeId = nb->nodeId;
+	char		proxNode[QUIC_MAX_NODEID_LEN];
 
 	/*
 	 * Adopt the outduct: mark it serviced by this thread and make
@@ -502,10 +487,10 @@ static void *senderThread(void *parm)
 		 * one.
 		 */
 
-		if (nb->nodeNbr == 0)
+		if (nb->nodeId[0] == '\0')
 		{
-			nodeNbr = bundleProxNode(bundleZco);
-			if (nodeNbr == 0)
+			nodeId = proxNode;
+			if (bundleProxNode(bundleZco, proxNode) < 0)
 			{
 				writeMemoNote("[?] quiccla: a bundle in an"
 					      " outduct no plan cites names no"
@@ -514,8 +499,8 @@ static void *senderThread(void *parm)
 			}
 		}
 
-		if (nodeNbr == 0 ||
-				quicEngineSendTo(Engine, nodeNbr, nb->host,
+		if (nodeId[0] == '\0' ||
+				quicEngineSendTo(Engine, nodeId, nb->host,
 						nb->port, (int) bundleLength,
 						readZco, &reader,
 						ancillaryData.ordinal,
@@ -564,12 +549,13 @@ static void *senderThread(void *parm)
 
 /*
  * Add a sender for a quic outduct if one is not already running;
- * nodeNbr is 0 for an outduct that no plan cites.  Called on the
+ * nodeId is empty for an outduct that no plan cites.  Called on the
  * (single) rescan thread, so no lock is needed to insert; the
  * NeighborsMutex only guards traversal from the shutdown path.
  */
 
-static int ensureNeighbor(uvast nodeNbr, const char *outductName, VOutduct *vduct)
+static int ensureNeighbor(const char *nodeId, const char *outductName,
+		VOutduct *vduct)
 {
 	QuicNeighbor *nb;
 	char	      host[QUIC_MAX_HOST_LEN];
@@ -598,7 +584,7 @@ static int ensureNeighbor(uvast nodeNbr, const char *outductName, VOutduct *vduc
 	}
 
 	memset(nb, 0, sizeof(*nb));
-	nb->nodeNbr = nodeNbr;
+	istrcpy(nb->nodeId, nodeId, sizeof(nb->nodeId));
 	istrcpy(nb->host, host, sizeof(nb->host));
 	nb->port = port;
 	istrcpy(nb->outductName, outductName, sizeof(nb->outductName));
@@ -636,7 +622,7 @@ static int scanPlans(void)
 	Object ductElt;
 	Object outductElt;
 	OBJ_POINTER(Outduct, outduct);
-	uvast	   nodeNbr;
+	char	   nodeId[QUIC_MAX_NODEID_LEN];
 	char	   outductName[MAX_CL_DUCT_NAME_LEN + 1];
 	VOutduct  *vduct;
 	PsmAddress vductElt;
@@ -655,8 +641,9 @@ static int scanPlans(void)
 			vplanElt = sm_list_next(wm, vplanElt))
 	{
 		vplan = (VPlan *) psp(wm, sm_list_data(wm, vplanElt));
-		nodeNbr = ipnNode(vplan->neighborEid);
-		if (nodeNbr == 0)
+		if (strncmp(vplan->neighborEid, "ipn:", 4) != 0 ||
+				quicNodeIdOfEid(vplan->neighborEid, nodeId,
+						sizeof(nodeId)) < 0)
 		{
 			continue; /* Not an ipn neighbour. */
 		}
@@ -682,7 +669,7 @@ static int scanPlans(void)
 				continue;
 			}
 
-			if (ensureNeighbor(nodeNbr, outductName, vduct) < 0)
+			if (ensureNeighbor(nodeId, outductName, vduct) < 0)
 			{
 				result = -1;
 				break;
@@ -735,7 +722,7 @@ static int scanUnplannedDucts(void)
 			continue; /* A plan cites it: scanPlans' duct. */
 		}
 
-		if (ensureNeighbor(0, vduct->ductName, vduct) < 0)
+		if (ensureNeighbor("", vduct->ductName, vduct) < 0)
 		{
 			result = -1;
 			break;

@@ -188,9 +188,14 @@ typedef struct QuicConn
 	int			clientRole; /* 1 = we opened it (active). */
 	char			peerHost[QUIC_MAX_HOST_LEN]; /* opened to. */
 	int			peerPort;		     /* opened to. */
-	uvast			dialNode;  /* node the egress plan dialled. */
-	uvast			peerNode;  /* peer node nbr from SESS_INIT. */
-	uvast			routeNode; /* it carries bundles to; 0: none. */
+	/*
+	 * Node IDs, in any scheme and as spelled: the node the egress
+	 * plan dialled, the node the peer's SESS_INIT names, and the
+	 * node the session carries bundles to ("": none, inbound only).
+	 */
+	char			dialNodeId[QUIC_MAX_NODEID_LEN];
+	char			peerNodeId[QUIC_MAX_NODEID_LEN];
+	char			routeNodeId[QUIC_MAX_NODEID_LEN];
 	int			nodeIdAuthenticated; /* by the peer's cert. */
 	int			refused;  /* at SESS_INIT: carries nothing. */
 	int			sendBusy; /* a sender holds this conn. */
@@ -380,7 +385,7 @@ typedef struct QuicConn
 typedef struct QuicDial
 {
 	struct QuicDial *next;
-	uvast		 nodeNbr;
+	char		 nodeId[QUIC_MAX_NODEID_LEN];
 	int		 interval;  /* Current backoff, seconds. */
 	time_t		 notBefore; /* No dial before (monotonic s). */
 } QuicDial;
@@ -532,6 +537,13 @@ static void connFail(QuicConn *qc)
 
 /* QUICCL session layer */
 
+/* A node ID as the log names it: "unnamed" for none. */
+
+static const char *nodeName(const char *nodeId)
+{
+	return nodeId[0] != '\0' ? nodeId : "unnamed";
+}
+
 /*
  * Append a signalling message to the conn's stream-0 send ring, where
  * it stays until the peer has it.  A message that does not fit is
@@ -546,7 +558,7 @@ static int sigQueue(QuicConn *qc, const unsigned char *bytes, int len)
 	int vital = bytes[0] == QMSG_SESS_INIT || bytes[0] == QMSG_SESS_TERM;
 	uint64_t room;
 	int	 i;
-	char	 memo[160];
+	char	 memo[QUIC_MAX_NODEID_LEN + 160];
 
 	pthread_mutex_lock(&s->mutex);
 	room = QUIC_SIG_TXBUF - (qc->sigTxLen - qc->sigAcked);
@@ -572,10 +584,10 @@ static int sigQueue(QuicConn *qc, const unsigned char *bytes, int len)
 	if (qc->sigDropped++ == 0)
 	{
 		isprintf(memo, sizeof(memo),
-				"[?] quic: node " UVAST_FIELDSPEC
-				" draws more signalling than stream 0 holds"
-				" unacknowledged; dropping the excess.",
-				qc->peerNode);
+				"[?] quic: node %s draws more signalling than"
+				" stream 0 holds unacknowledged; dropping the"
+				" excess.",
+				nodeName(qc->peerNodeId));
 		writeMemo(memo);
 	}
 
@@ -641,22 +653,19 @@ static void sessNegotiate(QuicConn *qc, const QuicSessInit *peer)
 }
 
 /*
- * Read the node ID of the peer's SESS_INIT into claimed (left empty
- * when it names none, or one too long to be an ipn node ID), and the
- * node number it names into qc->peerNode: quiccla keys nodes by ION's
- * ipn node numbers, which have the default allocator, so any other
- * node ID names no node it can route to.  Returns -1 when the node ID
- * is no URI at all (RFC 9174 4.6, which the draft follows), so that
+ * Read the node ID of the peer's SESS_INIT into qc->peerNodeId, left
+ * empty when it names none, or one longer than QUIC_MAX_NODEID_LEN.
+ * It is kept as the peer spelled it, in whatever scheme (RFC 9174 4.6,
+ * which the draft follows), not reduced to an ipn node number:
+ * tcpv4NodeIdMatches knows the one scheme whose spelling is not its
+ * identity.  Returns -1 when the node ID is no URI at all, so that
  * neither a NUL, which would shorten it, nor a control character
  * reaches the log.
  */
 
-static int readPeerNode(QuicConn *qc, const QuicSessInit *peer, char *claimed)
+static int readPeerNode(QuicConn *qc, const QuicSessInit *peer)
 {
-	uint64_t allocator;
-	uint64_t node;
-
-	claimed[0] = '\0';
+	qc->peerNodeId[0] = '\0';
 	if (peer->nodeIdLen == 0)
 	{
 		return 0; /* The draft lets a peer name no node ID. */
@@ -669,12 +678,8 @@ static int readPeerNode(QuicConn *qc, const QuicSessInit *peer, char *claimed)
 
 	if (peer->nodeIdLen < QUIC_MAX_NODEID_LEN)
 	{
-		memcpy(claimed, peer->nodeId, peer->nodeIdLen);
-		claimed[peer->nodeIdLen] = '\0';
-		if (tcpv4NodeIdIpn(claimed, &allocator, &node) && allocator == 0)
-		{
-			qc->peerNode = (uvast) node;
-		}
+		memcpy(qc->peerNodeId, peer->nodeId, peer->nodeIdLen);
+		qc->peerNodeId[peer->nodeIdLen] = '\0';
 	}
 
 	return 0;
@@ -808,25 +813,14 @@ static int refuseSession(QuicConn *qc, uint8_t reason)
 
 static void noteWrongNode(const QuicConn *qc)
 {
-	char memo[QUIC_MAX_HOST_LEN + 192];
-	char peer[48];
+	char memo[2 * QUIC_MAX_NODEID_LEN + QUIC_MAX_HOST_LEN + 128];
 	int  ipv6 = (strchr(qc->peerHost, ':') != NULL); /* Bracket it. */
 
-	if (qc->peerNode == 0)
-	{
-		istrcpy(peer, "no ipn node", sizeof(peer));
-	}
-	else
-	{
-		isprintf(peer, sizeof(peer), "node " UVAST_FIELDSPEC,
-				qc->peerNode);
-	}
-
 	isprintf(memo, sizeof(memo),
-			"[?] quic: %s%s%s:%d is %s, not node " UVAST_FIELDSPEC
-			", which the plan routes there; ending the session.",
+			"[?] quic: %s%s%s:%d is node %s, not node %s, which the"
+			" plan routes there; ending the session.",
 			ipv6 ? "[" : "", qc->peerHost, ipv6 ? "]" : "",
-			qc->peerPort, peer, qc->dialNode);
+			qc->peerPort, nodeName(qc->peerNodeId), qc->dialNodeId);
 	writeMemo(memo);
 }
 
@@ -835,7 +829,7 @@ static void noteWrongNode(const QuicConn *qc)
  * carries bundles to it.
  */
 
-static void noteSession(const QuicConn *qc, const char *name, const char *claimed)
+static void noteSession(const QuicConn *qc, const char *name)
 {
 	char	    memo[QUIC_MAX_NODEID_LEN + QUIC_MAX_HOST_LEN + 128];
 	const char *security;
@@ -855,15 +849,14 @@ static void noteSession(const QuicConn *qc, const char *name, const char *claime
 
 	isprintf(memo, sizeof memo,
 			"[i] quic: session with %s, node %s (%s, %s).", name,
-			claimed[0] ? claimed : "unnamed", security,
-			qc->routeNode ? "bidirectional" : "inbound only");
+			nodeName(qc->peerNodeId), security,
+			qc->routeNodeId[0] ? "bidirectional" : "inbound only");
 	writeMemo(memo);
 }
 
 static int handleSessInit(QuicConn *qc, const QuicSessInit *peer)
 {
 	QuicSession *s = qc->owner;
-	char	     claimed[QUIC_MAX_NODEID_LEN];
 	char	     name[QUIC_MAX_HOST_LEN + 16];
 	char	     memo[QUIC_MAX_NODEID_LEN + QUIC_MAX_HOST_LEN + 128];
 	const char  *why;
@@ -871,7 +864,7 @@ static int handleSessInit(QuicConn *qc, const QuicSessInit *peer)
 	sessNegotiate(qc, peer);
 	quicUdpAddrName((const struct sockaddr *) &qc->remote, qc->remoteLen,
 			name, sizeof name);
-	if (readPeerNode(qc, peer, claimed) < 0)
+	if (readPeerNode(qc, peer) < 0)
 	{
 		writeMemoNote("[?] quic: ending a session whose SESS_INIT holds"
 			      " a malformed node ID;",
@@ -879,13 +872,13 @@ static int handleSessInit(QuicConn *qc, const QuicSessInit *peer)
 		return refuseSession(qc, QMSG_TERM_INIT_FAILURE);
 	}
 
-	why = authenticatePeer(qc, claimed);
+	why = authenticatePeer(qc, qc->peerNodeId);
 	if (why != NULL)
 	{
 		isprintf(memo, sizeof memo,
 				"[?] quic: %s names itself %s, %s; ending the"
 				" session.",
-				name, claimed, why);
+				name, qc->peerNodeId, why);
 		writeMemo(memo);
 		return refuseSession(qc, QMSG_TERM_INIT_FAILURE);
 	}
@@ -893,15 +886,17 @@ static int handleSessInit(QuicConn *qc, const QuicSessInit *peer)
 	/*
 	 * A session this node opened is for the node its egress plan
 	 * routes to that address.  A peer that is some other node, or
-	 * names no ipn node, may have its session established (draft
-	 * 4.4.3), but only as one to the node it names, which the plan
-	 * cannot use: the plan's next bundle would find no session to
-	 * its node and dial again, for another session of no more use,
-	 * each kept up by keepalives.  So end it, with "Init failure",
-	 * and let the dial count as failed, which backs off the next.
+	 * names none, may have its session established (draft 4.4.3),
+	 * but only as one to the node it names, which the plan cannot
+	 * use: the plan's next bundle would find no session to its node
+	 * and dial again, for another session of no more use, each kept
+	 * up by keepalives.  So end it, with "Init failure", and let the
+	 * dial count as failed, which backs off the next.  Two spellings
+	 * of one ipn node ID name the same node; other node IDs, of any
+	 * scheme, must be spelled alike.
 	 */
 
-	if (qc->clientRole && qc->peerNode != qc->dialNode)
+	if (qc->clientRole && !tcpv4NodeIdMatches(qc->peerNodeId, qc->dialNodeId))
 	{
 		noteWrongNode(qc);
 		return refuseSession(qc, QMSG_TERM_INIT_FAILURE);
@@ -940,11 +935,11 @@ static int handleSessInit(QuicConn *qc, const QuicSessInit *peer)
 	pthread_mutex_lock(&s->mutex);
 	if (qc->clientRole)
 	{
-		qc->routeNode = qc->dialNode;
+		istrcpy(qc->routeNodeId, qc->dialNodeId, sizeof(qc->routeNodeId));
 	}
 	else if (qc->nodeIdAuthenticated || s->cfg.eidPolicy == QUIC_POL_NONE)
 	{
-		qc->routeNode = qc->peerNode;
+		istrcpy(qc->routeNodeId, qc->peerNodeId, sizeof(qc->routeNodeId));
 	}
 
 	qc->sessState = QSS_ESTABLISHED;
@@ -952,7 +947,7 @@ static int handleSessInit(QuicConn *qc, const QuicSessInit *peer)
 	pthread_mutex_unlock(&s->mutex);
 	qc->lastXfer = quicNow();
 	qc->established = 1;
-	noteSession(qc, name, claimed);
+	noteSession(qc, name);
 	return 0;
 }
 
@@ -1030,12 +1025,12 @@ static void rejectMsg(QuicConn *qc, int64_t stream, uint8_t type,
 
 	if (qc->rejects++ == 0 || fatal)
 	{
-		char memo[160];
+		char memo[QUIC_MAX_NODEID_LEN + 160];
 
 		isprintf(memo, sizeof(memo),
-				"[?] quic: node " UVAST_FIELDSPEC
-				" sent a %s on stream %lld; rejecting it as %s%s",
-				qc->peerNode, quicMsgTypeName(type),
+				"[?] quic: node %s sent a %s on stream %lld;"
+				" rejecting it as %s%s",
+				nodeName(qc->peerNodeId), quicMsgTypeName(type),
 				(long long) stream,
 				quicMsgRejectReasonName(reason),
 				fatal ? " and closing the connection." : ".");
@@ -1091,16 +1086,15 @@ static void refuseBusy(QuicConn *qc)
 static void handleMsgReject(QuicConn *qc, const QuicMsgReject *rej)
 {
 	QuicSession *s = qc->owner;
-	char	     memo[160];
+	char	     memo[QUIC_MAX_NODEID_LEN + 160];
 	int	     vital = rej->rejectedType == QMSG_SESS_INIT ||
 			rej->rejectedType == QMSG_XFER_SEGMENT ||
 			rej->rejectedType == QMSG_XFER_ACK;
 
 	qc->stats.rejectsReceived++;
-	isprintf(memo, sizeof(memo),
-			"[?] quic: node " UVAST_FIELDSPEC
-			" rejected our %s (%s)%s",
-			qc->peerNode, quicMsgTypeName(rej->rejectedType),
+	isprintf(memo, sizeof(memo), "[?] quic: node %s rejected our %s (%s)%s",
+			nodeName(qc->peerNodeId),
+			quicMsgTypeName(rej->rejectedType),
 			quicMsgRejectReasonName(rej->reason),
 			vital ? "; ending the session." : ".");
 	writeMemo(memo);
@@ -1756,13 +1750,14 @@ static void txSettle(QuicConn *qc, uint64_t through, int refused,
 
 static void noteRefusal(QuicConn *qc, const QuicXferRefuse *ref)
 {
-	char memo[160];
+	char memo[QUIC_MAX_NODEID_LEN + 160];
 
 	qc->stats.refusalsReceived++;
 	isprintf(memo, sizeof(memo),
-			"[i] quic: node " UVAST_FIELDSPEC
-			" refused transfer %llu (%s); the bundle %s.",
-			qc->peerNode, (unsigned long long) ref->transferId,
+			"[i] quic: node %s refused transfer %llu (%s); the"
+			" bundle %s.",
+			nodeName(qc->peerNodeId),
+			(unsigned long long) ref->transferId,
 			quicMsgRefuseReasonName(ref->reason),
 			ref->reason == QMSG_REFUSE_COMPLETED ?
 					"is there already, so it counts as sent" :
@@ -3125,7 +3120,7 @@ static int feedConn(QuicConn *qc, const uint8_t *pkt, size_t pktlen)
 static void noteStats(const QuicConn *qc)
 {
 	const QuicConnStats *st = &qc->stats;
-	char		     memo[512];
+	char		     memo[QUIC_MAX_NODEID_LEN + 512];
 
 	if (!qc->established)
 	{
@@ -3133,16 +3128,16 @@ static void noteStats(const QuicConn *qc)
 	}
 
 	isprintf(memo, sizeof(memo),
-			"[i] quic: session with node " UVAST_FIELDSPEC
-			" ended: bundles sent %lu (%llu octets on the wire), "
-			"handed back %lu, received %lu (%llu octets); "
-			"refusals sent %lu, received %lu; MSG_REJECTs sent "
-			"%d, received %lu; keepalives sent %lu, received "
-			"%lu.",
-			qc->peerNode, st->sent, st->octetsSent, st->handedBack,
-			st->received, st->octetsReceived, st->refusalsSent,
-			st->refusalsReceived, qc->rejects, st->rejectsReceived,
-			st->keepalivesSent, st->keepalivesReceived);
+			"[i] quic: session with node %s ended: bundles sent "
+			"%lu (%llu octets on the wire), handed back %lu, "
+			"received %lu (%llu octets); refusals sent %lu, "
+			"received %lu; MSG_REJECTs sent %d, received %lu; "
+			"keepalives sent %lu, received %lu.",
+			nodeName(qc->peerNodeId), st->sent, st->octetsSent,
+			st->handedBack, st->received, st->octetsReceived,
+			st->refusalsSent, st->refusalsReceived, qc->rejects,
+			st->rejectsReceived, st->keepalivesSent,
+			st->keepalivesReceived);
 	writeMemo(memo);
 }
 
@@ -3531,8 +3526,8 @@ fail:
 }
 
 /*
- * Open a connection to host:port, where the egress plan says node
- * nodeNbr is, and wait until its QUICCL session is established and
+ * Open a connection to host:port, where the egress plan says the node
+ * nodeId names is, and wait until its QUICCL session is established and
  * ready to carry bundles.  The connection is added to the engine's list
  * and driven by the I/O thread; while this function waits, the
  * connection is pinned (sendBusy) so the I/O thread will not reap it.
@@ -3545,8 +3540,8 @@ static int  countSessions(QuicSession *s, const struct sockaddr *from,
 		 int *negotiating);
 static void noteNotTaken(QuicSession *s, char *memo);
 
-static int quicEngineConnect(QuicSession *s, uvast nodeNbr, const char *host,
-		int port)
+static int quicEngineConnect(QuicSession *s, const char *nodeId,
+		const char *host, int port)
 {
 	QuicConn	       *qc;
 	struct addrinfo		hints;
@@ -3597,7 +3592,7 @@ static int quicEngineConnect(QuicSession *s, uvast nodeNbr, const char *host,
 
 	istrcpy(qc->peerHost, host, sizeof(qc->peerHost));
 	qc->peerPort = port;
-	qc->dialNode = nodeNbr;
+	istrcpy(qc->dialNodeId, nodeId, sizeof(qc->dialNodeId));
 	if (setupTls(s, qc, 0) < 0)
 	{
 		putErrmsg("quiccla: TLS setup failed.", NULL);
@@ -4546,14 +4541,15 @@ static int quicClientSendDatagram(QuicSession *s, QuicConn *qc, int len,
 }
 
 /*
- * Claim a connection ready to carry a bundle to nodeNbr, pinning it
- * (sendBusy) so the I/O thread will not reap it while the sender uses
- * it.  Sets *exists when any live connection to nodeNbr is present
- * (ready or still coming up), so the caller can tell "not yet ready"
- * from "no connection at all".  Must be called with s->mutex held.
+ * Claim a connection ready to carry a bundle to the node nodeId names,
+ * pinning it (sendBusy) so the I/O thread will not reap it while the
+ * sender uses it.  Sets *exists when any live connection to that node
+ * is present (ready or still coming up), so the caller can tell "not
+ * yet ready" from "no connection at all".  Must be called with
+ * s->mutex held.
  */
 
-static QuicConn *claimReadyConn(QuicSession *s, uvast nodeNbr, int *exists)
+static QuicConn *claimReadyConn(QuicSession *s, const char *nodeId, int *exists)
 {
 	QuicConn *qc;
 	QuicConn *ready = NULL;
@@ -4561,7 +4557,7 @@ static QuicConn *claimReadyConn(QuicSession *s, uvast nodeNbr, int *exists)
 	*exists = 0;
 	for (qc = s->conns; qc != NULL; qc = qc->next)
 	{
-		if (qc->failed || qc->routeNode != nodeNbr)
+		if (qc->failed || !tcpv4NodeIdMatches(qc->routeNodeId, nodeId))
 		{
 			continue;
 		}
@@ -4710,17 +4706,17 @@ static time_t monotonicSec(void)
 }
 
 /*
- * The backoff of a node, made on first use.  Called with s->mutex
- * held.
+ * The backoff of the node nodeId names, made on first use.  Called
+ * with s->mutex held.
  */
 
-static QuicDial *findDial(QuicSession *s, uvast nodeNbr)
+static QuicDial *findDial(QuicSession *s, const char *nodeId)
 {
 	QuicDial *dial;
 
 	for (dial = s->dials; dial != NULL; dial = dial->next)
 	{
-		if (dial->nodeNbr == nodeNbr)
+		if (tcpv4NodeIdMatches(dial->nodeId, nodeId))
 		{
 			return dial;
 		}
@@ -4733,7 +4729,7 @@ static QuicDial *findDial(QuicSession *s, uvast nodeNbr)
 	}
 
 	memset(dial, 0, sizeof(*dial));
-	dial->nodeNbr = nodeNbr;
+	istrcpy(dial->nodeId, nodeId, sizeof(dial->nodeId));
 	dial->interval = 1;
 	dial->next = s->dials;
 	s->dials = dial;
@@ -4745,13 +4741,13 @@ static QuicDial *findDial(QuicSession *s, uvast nodeNbr)
  * found no memory is dialled as if it had none.
  */
 
-static int mayDial(QuicSession *s, uvast nodeNbr)
+static int mayDial(QuicSession *s, const char *nodeId)
 {
 	QuicDial *dial;
 	int	  allowed;
 
 	pthread_mutex_lock(&s->mutex);
-	dial = findDial(s, nodeNbr);
+	dial = findDial(s, nodeId);
 	allowed = (dial == NULL || monotonicSec() >= dial->notBefore);
 	pthread_mutex_unlock(&s->mutex);
 	return allowed;
@@ -4765,13 +4761,13 @@ static int mayDial(QuicSession *s, uvast nodeNbr)
  * off together do not come back in lockstep and collide again.
  */
 
-static void noteDial(QuicSession *s, uvast nodeNbr, int established)
+static void noteDial(QuicSession *s, const char *nodeId, int established)
 {
 	QuicDial *dial;
 	int	  half;
 
 	pthread_mutex_lock(&s->mutex);
-	dial = findDial(s, nodeNbr);
+	dial = findDial(s, nodeId);
 	if (dial != NULL)
 	{
 		if (established)
@@ -4796,8 +4792,8 @@ static void noteDial(QuicSession *s, uvast nodeNbr, int established)
 	pthread_mutex_unlock(&s->mutex);
 }
 
-int quicEngineSendTo(QuicSession *s, uvast nodeNbr, const char *host, int port,
-		int len, QuicReadFn read, void *readCtx, int ordinal,
+int quicEngineSendTo(QuicSession *s, const char *nodeId, const char *host,
+		int port, int len, QuicReadFn read, void *readCtx, int ordinal,
 		Object bundleObj)
 {
 	QuicConn *qc;
@@ -4810,7 +4806,7 @@ int quicEngineSendTo(QuicSession *s, uvast nodeNbr, const char *host, int port,
 	for (;;)
 	{
 		pthread_mutex_lock(&s->mutex);
-		qc = claimReadyConn(s, nodeNbr, &exists);
+		qc = claimReadyConn(s, nodeId, &exists);
 		pthread_mutex_unlock(&s->mutex);
 		if (qc != NULL)
 		{
@@ -4839,13 +4835,13 @@ int quicEngineSendTo(QuicSession *s, uvast nodeNbr, const char *host, int port,
 		 * dial to it failed too recently.
 		 */
 
-		if (dialed || s->releasing || !mayDial(s, nodeNbr))
+		if (dialed || s->releasing || !mayDial(s, nodeId))
 		{
 			return -1;
 		}
 
-		established = (quicEngineConnect(s, nodeNbr, host, port) == 0);
-		noteDial(s, nodeNbr, established);
+		established = (quicEngineConnect(s, nodeId, host, port) == 0);
+		noteDial(s, nodeId, established);
 		if (!established)
 		{
 			return -1;

@@ -9,8 +9,8 @@
 # copy of this directory (misc/analyze, misc/valgrind).
 TCPV4_SRC = $(abs_top_srcdir)/CLA/tcpv4/src
 
-AM_CPPFLAGS = -I$(top_srcdir)/include -I$(TCPV4_SRC) $(ION_CFLAGS) \
-	$(QUIC_CFLAGS)
+AM_CPPFLAGS = -I$(srcdir)/src -I$(top_srcdir)/include -I$(TCPV4_SRC) \
+	$(ION_CFLAGS) $(QUIC_CFLAGS)
 
 bin_PROGRAMS = quiccla
 
@@ -61,11 +61,12 @@ tests_bpsendreliable_SOURCES = tests/bpsendreliable.c
 tests_bpsendreliable_LDADD = $(ION_LIBS)
 
 # quiccla.h's command-line parsers need ION's headers but none of its
-# libraries: the test defines the two ION functions they call.
+# libraries: the test defines the two ION functions they call.  Its node
+# ID helper uses the TCPCLv4 CLA's node ID unit, built as for quiccla.
 check_PROGRAMS += quiccla_test
 TESTS += quiccla_test
 quiccla_test_SOURCES = tests/quiccla_test.c
-quiccla_test_CPPFLAGS = -I$(srcdir)/src $(AM_CPPFLAGS)
+nodist_quiccla_test_SOURCES = tcpv4nodeid.c
 
 # --- fuzzing --- #
 # tests/fuzz/fuzz_quicmsg.c is a libFuzzer entry point over src/quicmsg.c.

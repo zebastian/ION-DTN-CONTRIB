@@ -17,8 +17,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include "contribnum.h"
 #include "platform.h"
+#include "tcpv4nodeid.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -97,8 +99,11 @@ extern "C" {
 #define QUIC_MAX_ALPN_LEN     64
 
 /*
- * The longest node ID a SESS_INIT may name and still be routed to:
- * room for any ipn node ID, whose three numbers are 20 digits at most.
+ * Sessions, dials and senders are keyed on node IDs, in any scheme
+ * (RFC 9174 4.6, which the draft follows), each held in this many
+ * octets: room for any EID that ION can name a plan's neighbour by
+ * (MAX_EID_LEN, 80) and for any ipn node ID, whose three numbers are
+ * 20 digits at most.  A peer that names a longer node ID names none.
  */
 #define QUIC_MAX_NODEID_LEN   128
 
@@ -234,6 +239,81 @@ static inline int parseQuicDuctName(const char *ductName, char *host, int *port)
 
 	memcpy(host, hostStart, hostLen);
 	host[hostLen] = '\0';
+	return 0;
+}
+
+/*
+ * The node ID of the node an EID names, into nodeId, which holds size
+ * octets: for an ipn EID "ipn:N.0" ("ipn:A.N.0" with an allocator
+ * other than the default), its service being no part of the node; for
+ * a dtn EID "dtn://name/", the EID up to its node name (RFC 9171
+ * 4.2.5.1.1); any other EID as it is, there being no rule to apply.
+ * Returns 0, or -1, nodeId left empty, when the EID names no node -
+ * none at all, an ipn EID that does not parse, dtn:none, a dtn EID
+ * with no node name - or its node ID does not fit.
+ */
+static inline int quicNodeIdOfEid(const char *eid, char *nodeId, size_t size)
+{
+	uint64_t allocator;
+	uint64_t node;
+	size_t	 nameLen;
+	int	 n;
+
+	if (nodeId == NULL || size == 0)
+	{
+		return -1;
+	}
+
+	nodeId[0] = '\0';
+	if (eid == NULL || eid[0] == '\0')
+	{
+		return -1;
+	}
+
+	if (tcpv4NodeIdIpn(eid, &allocator, &node))
+	{
+		if (allocator == 0)
+		{
+			n = snprintf(nodeId, size, "ipn:%llu.0",
+					(unsigned long long) node);
+		}
+		else
+		{
+			n = snprintf(nodeId, size, "ipn:%llu.%llu.0",
+					(unsigned long long) allocator,
+					(unsigned long long) node);
+		}
+	}
+	else if (strncasecmp(eid, "ipn:", 4) == 0)
+	{
+		return -1; /* Not a well-formed ipn EID. */
+	}
+	else if (strncmp(eid, "dtn:", 4) == 0)
+	{
+		if (strncmp(eid + 4, "//", 2) != 0)
+		{
+			return -1; /* dtn:none, or no node name. */
+		}
+
+		nameLen = strcspn(eid + 6, "/");
+		if (nameLen == 0 || nameLen >= size)
+		{
+			return -1;
+		}
+
+		n = snprintf(nodeId, size, "dtn://%.*s/", (int) nameLen, eid + 6);
+	}
+	else
+	{
+		n = snprintf(nodeId, size, "%s", eid);
+	}
+
+	if (n < 0 || (size_t) n >= size)
+	{
+		nodeId[0] = '\0';
+		return -1;
+	}
+
 	return 0;
 }
 

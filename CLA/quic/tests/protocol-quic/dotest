@@ -48,6 +48,8 @@
 #      through the handshake to be judged by -E; bundle data sent before
 #      the peer's SESS_INIT, or after the session was refused, ends the
 #      connection and is not taken.
+#   13  a peer named with a dtn node ID is keyed on it as it is spelled:
+#      its session is logged with it, as one bundles may be routed over.
 #
 
 # Tear ION down on every exit path, a skip or a failure included.
@@ -238,7 +240,7 @@ phase1()
     else
         fail "no empty transfer was reported in the log."
     fi
-    if log_saw "session with node 2 ended: .*received 1 (32 octets); \
+    if log_saw "session with node ipn:2\.0 ended: .*received 1 (32 octets); \
 refusals sent 2, received 0;"; then
         pass "the session's counts were logged as it ended."
     else
@@ -813,6 +815,41 @@ connection."
     stop_node
 }
 
+# --- Phase 13: a peer named with a dtn node ID ---------------------------
+# A node ID is a URI of any scheme (RFC 9174 4.6, which the draft
+# follows).  The peer names itself dtn://peer-b/, and -n implies -E
+# none, which trusts its claim: the session it opens is one to that
+# node, which this node may route bundles to, and is logged as such.
+phase13()
+{
+    echo
+    echo "Phase 13: a peer named with a dtn node ID..."
+    start_node "-t 10" || { stop_node; exit 1; }
+    peer_run -n dtn://peer-b/ 127.0.0.1 "$QUIC_PORT" init \
+        wait:SESS_INIT:10 seg:SE:0:32:32 wait:XFER_ACK:5 term:0 \
+        wait:SESS_TERM:5
+
+    if peer_saw "RX SESS_INIT"; then
+        pass "the session with a dtn node ID was established."
+    else
+        fail "a session with a dtn node ID could not be established."
+    fi
+    if grep -q "session with 127\.0\.0\.1:[0-9]*, node dtn://peer-b/ (.*,\
+ bidirectional)" ion.log; then
+        pass "the session was logged with the dtn node ID, bidirectional."
+    else
+        fail "the session was not logged with the dtn node ID, or was \
+inbound only ($(grep -o 'session with 127.*' ion.log | tail -1))."
+    fi
+    if log_saw "session with node dtn://peer-b/ ended: .*received 1 (32\
+ octets)"; then
+        pass "the session's counts were logged with the dtn node ID."
+    else
+        fail "the session's counts were not logged with the dtn node ID."
+    fi
+    stop_node
+}
+
 # PHASES, when set, names the phases to run, e.g. PHASES="1 3".
 want() { case " ${PHASES:-$1} " in *" $1 "*) return 0 ;; esac; return 1; }
 want 1 && phase1
@@ -827,6 +864,7 @@ want 9 && phase9
 want 10 && phase10
 want 11 && phase11
 want 12 && phase12
+want 13 && phase13
 
 echo
 echo "Cleaning up..."

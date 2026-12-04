@@ -136,11 +136,18 @@ whether `quiccla` accepted it or opened it.
 - **The node at the far end:** a session `quiccla` opens is for the node its
   egress plan routes to that address (for an outduct no plan cites, the
   bundle's proximate node; see "Configuration"). If the peer's `SESS_INIT` names another
-  node, or no `ipn` node, `quiccla` logs the address and both nodes, ends the
+  node, or none, `quiccla` logs the address and both nodes, ends the
   session with `SESS_TERM` ("Init failure"), and counts the dial as failed, so
   the backoff above spaces out the next one. The draft (4.4.3) would let such
   a session be established, but only as one to the node it names, which the
   plan can't use: every bundle would dial a session of its own.
+- **Node IDs:** a node is named by its node ID, in whatever scheme, as
+  RFC 9174 4.6 has it and the draft follows; sessions, dials and their
+  backoff are keyed on it, not on an `ipn` node number, so a peer named
+  `dtn://peer-b/` is a node as one named `ipn:2.0` is. Two spellings of the
+  same `ipn` node ID (`ipn:5`, `ipn:5.0`, `ipn:0.5.0`) name the same node;
+  anything else is compared literally. A node ID longer than 127 octets is
+  taken as none.
 - **Who the peer is:** the node ID in `SESS_INIT` is the peer's own claim,
   and a session carries bundles to a node only once the peer's certificate
   vouches for it, or the operator trusts the claim (`-E`; see
@@ -164,6 +171,7 @@ whether `quiccla` accepted it or opened it.
 | Notified service (datagram + per-segment ACK) | **not implemented** |
 | Cross-bundle pipelining (multiple transfers in flight) | implemented (window of 64 transfers / 256 KiB per session by default, `-W`; on one stream at a time) |
 | Session / transfer extension items | accepted and skipped (none emitted) |
+| Peer node ID (4.4.1) | any EID scheme; sessions are keyed on the node ID, not on an `ipn` node number |
 | Peer node ID other than the one dialled (4.4.3) | session ended with `SESS_TERM` "Init failure" (the draft permits either) |
 | Node ID that is no URI (4.4.1, "SHALL be a URI") | session ended with `SESS_TERM` "Init failure" |
 | Node ID authentication (not in the draft) | RFC 9174 4.4.1 / 4.4.4.3 applied as local policy: certificate NODE-ID, `-E require` (default), `prefer`, `none`; client certificates requested |
@@ -412,8 +420,9 @@ bench/bench-quic-impaired    throughput over a delayed, lossy link, per
 ## Testing
 
 - `make check` — codec round-trip unit tests for every message type, unit
-  tests of the command-line and duct name parsing (`tests/quiccla_test.c`),
-  and a replay of the fuzz corpus in `tests/fuzz`.
+  tests of the command-line and duct name parsing and of the node ID an EID
+  names (`tests/quiccla_test.c`), and a replay of the fuzz corpus in
+  `tests/fuzz`.
 - `make fuzz` — fuzzes the codec with libFuzzer, AddressSanitizer and UBSan
   for `FUZZ_TIME` seconds (default 60, `FUZZ_JOBS` workers), starting from
   the checked-in corpus. Every decoder runs over each input; whatever one
@@ -470,6 +479,9 @@ bench/bench-quic-impaired    throughput over a delayed, lossy link, per
   default `-E require` and held inbound only under `-E prefer`; and bundle
   data on a session the peer opened, sent before its `SESS_INIT` or after
   this node refused the session, ends the connection unacknowledged.
+  In phase 13 the peer names itself `dtn://peer-b/`: its session must be
+  logged with that node ID, as one bundles may be routed over, and so must
+  its counts.
 - `tests/nodeid-quic` — two nodes: node 2 opens a session to node 1 and
   sends it a bundle, and node 1, whose plan for node 2 names an address
   where nothing answers, can answer only over that session. With
