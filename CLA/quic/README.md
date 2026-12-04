@@ -172,6 +172,7 @@ whether `quiccla` accepted it or opened it.
 | Cross-bundle pipelining (multiple transfers in flight) | implemented (window of 64 transfers / 256 KiB per session by default, `-W`; on one stream at a time) |
 | Session / transfer extension items | accepted and skipped (none emitted) |
 | Peer node ID (4.4.1) | any EID scheme; sessions are keyed on the node ID, not on an `ipn` node number, and `ipn` and `dtn` plans alike route to it |
+| Own node ID (4.4.1) | `ipn:N.0`, or any node ID `-N` gives |
 | Peer node ID other than the one dialled (4.4.3) | session ended with `SESS_TERM` "Init failure" (the draft permits either) |
 | Node ID that is no URI (4.4.1, "SHALL be a URI") | session ended with `SESS_TERM` "Init failure" |
 | Node ID authentication (not in the draft) | RFC 9174 4.4.1 / 4.4.4.3 applied as local policy: certificate NODE-ID, `-E require` (default), `prefer`, `none`; client certificates requested |
@@ -324,6 +325,14 @@ or, in `dtn2admin`, `a plan peer-b x quic/peer.example:4560`. ION's wild-card
 plans, whose neighbour ends in `~`, stand for many nodes and name none, so
 `quiccla` serves no outduct only such a plan cites.
 
+`quiccla` names its own node `ipn:N.0` in `SESS_INIT`, N being ION's node
+number, unless `-N` gives another node ID, in any scheme: a node that its
+peers route to by `dtn` plans runs `quiccla -N dtn://peer-b/ ...`, and its
+certificate names `dtn://peer-b/` as its NODE-ID. ION has no `dtn` node ID
+of a node's own to take one from (its `dtn` admin endpoint is named after
+the host). `-N` takes a node ID, not an endpoint: `dtn://peer-b/in` and
+`dtn://peer-b` are refused.
+
 The daemon drains the `quic` outducts that no plan cites as well. A shaper
 or tunnel CLA hands its bundles on to such a duct (`quotaclo <target>`,
 `zclo -T <target>`) and insists that no plan cite it, or bpclm could pass
@@ -349,7 +358,8 @@ a plan 20 quota/20                  # bundles for node 20 go to the shaper
 
 Flags (on the `quiccla` induct command): `-c`/`-k` cert/key, `-C` CA file,
 `-R` CRL file, `-n` no-verify, `-E require|prefer|none` node ID
-authentication (default `require`; `-n` implies `none`),
+authentication (default `require`; `-n` implies `none`), `-N` this node's
+node ID (default `ipn:N.0`),
 `-B require|prefer|none` certificate profile policy (default `prefer`),
 `-A` ALPN, `-t` idle timeout (s), `-I` idle-session timeout (s, default 0:
 never), `-L` session limit (default 64), `-u` unreliable (datagram)
@@ -424,6 +434,8 @@ tests/quicpeer.c             that peer: a scripted QUICCL client (not
 tests/bpsendreliable.c       sends one bundle ION re-forwards on failure
 tests/nodeid-quic/           two nodes: node ID authentication, each -E
                              policy (.optional)
+tests/dtnnode-quic/          two nodes: a node named dtn://node2/ (-N),
+                             reached by dtn plans (.optional)
 tests/certprofile-quic/      certificate profile, key usage, -B (.optional)
 tests/revocation-quic/       path validation against a CRL, -R (.optional)
 tests/unplanned-quic/        an outduct no plan cites, behind quotaclo and
@@ -514,6 +526,13 @@ bench/bench-quic-impaired    throughput over a delayed, lossy link, per
   and `-E none` routes on the claim (both get through); a certificate naming
   node 3 is refused, by node 1 when node 2 presents it and by node 2, under
   `-E prefer`, when node 1 does.
+- `tests/dtnnode-quic` — two nodes: node 2 names itself `dtn://node2/`
+  (`-N`, and its certificate's NODE-ID), and node 1 reaches it only by a
+  `dtn` plan, under the default `-E require`. A plan made with `bpadmin`,
+  and then one made with `dtn2admin`, must carry node 1's bundle for
+  `dtn://node2/in`, over a session node 1 logs as one to `dtn://node2/`,
+  authenticated; a plan for `dtn://node3/` that names node 2's address must
+  find node 2 there, and node 1 must end the session, naming both nodes.
 - `tests/certprofile-quic` — one node sending to itself, with certificates
   alike in everything but their key usage extensions: `serverAuth,clientAuth`
   carries a bundle (the missing `id-kp-bundleSecurity` logged), as do no EKU

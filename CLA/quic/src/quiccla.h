@@ -166,6 +166,12 @@ typedef struct
 	/* -E: node ID authentication, a QUIC_POL_ value. */
 	int eidPolicy;
 
+	/*
+	 * -N: the node ID this node names itself by in its SESS_INIT; ""
+	 * until quiccla, attached to ION, sets its own ipn node ID.
+	 */
+	char nodeId[QUIC_MAX_NODEID_LEN];
+
 	/* -B: id-kp-bundleSecurity in the peer's EKU, a QUIC_POL_ value. */
 	int ekuPolicy;
 
@@ -352,6 +358,49 @@ static inline int quicPlanNodeId(const char *neighborEid, char *nodeId,
 }
 
 /*
+ * Parse -N's node ID, the one this node names itself by, into nodeId,
+ * which holds size octets.  It has to be a node ID, a URI (RFC 9174
+ * 4.6) that names a node and is that node's ID as peers compare node
+ * IDs: "dtn://name/", not "dtn://name/in" or "dtn://name"; an ipn EID,
+ * whose service is no part of its node, kept as "ipn:N.0"; any other
+ * URI as it is.  Returns 0, or -1, nodeId left empty, if it is not one
+ * or does not fit.
+ */
+static inline int parseQuicNodeId(const char *arg, char *nodeId, size_t size)
+{
+	size_t len;
+
+	if (nodeId != NULL && size > 0)
+	{
+		nodeId[0] = '\0';
+	}
+
+	if (arg == NULL)
+	{
+		return -1;
+	}
+
+	len = strlen(arg);
+	if (len >= size || !tcpv4NodeIdIsWellFormed((const uint8_t *) arg, len))
+	{
+		return -1;
+	}
+
+	if (quicNodeIdOfEid(arg, nodeId, size) < 0)
+	{
+		return -1;
+	}
+
+	if (!tcpv4NodeIdMatches(nodeId, arg))
+	{
+		nodeId[0] = '\0';
+		return -1; /* An endpoint, not its node. */
+	}
+
+	return 0;
+}
+
+/*
  * Parse -W's "count[:bytes]": how many transfers, and how many octets
  * of their frames, may await acknowledgment on one session at once.
  * Omitting ":bytes" leaves the octet bound at its default.  Neither
@@ -522,6 +571,8 @@ static inline int parseQuicPolicy(const char *arg, int *policy)
  *   -n             do not verify the peer certificate (implies -E none)
  *   -E <policy>    node ID authentication: require (default), prefer,
  *                  none
+ *   -N <node ID>   the node ID this node names itself by (default
+ *                  ipn:N.0, N being ION's own node number)
  *   -B <policy>    id-kp-bundleSecurity: require, prefer (default), none
  *   -u             use the unreliable (QUIC datagram) service
  *   -S <bytes>     advertised Segment MRU (default 262144)
@@ -590,6 +641,15 @@ static inline int parseQuicArgs(int argc, char *argv[], QuicClaConfig *cfg)
 			}
 
 			eidGiven = 1;
+		}
+		else if (strcmp(argv[i], "-N") == 0 && i + 1 < argc)
+		{
+			if (parseQuicNodeId(argv[++i], cfg->nodeId,
+					    sizeof(cfg->nodeId)) < 0)
+			{
+				putErrmsg("quiccla: bad -N node ID.", argv[i]);
+				return -1;
+			}
 		}
 		else if (strcmp(argv[i], "-B") == 0 && i + 1 < argc)
 		{

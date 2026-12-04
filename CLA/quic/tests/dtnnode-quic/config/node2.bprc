@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 Sebastian Jennen
+# bprc for node 2, which names itself dtn://node2/ (-N, in CLICMD) and
+# receives on dtn://node2/in.  PORT2 and CLICMD are substituted by dotest.
+1
+a scheme ipn 'ipnfw' 'ipnadminep'
+a scheme dtn 'dtn2fw' 'dtn2adminep'
+a endpoint ipn:2.1 q
+a endpoint dtn://node2/in q
+a protocol quic
+a induct  quic 127.0.0.1:PORT2 'CLICMD'
+s

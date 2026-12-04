@@ -1,0 +1,5 @@
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 Sebastian Jennen
+# dtn2rc for node 1: its plan for dtn://node2/, made the dtn scheme's way.
+# PORT2 is substituted by dotest.
+a plan node2 x quic/127.0.0.1:PORT2

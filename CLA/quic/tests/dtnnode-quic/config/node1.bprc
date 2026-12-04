@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 Sebastian Jennen
+# bprc for node 1, the sender.  It routes the dtn scheme with dtn2fw, and
+# its quic outduct is node 2's induct; dotest puts the plan of each phase
+# before the start.  PORT1, PORT2 and CLICMD are substituted by dotest.
+1
+a scheme ipn 'ipnfw' 'ipnadminep'
+a scheme dtn 'dtn2fw' 'dtn2adminep'
+a endpoint ipn:1.1 q
+a endpoint ipn:1.2 q
+a protocol quic
+a induct  quic 127.0.0.1:PORT1 'CLICMD'
+a outduct quic 127.0.0.1:PORT2 ''
+s

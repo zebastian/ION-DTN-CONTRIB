@@ -599,8 +599,7 @@ static int sendSessInit(QuicConn *qc)
 {
 	QuicSession  *s = qc->owner;
 	QuicSessInit  init;
-	unsigned char out[128];
-	char	      nodeId[32];
+	unsigned char out[64 + QUIC_MAX_NODEID_LEN];
 	int	      n;
 
 	memset(&init, 0, sizeof(init));
@@ -621,10 +620,8 @@ static int sendSessInit(QuicConn *qc)
 						  QUICCLA_BUFSZ;
 	init.datagramMru = 0;
 	init.transferMru = s->cfg.transferMru;
-	isprintf(nodeId, sizeof(nodeId), "ipn:" UVAST_FIELDSPEC ".0",
-			getOwnFqnn());
-	init.nodeId = (const uint8_t *) nodeId;
-	init.nodeIdLen = (uint16_t) strlen(nodeId);
+	init.nodeId = (const uint8_t *) s->cfg.nodeId; /* -N, or ipn:N.0. */
+	init.nodeIdLen = (uint16_t) strlen(s->cfg.nodeId);
 
 	n = quicMsgEncodeSessInit(out, sizeof(out), &init);
 	if (n < 0)

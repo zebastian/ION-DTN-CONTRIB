@@ -26,6 +26,7 @@
 #include "bp.h"
 #include "bpP.h"
 #include "ion.h"
+#include "ioncompat.h"
 #include "platform_sm.h"
 #include "psm.h"
 #include "quicsession.h"
@@ -764,12 +765,15 @@ int main(int argc, char *argv[])
 	{
 		PUTS("Usage: quiccla -c cert -k key [-C cafile] [-R crlfile] "
 		     "[-n] [-E require|prefer|none] [-B require|prefer|none] "
-		     "[-u] [-A alpn] [-t idlesec] [-I sessidlesec] "
+		     "[-N nodeid] [-u] [-A alpn] [-t idlesec] [-I sessidlesec] "
 		     "[-L sessions] [-W count[:bytes]] [-M mru[:window]] "
 		     "[-G reno|cubic|bbr] <host[:port]>");
 		PUTS("  -E: whether a peer's certificate must name the node "
 		     "it claims to be before bundles are routed to it "
 		     "(default require; -n implies none).");
+		PUTS("  -N names this node by that node ID, in any scheme, "
+		     "e.g. dtn://name/ (default ipn:N.0, N being this "
+		     "node's number); its certificate should name it too.");
 		PUTS("  -M sets the largest bundle accepted (default ION's "
 		     "reception budget, 0 no limit) and the octets of one "
 		     "received at a time (default 262144).");
@@ -811,6 +815,12 @@ int main(int argc, char *argv[])
 	{
 		putErrmsg("quiccla can't attach to BP.", NULL);
 		return -1;
+	}
+
+	if (cfg.nodeId[0] == '\0') /* No -N: ION's own ipn node ID. */
+	{
+		isprintf(cfg.nodeId, sizeof(cfg.nodeId),
+				"ipn:" UVAST_FIELDSPEC ".0", getOwnFqnn());
 	}
 
 	findInduct("quic", ductName, &vduct, &vductElt);
@@ -866,10 +876,10 @@ int main(int argc, char *argv[])
 		char txt[1024];
 
 		isprintf(txt, sizeof(txt),
-				"[i] quiccla is running, duct '%s', congestion "
-				"control %s, node ID policy %s, "
+				"[i] quiccla is running, duct '%s', node ID %s, "
+				"congestion control %s, node ID policy %s, "
 				"id-kp-bundleSecurity policy %s%s%s.",
-				ductName, quicCcName(cfg.ccAlgo),
+				ductName, cfg.nodeId, quicCcName(cfg.ccAlgo),
 				quicPolicyName(cfg.eidPolicy),
 				quicPolicyName(cfg.ekuPolicy),
 				cfg.crlFile[0] ? ", revocation lists checked" : "",
