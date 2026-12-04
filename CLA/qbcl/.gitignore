@@ -7,6 +7,7 @@ tests/*/testfile*
 tests/*/sendfile
 tests/*/bigfile
 tests/*/counter.out
+tests/*/*.out
 tests/*/bpacq.*
 tests/*/*.pcapng
 tests/*/*.keys
@@ -26,8 +27,9 @@ bench/bpdriverAduFile
 # Generated man pages
 doc/*.1
 
-# Built daemon
+# Built daemon and test peer
 qbcla
+tests/qbclpeer
 
 # make check artifacts
 qbclparse_test

@@ -41,6 +41,7 @@ side by side on different ports.
 | Stream priorities | not used (the draft permits, does not require) |
 | Transfer cancellation (STOP_SENDING) | not sent; a peer's reset of a stream fails that transfer |
 | Multiple bundles in flight | up to `-W count` per connection (default 16), each on a stream of its own |
+| Session limit (the draft has none, and no "busy" close code) | `-L` (default 64) bounds the connections open at once: a session past it is closed with `QBCL_NO_ERROR`, reason phrase `busy`, once its handshake is done; 8 past that, a connection is refused before any handshake with QUIC's CONNECTION_REFUSED (RFC 9000 5.2.2); at most 4 handshakes at once from one address |
 | A transfer that never completes | a connection whose transfers make no progress for the idle time (`-t`) is closed with `QBCL_NO_ERROR`, its bundles back to ION |
 
 Later revisions of the draft (-03, November 2026) change the wire format: a
@@ -157,11 +158,31 @@ bundles go back to ION.
 
 **Outages.**  Dials to a node back off as RFC 9174 4.1 has TCPCLv4 do: each
 failed dial doubles the wait before the next, randomized and at most 60 s, and
-only an established session resets it.  A bundle that finds no session goes
+only a session that carries a bundle resets it.  A session that ends before
+it has carried one - refused by its peer once the handshake is done, say -
+counts as a failed dial, so that a busy peer is not dialled again for every
+bundle.  A bundle that finds no session goes
 back to ION, and its outduct's sender waits before taking the next one: 1 s
 after the first failure, a second longer after each further one, at most 5 s.
 It logs the first failure of an outage only.  A session the peer opens carries
 bundles as soon as it is up.
+
+**Session limit.**  Every connection holds its windows and ring from the
+moment it is set up, so `-L count` (default 64, at most 1024) bounds the
+connections open at once, either way, and with them the working memory they
+hold.  A dial past it is not made.  A peer that connects past it is refused,
+and since the draft has no code for "busy" and a QUIC application close
+cannot be sent before the handshake is done, the refusal comes in two steps.
+The first 8 past the limit complete their handshake and are then closed with
+`QBCL_NO_ERROR` and the reason phrase `busy`, which the peer logs.  Past
+those, no handshake is begun: the peer is answered, with no state kept, by an
+Initial packet carrying QUIC's CONNECTION_REFUSED (RFC 9000 5.2.2), which is
+smaller than the Initial it answers.  The handshake is the phase an
+unauthenticated peer drives, so it is rationed per address as well: at most
+4 handshakes from one address are under way at once, and a fifth is refused
+the same way, lest one address hold every slot.  Refusals before the
+handshake are logged at most once a second, since a peer repeats its Initial
+while it waits.
 
 **Bundle size.**  No bundle is held whole.  A sender reads a bundle out of
 its ZCO into the connection's transmit ring as the peer acknowledges what the
@@ -170,9 +191,10 @@ ring - and each inbound stream gathers octets into a window (64 KiB by
 default) before handing them to ION's acquisition (`bpContinueAcq`).  A
 connection holds its ring and `-W count` windows, one per inbound stream it
 may have open, from the moment it is set up: by default 256 KiB and
-16 x 64 KiB, 1.25 MiB of ION working memory per connection.  The largest bundle accepted (the MRU) defaults to the
-node's reception ZCO budget; a peer that sends more than that on one stream is
-closed with `QBCL_PROTOCOL_ERROR`.  `-M mru[:window]` sets both.
+16 x 64 KiB, 1.25 MiB of ION working memory per connection.  The largest
+bundle accepted (the MRU) defaults to the node's reception ZCO budget; a peer
+that sends more than that on one stream is closed with `QBCL_PROTOCOL_ERROR`.
+`-M mru[:window]` sets both.
 
 **Delivery.**  The windows of inbound streams are handed to ION by a delivery
 thread, not by the I/O thread that serves every connection: an acquisition
@@ -191,6 +213,7 @@ ION's congestion reaches it as QUIC backpressure on that stream.
 | `src/qbcltls_gnutls.c` | the GnuTLS backend behind `qbcltls.h`, and the certificate's Node ID |
 | `src/qbcludp.c` | UDP GSO/GRO batching (shared design with `CLA/quic`) |
 | `src/qbclparse.c` | dependency-free parsing of duct names, node IDs and the DER around them |
+| `tests/qbclpeer.c` | a QUIC peer for the tests: holds sessions open, or stops handshakes half way |
 
 ## Benchmarking
 
@@ -278,3 +301,12 @@ Unimpaired, the same node carries 431 64 KiB bundles a second.
   100 small ones must all arrive, the large one intact.  Under vgcheck, which
   runs the test without the capabilities netem needs, the phases run
   unimpaired and the time limit is not applied.
+- `tests/limit-qbcl` - one node and `tests/qbclpeer`: with `-L 1`, a session
+  past the limit must be closed with `QBCL_NO_ERROR`, reason `busy`, while
+  the one within it goes on; the node, sending to itself, must be refused by
+  its own induct and back off (at most 6 refusals in 8 s, where a dialler
+  that took the handshake for an accepted session made thousands); 8
+  handshakes past the limit must be begun and the next refused with
+  CONNECTION_REFUSED; and with the default limit, of five handshakes from
+  one address that never finish, four must be answered and the fifth
+  refused.

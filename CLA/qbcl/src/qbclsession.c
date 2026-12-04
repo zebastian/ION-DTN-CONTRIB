@@ -121,9 +121,11 @@ typedef struct QbclConn
 	int			clientRole; /* 1 = we opened it. */
 	int protoError; /* close with QBCL_PROTOCOL_ERROR. */
 	int wrongNode;	/* close with QBCL_NO_ERROR: not the node dialled. */
-	int closeSent;	/* CONNECTION_CLOSE written. */
-	int sendBusy;	/* a sender thread holds it. */
-	int giveUp;	/* a sender gave it up: the I/O thread fails it. */
+	int busy;    /* accepted past -L: refused once its handshake is done. */
+	int carried; /* a bundle went out on it, which ends a dial backoff. */
+	int closeSent; /* CONNECTION_CLOSE written. */
+	int sendBusy;  /* a sender thread holds it. */
+	int giveUp;    /* a sender gave it up: the I/O thread fails it. */
 
 	/*
 	 * Qubicle sends no node id on the wire, so the peer is named by
@@ -204,11 +206,12 @@ struct QbclSession
 	int		releasing; /* Senders must give up. */
 	int		wakePipe[2];
 
-	QbclConn    *conns;
-	QbclDial    *dials;	/* Per node, under the mutex. */
-	unsigned int randState; /* Backoff randomization (4.1). */
-	QbclRxOps    rxOps;
-	QbclXmitFn   xmitDone;
+	QbclConn     *conns;
+	QbclDial     *dials;	       /* Per node, under the mutex. */
+	unsigned int  randState;       /* Backoff randomization (4.1). */
+	QbclRxOps     rxOps;
+	QbclXmitFn    xmitDone;
+	ngtcp2_tstamp lastRefusalNote; /* -L memos, at most one a second. */
 };
 
 /* Shared state */
@@ -690,6 +693,33 @@ static int handshakeDoneCb(ngtcp2_conn *conn, void *user_data)
 		isprintf(memoBuf, sizeof(memoBuf), "[i] qbcl: peer is '%s'.",
 				qc->peerEid);
 		writeMemo(memoBuf);
+	}
+
+	/*
+	 * A connection accepted past -L is refused now that it can be told
+	 * why: an application close needs the handshake's keys.
+	 */
+
+	if (qc->busy)
+	{
+		char host[QBCL_MAX_HOST_LEN];
+
+		if (getnameinfo((struct sockaddr *) &qc->remote, qc->remoteLen,
+				    host, sizeof(host), NULL, 0,
+				    NI_NUMERICHOST) != 0)
+		{
+			istrcpy(host, "?", sizeof(host));
+		}
+
+		isprintf(memoBuf, sizeof(memoBuf),
+				"[?] qbcl: refusing a session from %s, too many "
+				"sessions open (-L %d).",
+				host, s->cfg.maxSessions);
+		writeMemo(memoBuf);
+		pthread_mutex_lock(&s->mutex);
+		qc->failed = 1;
+		pthread_mutex_unlock(&s->mutex);
+		return 0;
 	}
 
 	/*
@@ -1200,7 +1230,7 @@ static int writeConn(QbclConn *qc)
  * an ngtcp2 callback.
  */
 
-static void closeConn(QbclConn *qc, uint64_t code)
+static void closeConn(QbclConn *qc, uint64_t code, const char *reason)
 {
 	QbclSession		     *s = qc->owner;
 	uint8_t			      buf[QBCL_MAX_UDP];
@@ -1216,8 +1246,8 @@ static void closeConn(QbclConn *qc, uint64_t code)
 
 	qc->closeSent = 1;
 	ngtcp2_connection_close_error_default(&ccerr);
-	ngtcp2_connection_close_error_set_application_error(&ccerr, code, NULL,
-			0);
+	ngtcp2_connection_close_error_set_application_error(&ccerr, code,
+			(const uint8_t *) reason, reason ? strlen(reason) : 0);
 	ngtcp2_path_storage_init(&ps, (struct sockaddr *) &qc->local,
 			qc->localLen, (struct sockaddr *) &qc->remote,
 			qc->remoteLen, NULL);
@@ -1236,11 +1266,15 @@ static void closeFailedConn(QbclConn *qc)
 {
 	if (qc->protoError)
 	{
-		closeConn(qc, QBCL_PROTOCOL_ERROR);
+		closeConn(qc, QBCL_PROTOCOL_ERROR, NULL);
+	}
+	else if (qc->busy)
+	{
+		closeConn(qc, QBCL_NO_ERROR, QBCL_BUSY_REASON);
 	}
 	else if (qc->wrongNode || qc->stalled)
 	{
-		closeConn(qc, QBCL_NO_ERROR);
+		closeConn(qc, QBCL_NO_ERROR, NULL);
 	}
 }
 
@@ -1265,8 +1299,12 @@ static int feedConn(QbclConn *qc, const uint8_t *pkt, size_t pktlen)
 		char			      note[64];
 
 		ngtcp2_conn_get_connection_close_error(qc->conn, &ccerr);
-		isprintf(note, sizeof note, "code %llu",
-				(unsigned long long) ccerr.error_code);
+		isprintf(note, sizeof note, "code %llu%s%.*s",
+				(unsigned long long) ccerr.error_code,
+				ccerr.reasonlen > 0 ? ", " : "",
+				(int) (ccerr.reasonlen < 32 ? ccerr.reasonlen :
+							      32),
+				ccerr.reason ? (char *) ccerr.reason : "");
 		writeMemoNote("[i] qbcl: peer closed the session", note);
 		failConn(qc);
 		return -1;
@@ -1533,6 +1571,92 @@ fail:
  * thread will not reap it.  Returns 0 on success, -1 on failure.
  */
 
+/* Whether two socket addresses name the same host, ports aside. */
+
+static int sameHost(const struct sockaddr_storage *a, const struct sockaddr *b)
+{
+	if (a->ss_family != b->sa_family)
+	{
+		return 0;
+	}
+
+	if (b->sa_family == AF_INET)
+	{
+		return memcmp(&((const struct sockaddr_in *) a)->sin_addr,
+				       &((const struct sockaddr_in *) b)->sin_addr,
+				       sizeof(struct in_addr)) == 0;
+	}
+
+	if (b->sa_family == AF_INET6)
+	{
+		return memcmp(&((const struct sockaddr_in6 *) a)->sin6_addr,
+				       &((const struct sockaddr_in6 *) b)->sin6_addr,
+				       sizeof(struct in6_addr)) == 0;
+	}
+
+	return 0;
+}
+
+/*
+ * Count the connections not yet failed, either way, and in *negotiating
+ * those accepted from the address from whose handshake is not yet done.
+ */
+
+static int countSessions(QbclSession *s, const struct sockaddr *from,
+		int *negotiating)
+{
+	QbclConn *qc;
+	int	  count = 0;
+
+	if (negotiating)
+	{
+		*negotiating = 0;
+	}
+
+	pthread_mutex_lock(&s->mutex);
+	for (qc = s->conns; qc != NULL; qc = qc->next)
+	{
+		if (qc->failed)
+		{
+			continue;
+		}
+
+		count++;
+		if (from && negotiating && !qc->clientRole &&
+				!qc->handshakeDone && sameHost(&qc->remote, from))
+		{
+			(*negotiating)++;
+		}
+	}
+
+	pthread_mutex_unlock(&s->mutex);
+	return count;
+}
+
+/*
+ * Log why a connection was not taken, at most once a second: a peer
+ * sends its Initial packet again and again while it waits.
+ */
+
+static void noteNotTaken(QbclSession *s, char *memo)
+{
+	ngtcp2_tstamp now = qbclNow();
+	int	      note;
+
+	pthread_mutex_lock(&s->mutex);
+	note = (now - s->lastRefusalNote >= NGTCP2_SECONDS);
+	if (note)
+	{
+		s->lastRefusalNote = now;
+	}
+
+	pthread_mutex_unlock(&s->mutex);
+	if (note)
+	{
+		writeMemo(memo);
+	}
+}
+
 static int qbclEngineConnect(QbclSession *s, uvast nodeNbr, const char *host,
 		int port)
 {
@@ -1549,6 +1673,14 @@ static int qbclEngineConnect(QbclSession *s, uvast nodeNbr, const char *host,
 	ngtcp2_tstamp		until;
 	int			releasing;
 	int			ready;
+
+	if (countSessions(s, NULL, NULL) >= s->cfg.maxSessions)
+	{
+		noteNotTaken(s,
+				"[?] qbcl: not opening a session, -L session "
+				"limit reached.");
+		return -1;
+	}
 
 	qc = MTAKE(sizeof(QbclConn));
 	if (qc == NULL)
@@ -1708,6 +1840,8 @@ static void engineWakeWaiters(QbclSession *s)
  * it has ended on the thread that stops the engine.
  */
 
+static void noteDial(QbclSession *s, uvast nodeNbr, int established);
+
 static void settleTransfers(QbclConn *qc, int failAll)
 {
 	QbclSession *s = qc->owner;
@@ -1747,6 +1881,17 @@ static void settleTransfers(QbclConn *qc, int failAll)
 		if (report)
 		{
 			s->xmitDone(bundle, ok);
+		}
+
+		/*
+		 * The first bundle a dialled session carries shows that the
+		 * peer took the session, which ends the node's backoff.
+		 */
+
+		if (ok && qc->clientRole && !qc->carried)
+		{
+			qc->carried = 1;
+			noteDial(s, qc->expectNode, 1);
 		}
 	}
 }
@@ -1943,6 +2088,21 @@ static void *engineIo(void *parm)
 			pthread_mutex_unlock(&s->mutex);
 			if (reap)
 			{
+				/*
+				 * A dialled session that ends before it has
+				 * carried a bundle - refused by its peer, or
+				 * ended for any other cause - is a failed
+				 * dial, lest the next bundle dial again at
+				 * once.
+				 */
+
+				if (qc->clientRole && qc->handshakeDone &&
+						!qc->carried &&
+						!sendersReleased(s))
+				{
+					noteDial(s, qc->expectNode, 0);
+				}
+
 				closeFailedConn(qc);
 				settleTransfers(qc, 1);
 				engineWakeWaiters(s);
@@ -1963,7 +2123,7 @@ static void *engineIo(void *parm)
 	{
 		if (!qc->failed && qc->handshakeDone)
 		{
-			closeConn(qc, QBCL_NO_ERROR);
+			closeConn(qc, QBCL_NO_ERROR, NULL);
 			writeMemo("[i] qbcl: sending CONNECTION_CLOSE.");
 		}
 	}
@@ -2344,12 +2504,18 @@ int qbclEngineSendTo(QbclSession *s, uvast nodeNbr, const char *host, int port,
 			return -1;
 		}
 
-		established = (qbclEngineConnect(s, nodeNbr, host, port) == 0);
-		if (!sendersReleased(s))
-		{
-			/* A dial a stop cut short says nothing of the peer. */
+		/*
+		 * A dial that fails backs the node off.  One that succeeds
+		 * does not yet end the backoff: a peer can complete the
+		 * handshake and then refuse the session (-L), and only a
+		 * bundle carried over it, in settleTransfers, shows that it
+		 * took it.  A dial a stop cut short says nothing of the peer.
+		 */
 
-			noteDial(s, nodeNbr, established);
+		established = (qbclEngineConnect(s, nodeNbr, host, port) == 0);
+		if (!established && !sendersReleased(s))
+		{
+			noteDial(s, nodeNbr, 0);
 		}
 
 		if (!established)
@@ -2479,6 +2645,28 @@ static QbclConn *findConn(QbclSession *s, const uint8_t *dcid, size_t dcidlen)
 	return NULL;
 }
 
+/*
+ * Refuse a connection with no state kept: an Initial packet carrying a
+ * CONNECTION_CLOSE with CONNECTION_REFUSED, as RFC 9000 5.2.2 has a
+ * server that will not take a connection do.  It is smaller than the
+ * client's Initial, which QUIC pads to 1200 octets, so it amplifies
+ * nothing.
+ */
+
+static void refuseConnection(QbclSession *s, const ngtcp2_pkt_hd *hd,
+		const struct sockaddr *remote, socklen_t remoteLen)
+{
+	uint8_t	     buf[QBCL_MAX_UDP];
+	ngtcp2_ssize n;
+
+	n = ngtcp2_crypto_write_connection_close(buf, sizeof(buf), hd->version,
+			&hd->scid, &hd->dcid, NGTCP2_CONNECTION_REFUSED, NULL, 0);
+	if (n > 0)
+	{
+		oK(sendto(s->fd, buf, (size_t) n, 0, remote, remoteLen));
+	}
+}
+
 static QbclConn *acceptConn(QbclSession *s, const uint8_t *pkt, size_t pktlen,
 		struct sockaddr *remote, socklen_t remoteLen)
 {
@@ -2490,9 +2678,38 @@ static QbclConn *acceptConn(QbclSession *s, const uint8_t *pkt, size_t pktlen,
 	ngtcp2_callbacks	callbacks;
 	ngtcp2_path_storage	ps;
 
+	int count;
+	int negotiating;
+
 	if (ngtcp2_accept(&hd, pkt, pktlen) != 0)
 	{
 		return NULL; /* Not an acceptable Initial. */
+	}
+
+	/*
+	 * Past -L a peer is still worth being told "busy", which costs a
+	 * handshake, so only QBCL_BUSY_SLACK of them are; the rest, and an
+	 * address with too many handshakes under way, are refused before
+	 * any state is kept.
+	 */
+
+	count = countSessions(s, remote, &negotiating);
+	if (negotiating >= QBCL_PEER_NEGOTIATING)
+	{
+		noteNotTaken(s,
+				"[?] qbcl: refusing a connection, too many "
+				"sessions being negotiated from one address.");
+		refuseConnection(s, &hd, remote, remoteLen);
+		return NULL;
+	}
+
+	if (count >= s->cfg.maxSessions + QBCL_BUSY_SLACK)
+	{
+		noteNotTaken(s,
+				"[?] qbcl: refusing a connection, session "
+				"limit reached.");
+		refuseConnection(s, &hd, remote, remoteLen);
+		return NULL;
 	}
 
 	qc = MTAKE(sizeof(QbclConn));
@@ -2503,6 +2720,7 @@ static QbclConn *acceptConn(QbclSession *s, const uint8_t *pkt, size_t pktlen,
 
 	memset(qc, 0, sizeof(*qc));
 	qc->owner = s;
+	qc->busy = (count >= s->cfg.maxSessions);
 	if (allocRx(qc) < 0)
 	{
 		freeConn(qc);

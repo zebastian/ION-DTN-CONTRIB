@@ -61,6 +61,23 @@ extern "C" {
  */
 #define QBCL_RETRY_MAX_SEC    5
 
+/*
+ * -L: the connections open at once, either way.  A peer that opens one
+ * past the bound is refused.  Up to QBCL_BUSY_SLACK of those complete
+ * their handshake and are then closed with QBCL_NO_ERROR, reason "busy",
+ * since the draft has no code of its own for it and an application code
+ * cannot be sent before the handshake is done; past those, the handshake
+ * is not begun, and the peer is answered with no state kept, by a QUIC
+ * CONNECTION_REFUSED (RFC 9000 5.2.2).  Handshakes, the phase an
+ * unauthenticated peer drives, are also rationed per address, lest one
+ * address hold every slot.
+ */
+#define QBCL_MAX_SESSIONS     64
+#define QBCL_SESSIONS_LIMIT   1024
+#define QBCL_BUSY_SLACK	      8
+#define QBCL_PEER_NEGOTIATING 4
+#define QBCL_BUSY_REASON      "busy"
+
 /* Qubicle application error codes, for QUIC CONNECTION_CLOSE. */
 #define QBCL_NO_ERROR	      0x00
 #define QBCL_PROTOCOL_ERROR   0x01
@@ -91,6 +108,7 @@ typedef struct
 	int	 window;	/* -M window: octets held at once. */
 	int	 txWindow;	/* -W count: bundles in flight, each way. */
 	int	 txWindowBytes; /* -W bytes: the transmit ring. */
+	int	 maxSessions;	/* -L: connections open at once. */
 } QbclConfig;
 
 /*

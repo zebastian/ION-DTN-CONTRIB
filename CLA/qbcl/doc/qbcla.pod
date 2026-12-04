@@ -6,7 +6,7 @@ qbcla - DTN Qubicle (QUIC) convergence layer task
 
 B<qbcla> B<-c> I<cert> B<-k> I<key> [B<-C> I<cafile>] [B<-n>] [B<-A> I<alpn>]
 [B<-M> I<mru>[:I<window>]] [B<-W> I<count>[:I<bytes>]] [B<-r> I<bytes>]
-[B<-w> I<bytes>] [B<-t> I<idlesec>] I<host>[:I<port>]
+[B<-w> I<bytes>] [B<-t> I<idlesec>] [B<-L> I<count>] I<host>[:I<port>]
 
 =head1 DESCRIPTION
 
@@ -130,6 +130,20 @@ at half this interval.  A connection whose bundles in flight have made no
 progress for this long - none of their octets acknowledged, none given a
 stream, none settled - is stalled: it is closed with C<QBCL_NO_ERROR>, and its
 bundles go back to ION.
+
+=item B<-L> I<count>
+
+The connections open at once, either way, from 1 to 1024, default 64.  Each
+holds the working memory of B<-W> and B<-M> from the moment it is set up, so
+this bounds that memory too.  No dial is made past the limit.  A peer that
+connects past it is refused: the first 8 past it complete their handshake and
+are closed with C<QBCL_NO_ERROR> and the reason phrase C<busy>, since the
+draft has no code for it and an application close needs the handshake's
+keys; past those, the connection is refused before any handshake, with no
+state kept, by QUIC's CONNECTION_REFUSED.  At most 4 handshakes from one
+address may be under way at once; a fifth is refused the same way.  A session
+this node dialled that ends before it has carried a bundle counts as a
+failed dial, so a busy peer is dialled again only after the backoff.
 
 =back
 

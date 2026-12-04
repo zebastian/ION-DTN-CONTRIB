@@ -19,6 +19,17 @@ qbcla_SOURCES = src/qbcla.c src/qbclparse.c src/qbclsession.c \
 	src/qbcludp.c $(QBCL_TLS_SOURCES)
 qbcla_LDADD = $(ION_LIBS) $(QBCL_LIBS) -lpthread
 
+# --- test peer --- #
+# tests/qbclpeer opens QUIC connections to a qbcla and does as little as a
+# test needs: it holds a session open, or stops a handshake half way.  It
+# needs ngtcp2 and GnuTLS but not ION, and it is built with the daemon,
+# not installed.
+
+noinst_PROGRAMS = tests/qbclpeer
+tests_qbclpeer_SOURCES = tests/qbclpeer.c
+tests_qbclpeer_CPPFLAGS = $(QBCL_CFLAGS)
+tests_qbclpeer_LDADD = $(QBCL_LIBS)
+
 # --- unit tests (make check) --- #
 # qbclparse is dependency-free (no ION/ngtcp2), so the test overrides the
 # ION include path with the source dir only.

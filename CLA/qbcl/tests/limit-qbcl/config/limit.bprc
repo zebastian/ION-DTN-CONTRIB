@@ -1,0 +1,11 @@
+# bprc for the Qubicle CLA session limit test. QBCLDUCT/CERT/KEY substituted by dotest.
+1
+a scheme ipn 'ipnfw' 'ipnadminep'
+a endpoint ipn:1.1 q
+a endpoint ipn:1.2 q
+a endpoint ipn:1.3 q
+a protocol qbcl 1400 100
+a induct  qbcl QBCLDUCT 'qbcla -c CERT -k KEY -n QBCLOPTS'
+a outduct qbcl QBCLDUCT ''
+r 'ipnadmin config/limit_runtime.ipnrc'
+s

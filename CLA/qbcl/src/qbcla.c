@@ -110,6 +110,7 @@ static void interruptThread(int signum)
  *   -M <mru>[:<window>]  largest bundle accepted, and acquisition window
  *   -W <count>[:<bytes>]  bundles in flight on one connection, and the
  *                  octets of its transmit ring (default 16:262144)
+ *   -L <count>     connections open at once (default 64)
  *
  * Scans the options in argv[1..argc-2]; ION appends the duct name as the
  * final argument (the host), which the caller consumes.
@@ -124,6 +125,7 @@ int parseQbclArgs(int argc, char *argv[], QbclConfig *cfg)
 	cfg->window = QBCL_DEFAULT_WINDOW;
 	cfg->txWindow = QBCL_TX_WINDOW;
 	cfg->txWindowBytes = QBCL_TX_WINDOW_BYTES;
+	cfg->maxSessions = QBCL_MAX_SESSIONS;
 	istrcpy(cfg->alpn, QBCL_ALPN, QBCL_MAX_ALPN_LEN);
 
 	for (i = 1; i < argc - 1; i++)
@@ -180,6 +182,16 @@ int parseQbclArgs(int argc, char *argv[], QbclConfig *cfg)
 					    &cfg->txWindowBytes) < 0)
 			{
 				putErrmsg("qbcla: bad -W count[:bytes].",
+						argv[i]);
+				return -1;
+			}
+		}
+		else if (strcmp(argv[i], "-L") == 0 && i + 1 < argc)
+		{
+			if (contribParseInt(argv[++i], 1, QBCL_SESSIONS_LIMIT,
+					    &cfg->maxSessions) < 0)
+			{
+				putErrmsg("qbcla: bad -L session limit.",
 						argv[i]);
 				return -1;
 			}
@@ -664,7 +676,7 @@ int main(int argc, char *argv[])
 	{
 		PUTS("Usage: qbcla -c cert -k key [-C cafile] [-n] [-A alpn] "
 		     "[-t idlesec] [-M mru[:window]] [-W count[:bytes]] "
-		     "[-r bytes] [-w bytes] <host[:port]>");
+		     "[-L count] [-r bytes] [-w bytes] <host[:port]>");
 		return 0;
 	}
 
