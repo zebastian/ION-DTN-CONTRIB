@@ -128,6 +128,7 @@ typedef struct QuicConn
 	ngtcp2_tstamp closeBy;
 	int	      rejects;	 /* MSG_REJECTs sent. */
 	int	      closeSent; /* our CONNECTION_CLOSE sent. */
+	int	      busy;	 /* accepted past -L: to be refused "Busy". */
 	int	      silent;	 /* idled out: no CONNECTION_CLOSE. */
 	ngtcp2_tstamp lastXfer;	 /* last XFER_SEGMENT either way (-I). */
 
@@ -269,13 +270,14 @@ struct QuicSession
 	int		running;
 	int		wakePipe[2];
 
-	QuicConn    *conns;
-	QuicDial    *dials;	/* Per node, under the mutex. */
-	int	     releasing; /* Senders must give up; mutex. */
-	unsigned int randState; /* Backoff randomization (4.1). */
-	QuicBundleCb cb;
-	QuicXmitCb   done;
-	void	    *cbUser;
+	QuicConn     *conns;
+	QuicDial     *dials;	 /* Per node, under the mutex. */
+	int	      releasing; /* Senders must give up; mutex. */
+	unsigned int  randState; /* Backoff randomization (4.1). */
+	QuicBundleCb  cb;
+	QuicXmitCb    done;
+	void	     *cbUser;
+	ngtcp2_tstamp lastRefusalNote; /* -L memos, at most one a second. */
 
 	/*
 	 * The I/O thread's receive buffer, one GRO train long.  Not on
@@ -693,6 +695,36 @@ static void rejectMsg(QuicConn *qc, int64_t stream, uint8_t type,
 }
 
 /*
+ * Refuse a session accepted past -L: draft 4.10's SESS_TERM "Busy",
+ * sent before our SESS_INIT, as the passive entity declines a session,
+ * tells the peer to come back later, where a bare close would read as a
+ * network fault.  The connection is closed once the peer has it.
+ */
+
+static void refuseBusy(QuicConn *qc)
+{
+	char memo[QUIC_MAX_HOST_LEN + 96];
+	char host[QUIC_MAX_HOST_LEN];
+
+	if (getnameinfo((struct sockaddr *) &qc->remote, qc->remoteLen, host,
+			    sizeof(host), NULL, 0, NI_NUMERICHOST) != 0)
+	{
+		istrcpy(host, "?", sizeof(host));
+	}
+
+	isprintf(memo, sizeof(memo),
+			"[?] quic: refusing a session from %s, too many "
+			"sessions open (-L %d).",
+			host, qc->owner->cfg.maxSessions);
+	writeMemo(memo);
+	oK(sendSessTerm(qc, QMSG_TERM_BUSY, 0));
+	qc->sessState = QSS_ENDING;
+	qc->closing = 1;
+	qc->closeBy = quicNow() + 3 * ngtcp2_conn_get_pto(qc->conn);
+	qc->sigRxLen = 0;
+}
+
+/*
  * The peer rejected a message of ours.  It is never answered with
  * another rejection (draft 6.8).  Without SESS_INIT, XFER_SEGMENT or
  * XFER_ACK the two ends no longer agree about the session, and no
@@ -798,6 +830,12 @@ static int sessParseSig(QuicConn *qc)
 			if (n == 0)
 			{
 				break; /* Need more octets. */
+			}
+
+			if (n > 0 && qc->busy && qc->sessState == QSS_CONNECTING)
+			{
+				refuseBusy(qc);
+				return 0;
 			}
 
 			if (n > 0 && qc->sessState != QSS_CONNECTING)
@@ -2489,6 +2527,10 @@ fail:
  * failure.
  */
 
+static int  countSessions(QuicSession *s, const struct sockaddr *from,
+		 int *negotiating);
+static void noteNotTaken(QuicSession *s, char *memo);
+
 static int quicEngineConnect(QuicSession *s, uvast nodeNbr, const char *host,
 		int port)
 {
@@ -2505,6 +2547,14 @@ static int quicEngineConnect(QuicSession *s, uvast nodeNbr, const char *host,
 	ngtcp2_tstamp		until;
 	int			ready;
 	int			ended;
+
+	if (countSessions(s, NULL, NULL) >= s->cfg.maxSessions)
+	{
+		noteNotTaken(s,
+				"[?] quic: not opening a session, -L session "
+				"limit reached.");
+		return -1;
+	}
 
 	qc = newConn(s);
 	if (qc == NULL)
@@ -3726,6 +3776,84 @@ static QuicConn *findConn(QuicSession *s, const uint8_t *dcid, size_t dcidlen)
 	return NULL;
 }
 
+/* Whether two socket addresses name the same host, ports aside. */
+
+static int sameHost(const struct sockaddr_storage *a, const struct sockaddr *b)
+{
+	if (a->ss_family != b->sa_family)
+	{
+		return 0;
+	}
+
+	if (b->sa_family == AF_INET)
+	{
+		return memcmp(&((const struct sockaddr_in *) a)->sin_addr,
+				       &((const struct sockaddr_in *) b)->sin_addr,
+				       sizeof(struct in_addr)) == 0;
+	}
+
+	if (b->sa_family == AF_INET6)
+	{
+		return memcmp(&((const struct sockaddr_in6 *) a)->sin6_addr,
+				       &((const struct sockaddr_in6 *) b)->sin6_addr,
+				       sizeof(struct in6_addr)) == 0;
+	}
+
+	return 0;
+}
+
+/*
+ * Count the connections not yet failed, and in *negotiating those from
+ * the address from that have not yet exchanged SESS_INITs.
+ */
+
+static int countSessions(QuicSession *s, const struct sockaddr *from,
+		int *negotiating)
+{
+	QuicConn *qc;
+	int	  count = 0;
+
+	if (negotiating)
+	{
+		*negotiating = 0;
+	}
+
+	pthread_mutex_lock(&s->mutex);
+	for (qc = s->conns; qc != NULL; qc = qc->next)
+	{
+		if (qc->failed)
+		{
+			continue;
+		}
+
+		count++;
+		if (from && negotiating && qc->sessState == QSS_CONNECTING &&
+				sameHost(&qc->remote, from))
+		{
+			(*negotiating)++;
+		}
+	}
+
+	pthread_mutex_unlock(&s->mutex);
+	return count;
+}
+
+/*
+ * Log why a connection was not taken, at most once a second: a peer
+ * sends its Initial packet again and again while it waits.
+ */
+
+static void noteNotTaken(QuicSession *s, char *memo)
+{
+	ngtcp2_tstamp now = quicNow();
+
+	if (now - s->lastRefusalNote >= NGTCP2_SECONDS)
+	{
+		s->lastRefusalNote = now;
+		writeMemo(memo);
+	}
+}
+
 static QuicConn *acceptConn(QuicSession *s, const uint8_t *pkt, size_t pktlen,
 		struct sockaddr *remote, socklen_t remoteLen)
 {
@@ -3737,9 +3865,34 @@ static QuicConn *acceptConn(QuicSession *s, const uint8_t *pkt, size_t pktlen,
 	ngtcp2_callbacks	callbacks;
 	ngtcp2_path_storage	ps;
 
+	int count;
+	int negotiating;
+
 	if (ngtcp2_accept(&hd, pkt, pktlen) != 0)
 	{
 		return NULL; /* Not an acceptable Initial. */
+	}
+
+	/*
+	 * Past -L a peer is still worth a SESS_TERM "Busy", which costs a
+	 * handshake, so only QUIC_BUSY_SLACK of them get it.
+	 */
+
+	count = countSessions(s, remote, &negotiating);
+	if (negotiating >= QUIC_PEER_NEGOTIATING)
+	{
+		noteNotTaken(s,
+				"[?] quic: refusing a connection, too many "
+				"sessions being negotiated from one address.");
+		return NULL;
+	}
+
+	if (count >= s->cfg.maxSessions + QUIC_BUSY_SLACK)
+	{
+		noteNotTaken(s,
+				"[?] quic: refusing a connection, session "
+				"limit reached.");
+		return NULL;
 	}
 
 	qc = newConn(s);
@@ -3747,6 +3900,8 @@ static QuicConn *acceptConn(QuicSession *s, const uint8_t *pkt, size_t pktlen,
 	{
 		return NULL;
 	}
+
+	qc->busy = count >= s->cfg.maxSessions;
 
 	memcpy(&qc->remote, remote, remoteLen);
 	qc->remoteLen = remoteLen;

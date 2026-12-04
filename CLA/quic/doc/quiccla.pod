@@ -95,6 +95,15 @@ do not count as transfers.  A session over which no plan routes any more
 is thus let go of, rather than kept up by its keepalives for as long as
 both nodes run.
 
+=item B<-L> I<sessions>
+
+How many sessions may be open at once, both those this node opened and
+those it accepted (default 64).  A peer that connects past the limit is
+refused with a C<SESS_TERM> "Busy", which tells it to come back later; past
+8 more its handshake is not even begun, and none is opened to a peer.  At
+most 4 sessions from one address may be negotiating at once, so that one
+address cannot hold every slot with handshakes it never completes.
+
 =item B<-W> I<count>[:I<bytes>]
 
 Transmission window: how many transfers, and how many octets of their

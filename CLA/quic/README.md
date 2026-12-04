@@ -66,6 +66,12 @@ whether `quiccla` accepted it or opened it.
   segments are passed over, and the session goes on; over the unreliable
   service, which has no refusal, it is dropped. Either is logged
   (`got an empty transfer`).
+- **Session limit:** at most `-L` sessions (default 64) are open at once. A
+  peer that connects past it is told `SESS_TERM` "Busy" in place of a
+  `SESS_INIT`, which says come back later; past 8 more its handshake is not
+  even begun, and no session is opened to a peer. At most 4 sessions from
+  one address may be negotiating at once, so that one address cannot hold
+  every slot with handshakes it never completes.
 - **Keepalive / termination:** an idle session emits `KEEPALIVE` at the
   negotiated interval; shutdown performs a `SESS_TERM` exchange. With `-I`, a
   session that has carried no transfer for that long is ended with
@@ -99,6 +105,7 @@ whether `quiccla` accepted it or opened it.
 | ALPN `quicclav1`, port 4560, TLS 1.3 | implemented |
 | SESS_INIT exchange + parameter negotiation | implemented |
 | KEEPALIVE, SESS_TERM | implemented |
+| Session limit, SESS_TERM "Busy" | implemented (`-L`, plus a per-address cap on sessions in negotiation) |
 | MSG_REJECT (Table 8 codes, sent and received) | implemented |
 | Reliable XFER_SEGMENT / XFER_ACK / XFER_REFUSE | implemented (REFUSE sent for an empty transfer) |
 | Four-stream priority mapping (4/8/12/16) | implemented (by ECOS ordinal) |
@@ -133,8 +140,8 @@ a outduct quic 'peer.example:4560' ''
 
 Flags (on the `quiccla` induct command): `-c`/`-k` cert/key, `-C` CA file,
 `-n` no-verify, `-A` ALPN, `-t` idle timeout (s), `-I` idle-session timeout
-(s, default 0: never), `-u` unreliable (datagram)
-service, `-r`/`-w` UDP socket receive/send buffer sizes in bytes
+(s, default 0: never), `-L` session limit (default 64), `-u` unreliable
+(datagram) service, `-r`/`-w` UDP socket receive/send buffer sizes in bytes
 (`SO_RCVBUF`/`SO_SNDBUF`; 0 = OS default), `-W count[:bytes]` transmission
 window (default `64:262144`), `-G reno|cubic|bbr` congestion control
 (default `cubic`).
@@ -231,7 +238,9 @@ bench/bench-quic             throughput benchmark
   only a bundle sent from an endpoint); `MSG_REJECT` both ways, with the
   connection closed after an unknown type on stream 0 or signalling on a
   data stream; `-I` ending an idle session with "Idle timeout", and a
-  `CONNECTION_CLOSE` after both `SESS_TERM`s and on a failed connection.
+  `CONNECTION_CLOSE` after both `SESS_TERM`s and on a failed connection;
+  `-L 1` refusing a second session with "Busy", and five peers from one
+  address getting four sessions in negotiation.
 - `tests/dissect-quic` — captures a loopback session, decrypts it with the
   `SSLKEYLOGFILE` key log, and checks that the `quiccl-wireshark` dissector
   decodes the QUICCL messages. SKIPs without `tshark`, capture privilege, or

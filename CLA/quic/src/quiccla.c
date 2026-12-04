@@ -463,7 +463,10 @@ int main(int argc, char *argv[])
 	{
 		PUTS("Usage: quiccla -c cert -k key [-C cafile] [-n] [-u] "
 		     "[-A alpn] [-t idlesec] [-I sessidlesec] "
-		     "[-W count[:bytes]] [-G reno|cubic|bbr] <host[:port]>");
+		     "[-L sessions] [-W count[:bytes]] "
+		     "[-G reno|cubic|bbr] <host[:port]>");
+		PUTS("  -L bounds the sessions open at once (default 64); "
+		     "one past it is refused with SESS_TERM \"Busy\".");
 		PUTS("  -I ends a session that has carried no transfer "
 		     "for that long with SESS_TERM \"Idle timeout\" "
 		     "(default 0, never).");

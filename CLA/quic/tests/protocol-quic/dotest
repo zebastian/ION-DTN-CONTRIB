@@ -29,6 +29,8 @@
 #      session is closed once both SESS_TERMs are out, and a connection
 #      that failed is closed with a CONNECTION_CLOSE, so that the peer
 #      need not wait out its idle timeout.
+#   6  -L: a session past the limit is refused with SESS_TERM "Busy", and
+#      no address may hold more than 4 sessions in negotiation.
 #
 
 # Tear ION down on every exit path, a skip or a failure included.
@@ -420,6 +422,62 @@ phase5()
     stop_node
 }
 
+# --- Phase 6: the session limit --------------------------------------
+# Past -L a peer is told SESS_TERM "Busy" in place of a SESS_INIT, which
+# says come back later, where a bare close reads as a network fault.
+# Negotiation, the phase an unauthenticated peer drives, is rationed
+# per address too: five peers from one address that never send their
+# SESS_INIT get four sessions between them.
+phase6()
+{
+    echo
+    echo "Phase 6: the session limit..."
+    start_node "-t 10 -L 1" || { stop_node; exit 1; }
+    "$QUICPEER" -c "$CERT" -k "$KEY" -K 1 127.0.0.1 "$QUIC_PORT" init \
+        wait:SESS_INIT:10 sleep:5000 term:0 wait:SESS_TERM:5 \
+        > peer1.out 2>&1 &
+    PEER_JOB=$!
+    sleep 2
+    peer_run 127.0.0.1 "$QUIC_PORT" init wait:SESS_TERM:5 wait:CLOSED:4
+    wait "$PEER_JOB"
+    if peer_saw "RX SESS_TERM flags=0 reason=3" &&
+        ! peer_saw "RX SESS_INIT"; then
+        pass "a session past -L 1 was refused with SESS_TERM Busy."
+    else
+        fail "a session past -L 1 was not refused with SESS_TERM Busy."
+    fi
+    if grep -q "^RX SESS_TERM flags=1" peer1.out; then
+        pass "the session within the limit went on undisturbed."
+    else
+        fail "the session within the limit was disturbed."
+    fi
+    if grep -q "too many sessions open (-L 1)" ion.log; then
+        pass "the refusal was reported in the log."
+    else
+        fail "the refusal was not reported in the log."
+    fi
+    stop_node
+
+    start_node "-t 10" || { stop_node; exit 1; }
+    for n in 1 2 3 4 5; do
+        "$QUICPEER" -c "$CERT" -k "$KEY" -t 4 127.0.0.1 "$QUIC_PORT" \
+            sleep:6000 > "peer-neg$n.out" 2>&1 &
+    done
+    wait
+    connected=$(cat peer-neg*.out | grep -c "^CONNECTED")
+    if [ "$connected" -eq 4 ]; then
+        pass "one address got four sessions in negotiation, not five."
+    else
+        fail "one address got $connected sessions in negotiation."
+    fi
+    if grep -q "too many sessions being negotiated" ion.log; then
+        pass "the refusal was reported in the log."
+    else
+        fail "the refusal was not reported in the log."
+    fi
+    stop_node
+}
+
 # PHASES, when set, names the phases to run, e.g. PHASES="1 3".
 want() { case " ${PHASES:-$1} " in *" $1 "*) return 0 ;; esac; return 1; }
 want 1 && phase1
@@ -427,6 +485,7 @@ want 2 && phase2
 want 3 && phase3
 want 4 && phase4
 want 5 && phase5
+want 6 && phase6
 
 echo
 echo "Cleaning up..."

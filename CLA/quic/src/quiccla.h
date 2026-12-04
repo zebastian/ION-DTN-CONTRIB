@@ -29,6 +29,16 @@ extern "C" {
 #define QUIC_DEFAULT_IDLE_SEC 30
 
 /*
+ * -L: past this many sessions a new one is refused with SESS_TERM
+ * "Busy"; past QUIC_BUSY_SLACK more, its handshake is not even begun.
+ * Sessions being negotiated, the phase an unauthenticated peer drives,
+ * are also rationed per address, lest one address hold every slot.
+ */
+#define QUIC_MAX_SESSIONS     64
+#define QUIC_BUSY_SLACK	      8
+#define QUIC_PEER_NEGOTIATING 4
+
+/*
  * The transmission window of one session: the transfers that may await
  * the peer's XFER_ACK at once, and the octets of their frames that may
  * be held, in ION working memory, for QUIC to retransmit from; -W
@@ -104,6 +114,9 @@ typedef struct
 
 	/* -I: end a session that carried no transfer this long; 0: never. */
 	int sessIdleSec;
+
+	/* -L: sessions open at once. */
+	int maxSessions;
 } QuicClaConfig;
 
 /*
@@ -258,6 +271,7 @@ static inline int parseQuicArgs(int argc, char *argv[], QuicClaConfig *cfg)
 	memset(cfg, 0, sizeof(QuicClaConfig));
 	cfg->port = QUIC_DEFAULT_PORT;
 	cfg->idleSec = QUIC_DEFAULT_IDLE_SEC;
+	cfg->maxSessions = QUIC_MAX_SESSIONS;
 	cfg->txWindow = QUIC_TX_WINDOW;
 	cfg->txWindowBytes = QUIC_TX_WINDOW_BYTES;
 	cfg->ccAlgo = QUIC_CC_CUBIC;
@@ -315,6 +329,16 @@ static inline int parseQuicArgs(int argc, char *argv[], QuicClaConfig *cfg)
 			if (cfg->sessIdleSec < 0)
 			{
 				cfg->sessIdleSec = 0;
+			}
+		}
+		else if (strcmp(argv[i], "-L") == 0 && i + 1 < argc)
+		{
+			cfg->maxSessions = atoi(argv[++i]);
+			if (cfg->maxSessions < 1)
+			{
+				putErrmsg("quiccla: bad -L session limit.",
+						argv[i]);
+				return -1;
 			}
 		}
 		else if (strcmp(argv[i], "-W") == 0 && i + 1 < argc)
