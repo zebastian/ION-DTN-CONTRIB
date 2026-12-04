@@ -103,6 +103,35 @@ static int acquireBundle(void *user, unsigned char *bundle, int len)
 }
 
 /*
+ * Report one bundle's outcome to BP, once the engine has settled it:
+ * runs on the engine's I/O thread when the peer acknowledges or refuses
+ * a bundle or a session ends with bundles still in its window, and
+ * every bundle the engine took reaches it once.
+ */
+
+static void xmitDone(void *user, Object bundleZco, int succeeded)
+{
+	(void) user;
+
+	if (succeeded)
+	{
+		if (bpHandleXmitSuccess(bundleZco) < 0)
+		{
+			putErrmsg("quiccla can't handle xmit success.", NULL);
+			ionKillMainThread("quiccla");
+		}
+
+		return;
+	}
+
+	if (bpHandleXmitFailure(bundleZco) < 0)
+	{
+		putErrmsg("quiccla can't handle xmit failure.", NULL);
+		ionKillMainThread("quiccla");
+	}
+}
+
+/*
  * Parse the node number from an "ipn:<node>[.<service>]" EID.  Returns
  * 0 (an invalid node) when the EID is not an ipn EID.
  */
@@ -146,6 +175,9 @@ static void pauseSender(QuicNeighbor *nb, int seconds)
 /*
  * Drain one quic outduct, transmitting each bundle over the session to
  * the neighbour (opening one on demand, or reusing an accepted one).
+ * The engine takes a copy of the bundle and does not wait for the peer
+ * to acknowledge it, so this thread goes straight back to the outduct
+ * and several bundles are in flight at once; xmitDone reports each.
  */
 
 static void *senderThread(void *parm)
@@ -223,8 +255,8 @@ static void *senderThread(void *parm)
 		}
 
 		if (quicEngineSendTo(Engine, nb->nodeNbr, nb->host, nb->port,
-				    buffer, bytesToSend,
-				    ancillaryData.ordinal) < 0)
+				    buffer, bytesToSend, ancillaryData.ordinal,
+				    bundleZco) < 0)
 		{
 			/*
 			 * No session took the bundle, so it goes back
@@ -260,12 +292,6 @@ static void *senderThread(void *parm)
 		}
 
 		refusals = 0;
-		if (bpHandleXmitSuccess(bundleZco) < 0)
-		{
-			putErrmsg("Can't handle xmit success.", NULL);
-			break;
-		}
-
 		sm_TaskYield();
 	}
 
@@ -435,8 +461,14 @@ int main(int argc, char *argv[])
 
 	if (ductName == NULL)
 	{
-		PUTS("Usage: quiccla -c cert -k key [-C cafile] [-n] "
-		     "[-A alpn] [-t idlesec] <host[:port]>");
+		PUTS("Usage: quiccla -c cert -k key [-C cafile] [-n] [-u] "
+		     "[-A alpn] [-t idlesec] [-W count[:bytes]] "
+		     "<host[:port]>");
+		PUTS("  -W bounds the transfers awaiting acknowledgment on "
+		     "one session, by count and by octets of their frames "
+		     "held in working memory (default 64:262144); a link "
+		     "carries about one window per round trip, and a "
+		     "window past the default needs -W at both ends.");
 		return 0;
 	}
 
@@ -494,7 +526,7 @@ int main(int argc, char *argv[])
 		return -1;
 	}
 
-	Engine = quicEngineStart(&cfg, acquireBundle, &Rx);
+	Engine = quicEngineStart(&cfg, acquireBundle, xmitDone, &Rx);
 	if (Engine == NULL)
 	{
 		putErrmsg("quiccla: can't start QUIC engine.", NULL);

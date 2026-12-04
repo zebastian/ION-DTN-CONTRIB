@@ -31,6 +31,15 @@ whether `quiccla` accepted it or opened it.
   ION, which forwards it again on a new session. Bundles are mapped
   to one of four priority streams (4 = expedited, 8 = normal, 12 = bulk,
   16 = no priority) by the bundle's ECOS ordinal.
+- **Transmission window:** the sender does not wait for one bundle's
+  `XFER_ACK` before it sends the next. Up to 64 transfers, holding at most
+  256 KiB of frames between them, may await acknowledgement on a session at
+  once (`-W` changes both), sent one after another on one data stream; a
+  bundle for another priority stream waits until the window drains. A frame
+  is freed as soon as QUIC has acknowledged its octets, and an `XFER_ACK` of
+  a transfer settles every transfer before it. A session that settles
+  nothing for twice the idle timeout is ended, and its bundles go back to
+  ION. An `XFER_REFUSE` hands the refused bundle back to ION.
 - **Unreliable service (`quiccla -u`):** bundles are segmented and sent as QUIC
   DATAGRAM frames (RFC 9221), without acknowledgement; a lost segment leaves
   the transfer incomplete (dropped), as befits a best-effort service.
@@ -53,11 +62,11 @@ whether `quiccla` accepted it or opened it.
 | ALPN `quicclav1`, port 4560, TLS 1.3 | implemented |
 | SESS_INIT exchange + parameter negotiation | implemented |
 | KEEPALIVE, SESS_TERM, MSG_REJECT | implemented |
-| Reliable XFER_SEGMENT / XFER_ACK / XFER_REFUSE | implemented (REFUSE decoded) |
+| Reliable XFER_SEGMENT / XFER_ACK / XFER_REFUSE | implemented (REFUSE received, not sent) |
 | Four-stream priority mapping (4/8/12/16) | implemented (by ECOS ordinal) |
 | Unreliable service (QUIC DATAGRAM) | implemented (`-u`) |
 | Notified service (datagram + per-segment ACK) | **not implemented** |
-| Cross-bundle pipelining (multiple transfers in flight) | **not implemented** (draft *MAY*; one transfer in flight) |
+| Cross-bundle pipelining (multiple transfers in flight) | implemented (window of 64 transfers / 256 KiB per session by default, `-W`; on one stream at a time) |
 | Session / transfer extension items | accepted and skipped (none emitted) |
 
 ## TLS
@@ -86,7 +95,26 @@ a outduct quic 'peer.example:4560' ''
 Flags (on the `quiccla` induct command): `-c`/`-k` cert/key, `-C` CA file,
 `-n` no-verify, `-A` ALPN, `-t` idle timeout (s), `-u` unreliable (datagram)
 service, `-r`/`-w` UDP socket receive/send buffer sizes in bytes
-(`SO_RCVBUF`/`SO_SNDBUF`; 0 = OS default).
+(`SO_RCVBUF`/`SO_SNDBUF`; 0 = OS default), `-W count[:bytes]` transmission
+window (default `64:262144`).
+
+`-W` bounds how many transfers, and how many octets of their frames, may
+await acknowledgement on one session at once. A session carries about one
+window per round trip, so the default 256 KiB holds a 50 ms link to about
+30 Mbit/s; for a fast link, size the octets to its bandwidth-delay product
+(1 Gbit/s at 50 ms is about 6 MiB). QUIC flow control bounds the window
+from the receiving end: a node gives each data stream of a peer as much
+credit as its own `-W` octets (never less than 256 KiB), so give both ends
+the same `-W`. The memory this takes, per session:
+
+- ION working memory: the frames, at most the `-W` octets (or one largest
+  bundle, if that is more), plus 48 bytes per transfer slot.
+- Heap, in ngtcp2: whatever arrives out of order, at most four times the
+  stream credit (all four priority streams), held only until the gap is
+  filled.
+
+`-W 1024:8388608`, for instance, takes up to 8 MiB of working memory per
+session, so check it against `wmSize` and the number of peers.
 
 On Linux the datapath uses UDP GSO (segmentation offload) on transmit and GRO
 on receive when the kernel supports them, coalescing many QUIC packets into a

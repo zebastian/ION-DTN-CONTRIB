@@ -12,6 +12,7 @@
 #ifndef QUICCLA_H
 #define QUICCLA_H
 
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -26,6 +27,27 @@ extern "C" {
 #define QUICCLA_BUFSZ	      (256 * 1024) /* Max bundle handled. */
 #define QUIC_LEN_PREFIX	      4		   /* uint32 BE per bundle. */
 #define QUIC_DEFAULT_IDLE_SEC 30
+
+/*
+ * The transmission window of one session: the transfers that may await
+ * the peer's XFER_ACK at once, and the octets of their frames that may
+ * be held, in ION working memory, for QUIC to retransmit from; -W
+ * overrides both.  The window is what bounds a delayed link's
+ * throughput: about one window per round trip.  The default octet bound
+ * is one largest bundle, what a session held when it carried one
+ * transfer at a time.  A frame larger than the bound is still sent, on
+ * its own.
+ *
+ * QUIC flow control bounds the window too, from the receiving end: a
+ * node gives each of a peer's data streams as much credit as its own
+ * octet bound, though never less than one largest bundle, and the
+ * connection four times that.  A window past the default therefore
+ * needs -W at both ends of the link.
+ */
+#define QUIC_TX_WINDOW	      64
+#define QUIC_TX_WINDOW_MAX    65536
+#define QUIC_TX_WINDOW_BYTES  QUICCLA_BUFSZ
+#define QUIC_TX_BYTES_MAX     (1 << 30)
 
 /*
  * Each failed dial to a node doubles the wait before the next one, up
@@ -62,6 +84,10 @@ typedef struct
 	int  segmentMru; /* advertised Segment MRU; 0 = default. */
 	int  rcvBufSize; /* SO_RCVBUF, bytes; 0 = OS default. */
 	int  sndBufSize; /* SO_SNDBUF, bytes; 0 = OS default. */
+
+	/* -W: transfers awaiting XFER_ACK, and octets of their frames. */
+	int txWindow;
+	int txWindowBytes;
 } QuicClaConfig;
 
 /*
@@ -109,6 +135,48 @@ static inline int parseQuicDuctName(const char *ductName, char *host, int *port)
 }
 
 /*
+ * Parse -W's "count[:bytes]": how many transfers, and how many octets
+ * of their frames, may await acknowledgment on one session at once.
+ * Omitting ":bytes" leaves the octet bound at its default.  Neither
+ * may be 0: a session takes its window's slots when it starts, and the
+ * frames are copies held in working memory.  Returns 0, or -1.
+ */
+static inline int parseQuicTxWindow(const char *arg, QuicClaConfig *cfg)
+{
+	char *end;
+	long  count;
+	long  bytes = cfg->txWindowBytes;
+
+	errno = 0;
+	count = strtol(arg, &end, 10);
+	if (errno != 0 || end == arg || count < 1 || count > QUIC_TX_WINDOW_MAX)
+	{
+		return -1;
+	}
+
+	if (*end == ':')
+	{
+		arg = end + 1;
+		errno = 0;
+		bytes = strtol(arg, &end, 10);
+		if (errno != 0 || end == arg || bytes < 1 ||
+				bytes > QUIC_TX_BYTES_MAX)
+		{
+			return -1;
+		}
+	}
+
+	if (*end != '\0')
+	{
+		return -1;
+	}
+
+	cfg->txWindow = (int) count;
+	cfg->txWindowBytes = (int) bytes;
+	return 0;
+}
+
+/*
  * Parse optional command-line arguments.
  *
  *   -c <certfile>  certificate (PEM)               [required]
@@ -121,6 +189,9 @@ static inline int parseQuicDuctName(const char *ductName, char *host, int *port)
  *   -r <bytes>     UDP socket receive buffer (SO_RCVBUF; 0 = OS default)
  *   -w <bytes>     UDP socket send buffer (SO_SNDBUF; 0 = OS default)
  *   -t <seconds>   idle timeout (default 30)
+ *   -W <count>[:<bytes>]  transfers, and octets of their frames, that
+ *                  may await acknowledgment on one session at once
+ *                  (default 64:262144)
  *
  * Scans the options in argv[1..argc-2]; ION appends the duct name as
  * the final argument (the host), which the caller consumes.
@@ -133,6 +204,8 @@ static inline int parseQuicArgs(int argc, char *argv[], QuicClaConfig *cfg)
 	memset(cfg, 0, sizeof(QuicClaConfig));
 	cfg->port = QUIC_DEFAULT_PORT;
 	cfg->idleSec = QUIC_DEFAULT_IDLE_SEC;
+	cfg->txWindow = QUIC_TX_WINDOW;
+	cfg->txWindowBytes = QUIC_TX_WINDOW_BYTES;
 	istrcpy(cfg->alpn, QUIC_ALPN, QUIC_MAX_ALPN_LEN);
 
 	for (i = 1; i < argc - 1; i++)
@@ -179,6 +252,14 @@ static inline int parseQuicArgs(int argc, char *argv[], QuicClaConfig *cfg)
 			if (cfg->idleSec < 1)
 			{
 				cfg->idleSec = QUIC_DEFAULT_IDLE_SEC;
+			}
+		}
+		else if (strcmp(argv[i], "-W") == 0 && i + 1 < argc)
+		{
+			if (parseQuicTxWindow(argv[++i], cfg) < 0)
+			{
+				putErrmsg("quiccla: bad -W window.", argv[i]);
+				return -1;
 			}
 		}
 		else
