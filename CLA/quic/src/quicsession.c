@@ -2022,7 +2022,7 @@ static int quicEngineConnect(QuicSession *s, const char *host, int port)
 	ngtcp2_transport_params params;
 	ngtcp2_callbacks	callbacks;
 	ngtcp2_path_storage	ps;
-	int			deadline;
+	ngtcp2_tstamp		until;
 	int			ready;
 
 	qc = newConn(s);
@@ -2095,9 +2095,15 @@ static int quicEngineConnect(QuicSession *s, const char *host, int port)
 	pthread_mutex_unlock(&s->mutex);
 	wakeIo(s);
 
-	deadline = s->cfg.idleSec * 1000;
+	/*
+	 * Wait up to the idle timeout for the session, by the clock: the
+	 * I/O thread broadcasts on the condition on every pass of its
+	 * loop, so a budget counted in wake-ups would run out early.
+	 */
+
+	until = quicNow() + (ngtcp2_tstamp) s->cfg.idleSec * NGTCP2_SECONDS;
 	pthread_mutex_lock(&s->mutex);
-	while (!qc->failed && !s->releasing && deadline > 0 &&
+	while (!qc->failed && !s->releasing && quicNow() < until &&
 			!(qc->sessState == QSS_ESTABLISHED &&
 					(s->cfg.unreliable ||
 							qc->dataStreamsOpen)))
@@ -2113,7 +2119,6 @@ static int quicEngineConnect(QuicSession *s, const char *host, int port)
 		}
 
 		pthread_cond_timedwait(&s->cond, &s->mutex, &tw);
-		deadline -= 100;
 	}
 
 	ready = (qc->sessState == QSS_ESTABLISHED && !qc->failed &&
