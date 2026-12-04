@@ -98,16 +98,35 @@ static void interruptThread(int signum)
 	ionKillMainThread("qbcla");
 }
 
+/* A policy's name, for -E and -B, as a QBCL_POL_ value; -1 if none. */
+
+static int parsePolicy(const char *arg)
+{
+	int policy;
+
+	for (policy = QBCL_POL_REQUIRE; policy <= QBCL_POL_NONE; policy++)
+	{
+		if (strcmp(arg, qbclPolicyName(policy)) == 0)
+		{
+			return policy;
+		}
+	}
+
+	return -1;
+}
+
 /*
  * Parse optional command-line arguments.
  *
  *   -c <certfile>  certificate (PEM)               [required]
  *   -k <keyfile>   private key (PEM)               [required]
  *   -C <cafile>    CA trust anchors (PEM)
+ *   -R <crlfile>   certificate revocation lists (PEM)
  *   -A <alpn>      ALPN protocol id (default "qbcl")
  *   -n             do not verify the peer certificate (implies -E none)
  *   -E <policy>    Node ID authentication: require (default), prefer or
  *                  none
+ *   -B <policy>    id-kp-bundleSecurity: require, prefer (default), none
  *   -r <bytes>     UDP socket receive buffer (SO_RCVBUF; 0 = OS default)
  *   -w <bytes>     UDP socket send buffer (SO_SNDBUF; 0 = OS default)
  *   -t <seconds>   idle timeout (default 30)
@@ -125,7 +144,6 @@ static void interruptThread(int signum)
 int parseQbclArgs(int argc, char *argv[], QbclConfig *cfg)
 {
 	int i;
-	int policy;
 	int policySet = 0;
 
 	memset(cfg, 0, sizeof(QbclConfig));
@@ -136,6 +154,7 @@ int parseQbclArgs(int argc, char *argv[], QbclConfig *cfg)
 	cfg->txWindowBytes = QBCL_TX_WINDOW_BYTES;
 	cfg->maxSessions = QBCL_MAX_SESSIONS;
 	cfg->ccAlgo = QBCL_CC_CUBIC;
+	cfg->ekuPolicy = QBCL_POL_PREFER;
 	istrcpy(cfg->alpn, QBCL_ALPN, QBCL_MAX_ALPN_LEN);
 
 	for (i = 1; i < argc - 1; i++)
@@ -152,32 +171,34 @@ int parseQbclArgs(int argc, char *argv[], QbclConfig *cfg)
 		{
 			istrcpy(cfg->caFile, argv[++i], QBCL_MAX_PATH_LEN);
 		}
+		else if (strcmp(argv[i], "-R") == 0 && i + 1 < argc)
+		{
+			istrcpy(cfg->crlFile, argv[++i], QBCL_MAX_PATH_LEN);
+		}
 		else if (strcmp(argv[i], "-A") == 0 && i + 1 < argc)
 		{
 			istrcpy(cfg->alpn, argv[++i], QBCL_MAX_ALPN_LEN);
 		}
 		else if (strcmp(argv[i], "-E") == 0 && i + 1 < argc)
 		{
-			i++;
-			for (policy = QBCL_NODEID_REQUIRE;
-					policy <= QBCL_NODEID_NONE; policy++)
-			{
-				if (strcmp(argv[i], qbclNodeIdPolicyName(policy)) ==
-						0)
-				{
-					break;
-				}
-			}
-
-			if (policy > QBCL_NODEID_NONE)
+			cfg->nodeIdPolicy = parsePolicy(argv[++i]);
+			if (cfg->nodeIdPolicy < 0)
 			{
 				putErrmsg("qbcla: bad -E node ID policy.",
 						argv[i]);
 				return -1;
 			}
 
-			cfg->nodeIdPolicy = policy;
 			policySet = 1;
+		}
+		else if (strcmp(argv[i], "-B") == 0 && i + 1 < argc)
+		{
+			cfg->ekuPolicy = parsePolicy(argv[++i]);
+			if (cfg->ekuPolicy < 0)
+			{
+				putErrmsg("qbcla: bad -B policy.", argv[i]);
+				return -1;
+			}
 		}
 		else if (strcmp(argv[i], "-n") == 0)
 		{
@@ -283,15 +304,29 @@ int parseQbclArgs(int argc, char *argv[], QbclConfig *cfg)
 
 	if (cfg->noVerify)
 	{
-		if (policySet && cfg->nodeIdPolicy != QBCL_NODEID_NONE)
+		if (policySet && cfg->nodeIdPolicy != QBCL_POL_NONE)
 		{
 			putErrmsg("qbcla: -n verifies nothing, so only -E none "
 				  "goes with it.",
-					qbclNodeIdPolicyName(cfg->nodeIdPolicy));
+					qbclPolicyName(cfg->nodeIdPolicy));
 			return -1;
 		}
 
-		cfg->nodeIdPolicy = QBCL_NODEID_NONE;
+		cfg->nodeIdPolicy = QBCL_POL_NONE;
+	}
+
+	/*
+	 * Revocation is a question about a certificate one checks at
+	 * all; under -E none, which -n implies, nothing is checked, and
+	 * -R would leave the operator believing it asked.
+	 */
+
+	if (cfg->nodeIdPolicy == QBCL_POL_NONE && cfg->crlFile[0] != '\0')
+	{
+		putErrmsg("qbcla: -R is meaningless when nothing is verified "
+			  "(-n, -E none).",
+				NULL);
+		return -1;
 	}
 
 	return 0;
@@ -981,14 +1016,19 @@ int main(int argc, char *argv[])
 
 	if (ductName == NULL)
 	{
-		PUTS("Usage: qbcla -c cert -k key [-C cafile] [-n] "
-		     "[-E require|prefer|none] [-A alpn] "
+		PUTS("Usage: qbcla -c cert -k key [-C cafile] [-R crlfile] "
+		     "[-n] [-E require|prefer|none] [-B require|prefer|none] "
+		     "[-A alpn] "
 		     "[-t idlesec] [-M mru[:window]] [-W count[:bytes]] "
 		     "[-L count] [-I idlesec] [-G reno|cubic|bbr] "
 		     "[-r bytes] [-w bytes] <host[:port]>");
 		PUTS("  -G chooses the congestion control (default cubic); "
 		     "on a link whose losses are noise rather than "
 		     "congestion, bbr keeps far more of its rate.");
+		PUTS("  -R checks peers' certificates against revocation "
+		     "lists; -B: whether a certificate with an extended key "
+		     "usage must name id-kp-bundleSecurity (default "
+		     "prefer).");
 		return 0;
 	}
 
@@ -1074,9 +1114,13 @@ int main(int argc, char *argv[])
 
 		isprintf(txt, sizeof(txt),
 				"[i] qbcla is running, duct '%s', congestion "
-				"control %s, node IDs: %s.",
+				"control %s, node IDs: %s, "
+				"id-kp-bundleSecurity: %s%s.",
 				ductName, qbclCcName(cfg.ccAlgo),
-				qbclNodeIdPolicyName(cfg.nodeIdPolicy));
+				qbclPolicyName(cfg.nodeIdPolicy),
+				qbclPolicyName(cfg.ekuPolicy),
+				cfg.crlFile[0] ? ", revocation lists checked" :
+						 "");
 		writeMemo(txt);
 	}
 

@@ -92,20 +92,30 @@ extern "C" {
 #define QBCL_CC_BBR	      2
 
 /*
+ * The policies -E and -B choose among.
+ *
  * -E: how far a peer's Node ID, which only its certificate gives, must be
  * authenticated before bundles are sent to it.  require, the default: the
- * certificate must verify against the trust anchors (-C, or the system's),
- * a dialled peer's for the address dialled too.  prefer: a dialled peer
+ * certificate must verify against the trust anchors (-C, or the system's)
+ * and the revocation lists (-R), a dialled peer's for the address dialled
+ * too, and meet the profile of RFC 9174 4.4.2.  prefer: a dialled peer
  * whose certificate does not verify is sent to all the same, if it names
  * the node dialled.  none (-n): nothing is verified, and the Node ID the
  * certificate claims is taken as it stands.  Under require and prefer a
  * session this node accepted only receives unless its peer's certificate
  * verified: anyone may connect, and a certificate that merely claims a
  * node must not draw that node's bundles.
+ *
+ * -B: whether a peer's certificate that carries an Extended Key Usage
+ * must name id-kp-bundleSecurity in it, as RFC 9174 4.4.5 recommends.
+ * require: one that does not does not verify; prefer, the default: it
+ * does, and it is logged, since requiring it would refuse certificates
+ * in service; none asks only what RFC 5280 asks.  No policy refuses a
+ * certificate with no Extended Key Usage at all, which 4.4.2 allows.
  */
-#define QBCL_NODEID_REQUIRE   0
-#define QBCL_NODEID_PREFER    1
-#define QBCL_NODEID_NONE      2
+#define QBCL_POL_REQUIRE      0
+#define QBCL_POL_PREFER	      1
+#define QBCL_POL_NONE	      2
 
 /* Qubicle application error codes, for QUIC CONNECTION_CLOSE. */
 #define QBCL_NO_ERROR	      0x00
@@ -128,6 +138,7 @@ typedef struct
 	char	 certFile[QBCL_MAX_PATH_LEN]; /* server cert (PEM). */
 	char	 keyFile[QBCL_MAX_PATH_LEN];  /* server key (PEM). */
 	char	 caFile[QBCL_MAX_PATH_LEN];   /* trust anchors (PEM). */
+	char	 crlFile[QBCL_MAX_PATH_LEN];  /* -R: revocation lists (PEM). */
 	int	 noVerify;		      /* -n: verify nothing. */
 	char	 alpn[QBCL_MAX_ALPN_LEN];
 	int	 idleSec;		      /* QUIC max_idle_timeout. */
@@ -140,20 +151,21 @@ typedef struct
 	int	 maxSessions;	/* -L: connections open at once. */
 	int	 sessIdleSec;  /* -I: end a session idle this long; 0: never. */
 	int	 ccAlgo;       /* -G: the congestion controller, a QBCL_CC_. */
-	int	 nodeIdPolicy; /* -E: a QBCL_NODEID_ value. */
+	int	 nodeIdPolicy; /* -E: a QBCL_POL_ value. */
+	int	 ekuPolicy;    /* -B: id-kp-bundleSecurity, a QBCL_POL_. */
 } QbclConfig;
 
 /*
- * The name -E gives a Node ID policy, a QBCL_NODEID_ value.
+ * The name -E and -B give a policy, a QBCL_POL_ value.
  */
-static inline const char *qbclNodeIdPolicyName(int policy)
+static inline const char *qbclPolicyName(int policy)
 {
 	switch (policy)
 	{
-	case QBCL_NODEID_PREFER:
+	case QBCL_POL_PREFER:
 		return "prefer";
 
-	case QBCL_NODEID_NONE:
+	case QBCL_POL_NONE:
 		return "none";
 
 	default:

@@ -53,11 +53,12 @@ void	      qbclTlsCredsFree(QbclTlsCreds *creds);
  * verification are taken from cfg.  peerHost is what the peer's
  * certificate must name when this node opens the connection, and its
  * SNI; NULL when it accepts the connection.  It must stay valid for
- * the life of the connection.  Returns NULL on failure.
+ * the life of the connection.  peerAddr is the peer's address, which
+ * what is logged of its certificate names.  Returns NULL on failure.
  */
 QbclTlsConn *qbclTlsConnNew(const QbclConfig *cfg, QbclTlsCreds *creds,
 		ngtcp2_crypto_conn_ref *connRef, int isServer,
-		const char *peerHost);
+		const char *peerHost, const char *peerAddr);
 void	     qbclTlsConnFree(QbclTlsConn *conn);
 
 /* The native TLS handle to pass to ngtcp2_conn_set_tls_native_handle. */
@@ -71,11 +72,14 @@ void *qbclTlsNativeHandle(QbclTlsConn *conn);
 int qbclTlsPeerNodeId(QbclTlsConn *conn, char *eid, size_t len);
 
 /*
- * Whether the peer's certificate verifies against the trust anchors and,
- * if peerHost is not NULL, names that host or address.  Returns 1 if it
- * does, 0 if it does not or the peer sent none.
+ * Whether the peer's certificate, as the handshake checked it, verified
+ * against the trust anchors and the revocation lists (-R), named the
+ * host or address dialled if this node opened the connection, and met
+ * the certificate profile of RFC 9174 4.4.2 and -B.  Returns 1 if it
+ * did, 0 if it did not, the peer sent none, or nothing is verified
+ * (-E none).
  */
-int qbclTlsPeerVerified(QbclTlsConn *conn, const char *peerHost);
+int qbclTlsPeerVerified(QbclTlsConn *conn);
 
 #ifdef __cplusplus
 }

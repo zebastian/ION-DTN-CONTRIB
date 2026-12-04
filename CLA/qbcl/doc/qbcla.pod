@@ -4,8 +4,9 @@ qbcla - DTN Qubicle (QUIC) convergence layer task
 
 =head1 SYNOPSIS
 
-B<qbcla> B<-c> I<cert> B<-k> I<key> [B<-C> I<cafile>] [B<-n>]
-[B<-E> B<require>|B<prefer>|B<none>] [B<-A> I<alpn>]
+B<qbcla> B<-c> I<cert> B<-k> I<key> [B<-C> I<cafile>] [B<-R> I<crlfile>]
+[B<-n>] [B<-E> B<require>|B<prefer>|B<none>]
+[B<-B> B<require>|B<prefer>|B<none>] [B<-A> I<alpn>]
 [B<-M> I<mru>[:I<window>]] [B<-W> I<count>[:I<bytes>]] [B<-r> I<bytes>]
 [B<-w> I<bytes>] [B<-t> I<idlesec>] [B<-L> I<count>] [B<-I> I<seconds>]
 [B<-G> B<reno>|B<cubic>|B<bbr>] I<host>[:I<port>]
@@ -41,6 +42,17 @@ names some node other than the one the plan routes there, with B<-n> or
 without; without B<-n>, a peer that names no node is refused too.  A peer that
 presents no certificate, or one carrying no Node ID, may deliver bundles to
 this node but cannot be sent any.
+
+A peer's certificate verifies only if it also meets the certificate profile
+of RFC 9174 4.4.2, as 4.4.4.1 has it applied: its Extended Key Usage, if it
+has one, must name the TLS purpose of the peer's role (id-kp-serverAuth from
+the node dialled, id-kp-clientAuth from the node dialling),
+id-kp-bundleSecurity (1.3.6.1.5.5.7.3.35) or anyExtendedKeyUsage, and its key
+usage, if it has one, must allow digitalSignature; and only if no revocation
+list given by B<-R> names it.  A certificate that fails is logged with the
+reason, and is treated as one that does not verify (see B<-E>).  A
+certificate with no Extended Key Usage is usable, and the deviation from
+4.4.2 is logged.
 
 A certificate (B<-c>) and private key (B<-k>) are required, since the node
 accepts connections, and the certificate should carry this node's own Node ID:
@@ -90,27 +102,45 @@ Private key (PEM).  Required.
 PEM file of trusted CA certificates, used both to verify peers that connect
 to this node and to verify peers this node connects to.
 
+=item B<-R> I<crlfile>
+
+PEM file of certificate revocation lists, against which peers' certificates
+are checked (RFC 9174 4.4.4.1, RFC 5280 6.3).  A file that does not load, or
+holds a list that no CA trusted by B<-C> (or the system) signed, stops the
+daemon, and B<-R> under B<-E none> or B<-n>, which verify nothing, is
+refused.  The start-up message says revocation lists are checked.  ION
+starts an induct command of at most 11 words, the duct name included, so
+beside B<-c>, B<-k>, B<-C> and B<-R> no other option with a value fits.
+
 =item B<-n>
 
 Verify no peer's certificate, and do not refuse a dialled peer whose
 certificate carries no Node ID; useful with self-signed certificates on a
-closed network.  Implies B<-E none>, and goes with no other policy.  A peer
-that names another node than the one the plan routes there is refused all the
-same.
+closed network.  Implies B<-E none>, and goes with no other policy, and
+leaves out the certificate profile and revocation checks.  A peer that names
+another node than the one the plan routes there is refused all the same.
 
 =item B<-E> B<require>|B<prefer>|B<none>
 
 How far a peer's Node ID, which only its certificate gives, must be
 authenticated before bundles are sent to that node.  B<require>, the default:
 the certificate must verify against the trust anchors (B<-C>, or the system's
-without it), and a dialled peer's must name the address dialled too, or the
+without it) and the revocation lists (B<-R>) and meet the certificate
+profile, and a dialled peer's must name the address dialled too, or the
 handshake fails.  B<prefer>: a dialled peer whose certificate does not verify
 is sent to all the same, if it names the node the plan routes there, and the
 log says so.  B<none>: nothing is verified; the Node ID is taken as the
 certificate claims it.  Under B<require> and B<prefer> a session accepted from
 a peer whose certificate does not verify only receives: no bundle is sent back
-over it.  The start-up message names the policy.  The certificate's key usage
-and revocation are not checked.
+over it.  The start-up message names the policy.
+
+=item B<-B> B<require>|B<prefer>|B<none>
+
+Whether a peer's certificate that has an Extended Key Usage must name
+id-kp-bundleSecurity in it, as RFC 9174 4.4.5 recommends.  B<require> takes
+one that does not as not verifying; B<prefer> (the default, since requiring
+it would refuse certificates in service) accepts it and logs it; B<none> asks
+only what RFC 5280 asks.  The start-up message names the policy.
 
 =item B<-A> I<alpn>
 

@@ -1,0 +1,1 @@
+Requires openssl (1.1.1+ for -addext) for its test certificates; not part of standard regression suite.

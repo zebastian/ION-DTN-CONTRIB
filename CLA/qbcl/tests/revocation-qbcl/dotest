@@ -1,0 +1,318 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 Sebastian Jennen
+#
+# Certificate revocation test for the Qubicle CLA (qbcla).
+#
+# Qubicle leaves certificates to QUIC's TLS, and the peer's certificate
+# is what names its node, so qbcla validates it as RFC 9174 4.4.4.1 has
+# TCPCLv4 do: "the certification path validation described in
+# [RFC5280]", of which whether the issuer has withdrawn the certificate
+# is a part (RFC 5280 6.3).  qbcla asks a revocation list, given by -R:
+# a list is a file, and a file can reach a disconnected node where an
+# OCSP responder cannot.
+#
+# One node sends to itself, with a certificate a real CA issued, since
+# a self-signed one has no issuer to withdraw it.  Five phases:
+#
+#   1. the CRL names nothing: the session comes up and carries a bundle.
+#   2. the CA revokes the node's certificate and reissues the CRL: no
+#      session, and the log says why.
+#   3. -R names a file that is not a CRL: the daemon refuses to start,
+#      rather than run believing it checks revocation when it does not.
+#   4. -R names a CRL that a CA the node does not trust signed: refused
+#      too, since nothing vouches for it, and it would withdraw nothing
+#      the trusted CA issued.
+#   5. -R with -n, which verifies nothing: refused.
+#
+# A revoked certificate under -E prefer is not tried: "qbcla -c . -k .
+# -C . -R . -E prefer" and the duct are 12 words, and ION starts no
+# induct command of more than 11.  It fails verification as any other
+# certificate that does not verify, which certprofile-qbcl's phase 7
+# tries under -E prefer.
+#
+# Requires openssl plus the standard bp test tools.
+#
+
+# Tear ION down on every exit path, a skip or a failure included.
+trap 'killm f >/dev/null 2>&1' EXIT
+
+QBCL_PORT="${QBCL_PORT:-4694}"
+QBCLDUCT="127.0.0.1:${QBCL_PORT}"
+CONFIGDIR="./config"
+
+# Short path, and short names within it: ION caps an induct command at
+# 255 characters.
+CADIR="${TMPDIR:-/tmp}/qbcla-crl"
+CA="$CADIR/ca.pem"
+CERT="$CADIR/n.pem"
+KEY="$CADIR/n.key"
+CRL="$CADIR/crl.pem"
+OCA="$CADIR/oca.pem"
+OCRL="$CADIR/ocrl.pem"
+
+echo "########################################"
+echo
+pwd | sed "s/\/.*\///" | xargs echo "NAME: "
+echo
+echo "PURPOSE: Testing that qbcla does not take a certificate its issuer"
+echo "         has revoked as authenticating its peer (RFC 9174"
+echo "         4.4.4.1, -R)."
+echo
+echo "########################################"
+
+FAIL=0
+fail() { echo "FAILURE: $1"; FAIL=1; }
+pass() { echo "  PASS: $1"; }
+
+for t in qbcla openssl ionadmin bpadmin ionstop killm bpsendfile \
+        bprecvfile; do
+    if ! command -v "$t" >/dev/null 2>&1; then
+        echo "SKIP: '$t' not found."
+        exit 2
+    fi
+done
+
+echo "Killing old ION..."
+./cleanup
+sleep 1
+
+mkdir -p "$CADIR/newcerts" || { echo "SKIP: cannot create $CADIR."; exit 2; }
+dd if=/dev/urandom of=sendfile bs=512 count=1 2>/dev/null
+
+# A CA that can withdraw what it issued: openssl needs a database to
+# revoke against, so this is the "openssl ca" scaffold.
+echo "Building a CA and issuing a node certificate..."
+: > "$CADIR/index.txt"
+echo 1000 > "$CADIR/serial"
+echo 1000 > "$CADIR/crlnumber"
+cat > "$CADIR/ca.cnf" <<EOF
+[ ca ]
+default_ca = CA_default
+[ CA_default ]
+dir = $CADIR
+database = \$dir/index.txt
+new_certs_dir = \$dir/newcerts
+certificate = \$dir/ca.pem
+private_key = \$dir/ca.key
+serial = \$dir/serial
+crlnumber = \$dir/crlnumber
+default_md = sha256
+default_days = 1
+default_crl_days = 1
+policy = policy_any
+email_in_dn = no
+unique_subject = no
+[ policy_any ]
+commonName = supplied
+[ req ]
+distinguished_name = req_dn
+[ req_dn ]
+[ ca_ext ]
+basicConstraints = critical,CA:TRUE
+keyUsage = critical,keyCertSign,cRLSign
+[ node_ext ]
+subjectAltName = DNS:localhost,IP:127.0.0.1,otherName:1.3.6.1.5.5.7.8.11;IA5:ipn:1.0
+extendedKeyUsage = serverAuth,clientAuth,1.3.6.1.5.5.7.3.35
+keyUsage = digitalSignature
+EOF
+
+# The CA extensions come from the config rather than -addext: "req
+# -x509" adds a basicConstraints of its own, and a duplicate makes the
+# certificate unloadable.
+openssl req -x509 -config "$CADIR/ca.cnf" -extensions ca_ext \
+    -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+    -keyout "$CADIR/ca.key" -out "$CA" -days 2 \
+    -subj "/CN=qbcla-test-ca" >/dev/null 2>&1
+openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+    -keyout "$KEY" -out "$CADIR/n.csr" -subj "/CN=localhost" >/dev/null 2>&1
+openssl ca -batch -config "$CADIR/ca.cnf" -extensions node_ext \
+    -in "$CADIR/n.csr" -out "$CERT" >/dev/null 2>&1
+openssl ca -batch -config "$CADIR/ca.cnf" -gencrl -out "$CRL" >/dev/null 2>&1
+
+# Another CA, which the node does not trust, and a list it signed.
+openssl req -x509 -config "$CADIR/ca.cnf" -extensions ca_ext \
+    -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+    -keyout "$CADIR/oca.key" -out "$OCA" -days 2 \
+    -subj "/CN=qbcla-other-ca" >/dev/null 2>&1
+openssl ca -batch -config "$CADIR/ca.cnf" -gencrl -cert "$OCA" \
+    -keyfile "$CADIR/oca.key" -out "$OCRL" >/dev/null 2>&1
+if [ ! -s "$CA" ] || [ ! -s "$CERT" ] || [ ! -s "$KEY" ] ||
+        [ ! -s "$CRL" ] || [ ! -s "$OCRL" ]; then
+    echo "SKIP: could not build the CAs, the certificate and the CRLs."
+    exit 2
+fi
+
+# The daemon is ready when it says so; 1 if it never does, or says it
+# could not start or would not take its options.
+await_running()
+{
+    _ar_i=0
+    while [ "$_ar_i" -lt 100 ]; do
+        _ar_i=$((_ar_i + 1))
+        grep -q "qbcla is running" ion.log 2>/dev/null && return 0
+        grep -q "qbcla: can.t start QUIC engine" ion.log 2>/dev/null &&
+            return 1
+        grep -q "qbcla: invalid arguments" bpadmin.out 2>/dev/null &&
+            return 1
+        sleep 0.1
+    done
+
+    return 1
+}
+
+# start_node <options>: the node, its qbcla trusting the CA with the
+# options given.
+start_node()
+{
+    sed -e "s|QBCLDUCT|${QBCLDUCT}|g" \
+        -e "s|CLICMD|qbcla -c $CERT -k $KEY -C $CA $1|g" \
+        "${CONFIGDIR}/loopback.bprc" > "${CONFIGDIR}/loopback_runtime.bprc"
+    sed -e "s|QBCLDUCT|${QBCLDUCT}|g" \
+        "${CONFIGDIR}/loopback.ipnrc" > "${CONFIGDIR}/loopback_runtime.ipnrc"
+    : > ion.log
+    ionadmin "${CONFIGDIR}/loopback.ionrc" >/dev/null 2>&1
+    bpadmin "${CONFIGDIR}/loopback_runtime.bprc" > bpadmin.out 2>&1
+    await_running
+}
+
+# Stop the node the way an operator would, so that a qbcla run under
+# valgrind can still report what it leaked; then make sure.
+stop_node()
+{
+    ionstop >/dev/null 2>&1
+    pkill -9 -f "qbcla -c" 2>/dev/null
+    killm f >/dev/null 2>&1
+    sleep 1
+}
+
+# send_bundle [<marker>]: send the node a bundle over its session with
+# itself, and say whether it arrived.  The marker, when given, is a
+# memo meaning it is not coming, so a refusal need not wait the cap out.
+send_bundle()
+{
+    rm -f testfile*
+    bprecvfile ipn:1.2 1 & _sb_rp=$!
+    sleep 1
+    bpsendfile ipn:1.1 ipn:1.2 sendfile >/dev/null 2>&1
+    _sb_i=0
+    _sb_got=1
+    while [ "$_sb_i" -lt 80 ]; do
+        _sb_i=$((_sb_i + 1))
+        if [ -f testfile1 ] && cmp -s sendfile testfile1; then
+            _sb_got=0
+            break
+        fi
+        if [ -n "${1:-}" ] && grep -F -q "$1" ion.log; then
+            break
+        fi
+        sleep 0.1
+    done
+    kill "$_sb_rp" 2>/dev/null
+    wait "$_sb_rp" 2>/dev/null
+    return "$_sb_got"
+}
+
+ESTABLISHED="qbcl: session established"
+AUTHENTICATED="peer is 'ipn:1.0', authenticated"
+REVOKED="peer's certificate has been revoked by its issuer"
+
+# --- 1: a CRL that revokes nothing --------------------------------------
+echo "Phase 1: a certificate the CRL does not name is accepted..."
+if ! start_node "-R $CRL"; then
+    fail "the daemon did not start with a valid CRL."
+    tail -5 ion.log bpadmin.out 2>/dev/null
+else
+    if send_bundle && grep -F -q "$ESTABLISHED" ion.log &&
+            grep -F -q "$AUTHENTICATED" ion.log; then
+        pass "an authenticated session came up, and the bundle got through."
+    else
+        fail "no bundle got through with a valid, empty CRL."
+    fi
+    if grep -F -q "revocation lists checked" ion.log; then
+        pass "the start-up message says revocation is checked."
+    else
+        fail "the start-up message does not say revocation is checked."
+    fi
+fi
+stop_node
+
+# --- 2: the issuer withdraws the certificate ----------------------------
+echo "Phase 2: a revoked certificate is refused..."
+openssl ca -batch -config "$CADIR/ca.cnf" -revoke "$CERT" >/dev/null 2>&1
+openssl ca -batch -config "$CADIR/ca.cnf" -gencrl -out "$CRL" >/dev/null 2>&1
+if ! openssl crl -in "$CRL" -noout -text 2>/dev/null | grep -q "Serial Number"
+then
+    echo "SKIP: could not revoke the certificate."
+    exit 2
+fi
+
+if ! start_node "-R $CRL"; then
+    fail "the daemon did not start with the updated CRL."
+    tail -5 ion.log bpadmin.out 2>/dev/null
+else
+    if send_bundle "$REVOKED"; then
+        fail "a bundle got through over a revoked certificate."
+    else
+        pass "no bundle got through."
+    fi
+    if grep -F -q "$REVOKED" ion.log; then
+        pass "the revocation was named in the log."
+    else
+        fail "the revocation was not named in the log."
+    fi
+    if grep -F -q "$ESTABLISHED" ion.log; then
+        fail "a session came up on a revoked certificate."
+    fi
+fi
+stop_node
+
+# --- 3: a CRL file that is not a CRL ------------------------------------
+echo "Phase 3: an unusable CRL file stops the daemon..."
+if start_node "-R $CA"; then
+    fail "the daemon started with a CRL file that is not a CRL."
+else
+    pass "the daemon refused to start."
+fi
+if grep -F -q "can't load CRL file" ion.log; then
+    pass "the reason was reported."
+else
+    fail "no reason was reported."
+fi
+stop_node
+
+# --- 4: a CRL nothing vouches for ---------------------------------------
+echo "Phase 4: a CRL from a CA the node does not trust stops the daemon..."
+if start_node "-R $OCRL"; then
+    fail "the daemon started with a CRL no trusted CA signed."
+else
+    pass "the daemon refused to start."
+fi
+if grep -F -q "can't load CRL file" ion.log; then
+    pass "the reason was reported."
+else
+    fail "no reason was reported."
+fi
+stop_node
+
+# --- 5: -R with -n ------------------------------------------------------
+echo "Phase 5: -R with -n is refused..."
+if start_node "-R $CRL -n"; then
+    fail "the daemon started with -R and -n."
+else
+    pass "the daemon refused to start."
+fi
+# qbcla reads its options before it attaches to ION, so what it says
+# about them goes to bpadmin's output, not to ion.log.
+if grep -F -q "nothing is verified" bpadmin.out; then
+    pass "the reason was reported."
+else
+    fail "no reason was reported."
+    sed 's/^/      | /' bpadmin.out
+fi
+stop_node
+
+echo "Cleaning up..."
+./cleanup
+
+exit $FAIL

@@ -1,0 +1,11 @@
+# bprc for the Qubicle CLA revocation test.  QBCLDUCT and CLICMD are
+# substituted per phase by dotest.
+1
+a scheme ipn 'ipnfw' 'ipnadminep'
+a endpoint ipn:1.1 q
+a endpoint ipn:1.2 q
+a protocol qbcl 1400 100
+a induct  qbcl QBCLDUCT 'CLICMD'
+a outduct qbcl QBCLDUCT ''
+r 'ipnadmin config/loopback_runtime.ipnrc'
+s

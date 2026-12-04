@@ -35,7 +35,7 @@ side by side on different ports.
 | Bidirectional streams | none opened, none admitted (`initial_max_streams_bidi` 0) |
 | Peer Node ID from the certificate's BundleEID otherName (6.1) | implemented |
 | Authenticating that Node ID (the draft leaves it to TLS) | `-E require` (the default): bundles go to a node only over a session whose certificate verifies; `prefer`: a dialled peer whose certificate does not verify is sent to all the same; `none` (`-n`): the Node ID as the certificate claims it.  A session accepted from a peer whose certificate does not verify only receives |
-| Certificate profile (RFC 9174 4.4.2) and revocation | **not checked**: no key usage or extended key usage check, no CRL |
+| Certificate profile (RFC 9174 4.4.2) and revocation | checked as tcpv4cla does: an extended key usage must name the peer's TLS purpose, id-kp-bundleSecurity or anyExtendedKeyUsage, a key usage must allow digitalSignature; `-B` sets whether id-kp-bundleSecurity is required (default `prefer`: its absence is logged); `-R` checks revocation lists.  A certificate that fails does not authenticate its peer |
 | Dialled peer that authenticates as another node | closed with `QBCL_NO_ERROR`, the dial counted as failed (with `-n` too) |
 | CONNECTION_CLOSE with `QBCL_NO_ERROR` / `QBCL_PROTOCOL_ERROR` | implemented |
 | Keepalive with QUIC PING (4.6) | implemented (at half the idle timeout) |
@@ -171,9 +171,39 @@ peer sends no certificate whose issuer that list leaves out.  The log names
 the peer and says whether it was authenticated.  `-n` goes with no other
 policy, and qbcla refuses to start on `-n -E require`.
 
-The certificate's profile is not checked beyond its Node ID and its chain:
-RFC 9174 4.4.2 also asks for key usage and extended key usage, which tcpv4cla
-checks, and revocation is not checked either.
+**The certificate profile and revocation.**  A certificate that verifies
+authenticates its peer only for what it was issued to do, so qbcla applies
+the certificate profile of RFC 9174 4.4.2, as tcpv4cla and quiccla do.  An
+extended key usage, if the certificate has one, must name the TLS purpose
+of the peer's role (id-kp-serverAuth from the node dialled, id-kp-clientAuth
+from the node dialling), id-kp-bundleSecurity (1.3.6.1.5.5.7.3.35) or
+anyExtendedKeyUsage; a key usage, if it has one, must allow
+digitalSignature, by which TLS 1.3 authenticates.  A certificate with no
+extended key usage is usable, and the deviation from 4.4.2 is logged.
+`-B require|prefer|none` sets whether one that has an extended key usage
+must name id-kp-bundleSecurity in it, as 4.4.5 recommends; `prefer`, the
+default as in tcpv4cla, logs one that does not, since requiring it would
+refuse certificates in service.  `-R crlfile` checks peers' certificates
+against revocation lists (RFC 5280 6.3): a list is a file, which a
+disconnected node can be given in advance, where an OCSP responder may be
+out of its reach.  A file that does not load stops qbcla, as does a list
+that no trusted CA signed, which would withdraw nothing they issued; `-R`
+is refused under `-E none` (and `-n`), which verify nothing.
+
+A certificate that fails any of this is one that does not verify: a
+dialled peer's fails the handshake under `-E require`, and goes ahead
+unauthenticated under `prefer`, and a session accepted from a peer that
+presents one only receives.  The log names the peer's address and the
+reason: revoked, not valid for this role, no id-kp-bundleSecurity under
+`-B require`.
+
+**Two ION limits constrain the induct command.**  ION starts one of at most
+11 words, the duct name it appends included, and refuses a longer one
+("More than 11 args in command" in ion.log): `qbcla -c cert -k key -C ca -R
+crl` and the duct are 10 already, so `-E prefer` or `-B require` does not
+fit beside them.  It also keeps at most 255 characters of the command, so a
+long path is cut short.  Keep credentials on short paths and lean on the
+defaults.
 
 Certificates for a lab set-up can be issued with the Node ID in place:
 
@@ -419,6 +449,22 @@ Unimpaired, the same node carries 431 64 KiB bundles a second.
   must carry node 1's bundle back without a dial; under `-E prefer` node 1
   must send to the rogue unauthenticated, and say so; `-n -E require` must
   be refused.
+- `tests/certprofile-qbcl` - one node sending to itself, its certificates
+  differing only in their key usage extensions: serverAuth and clientAuth
+  must carry a bundle, the missing id-kp-bundleSecurity logged; an
+  emailProtection certificate must be refused, saying so; one with no
+  extended key usage must carry a bundle, the deviation logged; one with
+  id-kp-bundleSecurity alone must carry a bundle without complaint;
+  `-B require` must refuse serverAuth and clientAuth; a key that may not
+  sign must be refused; and under `-E prefer` the emailProtection
+  certificate must authenticate neither end, the dialled session sending
+  unauthenticated, saying so, and the accepted one only receiving.
+- `tests/revocation-qbcl` - one node sending to itself with a certificate
+  a test CA issued: with a CRL that names nothing a bundle must arrive;
+  once the CA has revoked the certificate, no session may come up and the
+  log must name the revocation; a file that is not a CRL must stop qbcla,
+  and so must a CRL that another CA signed; and `-R` with `-n` must be
+  refused.
 - `tests/verify-qbcl` - the same node with peer verification on (`-C`, no
   `-n`), its induct bound to 0.0.0.0 while the plan names 127.0.0.1: the
   dialled peer's certificate must be checked against 127.0.0.1, the name

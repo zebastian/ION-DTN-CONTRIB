@@ -813,23 +813,22 @@ static int handshakeDoneCb(ngtcp2_conn *conn, void *user_data)
 		int  verified = 0;
 		char where[QBCL_MAX_HOST_LEN + 8];
 
-		if (s->cfg.nodeIdPolicy != QBCL_NODEID_NONE)
+		if (s->cfg.nodeIdPolicy != QBCL_POL_NONE)
 		{
-			verified = qbclTlsPeerVerified(qc->tls,
-					qc->clientRole ? qc->peerHost : NULL);
+			verified = qbclTlsPeerVerified(qc->tls);
 		}
 
 		pthread_mutex_lock(&s->mutex);
 		qc->peerNode = qbclNodeFromEid(qc->peerEid);
 		qc->authenticated = verified;
 		qc->inboundOnly = !qc->clientRole && !verified &&
-				s->cfg.nodeIdPolicy != QBCL_NODEID_NONE;
+				s->cfg.nodeIdPolicy != QBCL_POL_NONE;
 		pthread_mutex_unlock(&s->mutex);
 		isprintf(memoBuf, sizeof(memoBuf), "[i] qbcl: peer is '%s'%s.",
 				qc->peerEid,
 				verified ? ", authenticated" :
 						s->cfg.nodeIdPolicy ==
-								QBCL_NODEID_NONE ?
+								QBCL_POL_NONE ?
 					   ", as it claims (-E none)" :
 					   ", not authenticated");
 		writeMemo(memoBuf);
@@ -844,7 +843,7 @@ static int handshakeDoneCb(ngtcp2_conn *conn, void *user_data)
 			writeMemo(memoBuf);
 		}
 		else if (qc->clientRole && !verified &&
-				s->cfg.nodeIdPolicy == QBCL_NODEID_PREFER)
+				s->cfg.nodeIdPolicy == QBCL_POL_PREFER)
 		{
 			isprintf(memoBuf, sizeof(memoBuf),
 					"[?] qbcl: the certificate of %s does not "
@@ -894,7 +893,7 @@ static int handshakeDoneCb(ngtcp2_conn *conn, void *user_data)
 	if (qc->clientRole && qc->expectNode != 0 &&
 			qc->peerNode != qc->expectNode &&
 			(qc->peerNode != 0 ||
-					s->cfg.nodeIdPolicy != QBCL_NODEID_NONE))
+					s->cfg.nodeIdPolicy != QBCL_POL_NONE))
 	{
 		char where[QBCL_MAX_HOST_LEN + 8];
 
@@ -1189,16 +1188,20 @@ static ngtcp2_cc_algo ccAlgo(const QbclConfig *cfg)
 
 /*
  * Wire the ngtcp2 conn-ref (used by the crypto layer to recover the
- * ngtcp2_conn) and create the backend TLS session.
+ * ngtcp2_conn) and create the backend TLS session, which logs what it
+ * finds of the peer's certificate under the peer's address.
  */
 
 static int setupTls(QbclSession *s, QbclConn *qc, int isServer)
 {
+	char where[QBCL_MAX_HOST_LEN + 8];
+
+	connAddress(qc, where, sizeof(where));
 	qc->connRef.get_conn = getConnRef;
 	qc->connRef.user_data = qc;
 	qc->tls = qbclTlsConnNew(&s->cfg,
-			isServer ? s->serverCreds : s->clientCreds,
-			&qc->connRef, isServer, isServer ? NULL : qc->peerHost);
+			isServer ? s->serverCreds : s->clientCreds, &qc->connRef,
+			isServer, isServer ? NULL : qc->peerHost, where);
 	return qc->tls == NULL ? -1 : 0;
 }
 

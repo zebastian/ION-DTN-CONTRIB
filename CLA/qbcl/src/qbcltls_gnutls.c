@@ -32,7 +32,19 @@ struct QbclTlsCreds
 
 struct QbclTlsConn
 {
-	gnutls_session_t session;
+	/*
+	 * What the session's pointer points to: ngtcp2's crypto layer
+	 * reads it as the connection's conn-ref, and the verify
+	 * function below as the QbclTlsConn it starts.
+	 */
+	ngtcp2_crypto_conn_ref ref;
+	gnutls_session_t       session;
+	int		       isServer;
+	int		       mustVerify;    /* fail the handshake if not. */
+	int		       ekuPolicy;     /* -B, a QBCL_POL_ value. */
+	int		       authenticated; /* peer's certificate verified. */
+	const char	      *peerHost;      /* dialled; NULL if accepted. */
+	char		       peer[QBCL_MAX_HOST_LEN + 8]; /* for the log. */
 };
 
 int qbclTlsRand(void *buf, size_t len)
@@ -60,7 +72,7 @@ QbclTlsCreds *qbclTlsCredsNew(const QbclConfig *cfg, int isServer)
 		gnutls_certificate_set_x509_trust_file(creds->cred, cfg->caFile,
 				GNUTLS_X509_FMT_PEM);
 	}
-	else if (!isServer || cfg->nodeIdPolicy != QBCL_NODEID_NONE)
+	else if (!isServer || cfg->nodeIdPolicy != QBCL_POL_NONE)
 	{
 		/*
 		 * Without -C the system's anchors are trusted, for a peer
@@ -69,6 +81,39 @@ QbclTlsCreds *qbclTlsCredsNew(const QbclConfig *cfg, int isServer)
 		 */
 
 		gnutls_certificate_set_x509_system_trust(creds->cred);
+	}
+
+	/*
+	 * RFC 9174 4.4.4.1 has the path validation of RFC 5280 done, of
+	 * which whether the issuer has withdrawn the certificate is a
+	 * part (6.3).  -R gives revocation lists, after the trust
+	 * anchors as GnuTLS requires; the check is on only with one.
+	 * A list is a file, which a disconnected node can be given in
+	 * advance, where an OCSP responder may be out of its reach.  A
+	 * file that does not load is fatal: the node would otherwise
+	 * run believing it checks revocation when it does not.  So is
+	 * a list no trusted CA signed, which would withdraw nothing they
+	 * issued: GnuTLS checks a list against the anchors as it is
+	 * added, with the flag set before it.
+	 */
+
+	if (cfg->crlFile[0] != '\0')
+	{
+		int rc;
+
+		gnutls_certificate_set_flags(creds->cred,
+				GNUTLS_CERTIFICATE_VERIFY_CRLS);
+		rc = gnutls_certificate_set_x509_crl_file(creds->cred,
+				cfg->crlFile, GNUTLS_X509_FMT_PEM);
+		if (rc < 1) /* Negative on error, 0 if it held no list. */
+		{
+			putErrmsg("qbcla: can't load CRL file.",
+					rc < 0 ? gnutls_strerror(rc) :
+						 cfg->crlFile);
+			gnutls_certificate_free_credentials(creds->cred);
+			MRELEASE(creds);
+			return NULL;
+		}
 	}
 
 	if (cfg->certFile[0] != '\0' && cfg->keyFile[0] != '\0')
@@ -99,6 +144,244 @@ void qbclTlsCredsFree(QbclTlsCreds *creds)
 	MRELEASE(creds);
 }
 
+/*
+ * Import the peer's end-entity certificate, the one that identifies
+ * it.  Returns 0 on success.
+ */
+
+static int peerCert(QbclTlsConn *conn, gnutls_x509_crt_t *crt)
+{
+	const gnutls_datum_t *certs;
+	unsigned int	      count = 0;
+
+	certs = gnutls_certificate_get_peers(conn->session, &count);
+	if (certs == NULL || count == 0)
+	{
+		return -1;
+	}
+
+	if (gnutls_x509_crt_init(crt) < 0)
+	{
+		return -1;
+	}
+
+	if (gnutls_x509_crt_import(*crt, &certs[0], GNUTLS_X509_FMT_DER) < 0)
+	{
+		gnutls_x509_crt_deinit(*crt);
+		return -1;
+	}
+
+	return 0;
+}
+
+/*
+ * id-kp-bundleSecurity, the PKIX Extended Key Purpose RFC 9174 8.11
+ * registers for a certificate meant for bundle security.
+ */
+#define QBCL_OID_BUNDLE_SECURITY "1.3.6.1.5.5.7.3.35"
+
+/*
+ * Apply the certificate profile of RFC 9174 4.4.2 to the peer's
+ * end-entity certificate, as 4.4.4.1 has it done, and log what it
+ * finds with the peer's address.  4.4.2 asks for less than one might
+ * assume: a certificate SHOULD carry id-kp-bundleSecurity, MAY carry
+ * id-kp-clientAuth and id-kp-serverAuth, and need carry no EKU at all.
+ * So the certificate is usable when its EKU names the TLS purpose the
+ * peer's role needs, id-kp-bundleSecurity or anyExtendedKeyUsage, or
+ * when it has no EKU; one whose EKU names none of those was issued for
+ * something else, and RFC 5280 4.2.1.12 forbids using it here.  That
+ * matters beyond the handshake: the Node ID rests on this certificate.
+ * Returns 0 when the certificate may authenticate the peer, else -1.
+ */
+
+static int checkProfile(QbclTlsConn *conn)
+{
+	gnutls_x509_crt_t crt;
+	const char	 *tlsPurpose;
+	unsigned int	  usage = 0;
+	unsigned int	  critical;
+	unsigned int	  seq;
+	int		  restricted = 0;
+	int		  usable = 0;
+	int		  forBundles = 0;
+	int		  rc;
+
+	if (peerCert(conn, &crt) < 0)
+	{
+		return -1;
+	}
+
+	/*
+	 * A key usage that withholds digitalSignature says the key is
+	 * not for signing (RFC 5280 4.2.1.3), and every TLS 1.3 cipher
+	 * suite authenticates the peer by a signature.
+	 */
+
+	rc = gnutls_x509_crt_get_key_usage(crt, &usage, &critical);
+	if (rc >= 0 && !(usage & GNUTLS_KEY_DIGITAL_SIGNATURE))
+	{
+		gnutls_x509_crt_deinit(crt);
+		writeMemoNote("[?] qbcl: peer's certificate key usage does not"
+			      " allow the signature that would authenticate"
+			      " it (RFC 9174 4.4.4.1);",
+				conn->peer);
+		return -1;
+	}
+
+	/*
+	 * The node that dials is RFC 9174's active entity, the TLS client,
+	 * and the node dialled its passive one, the server, so the peer's
+	 * TLS purpose is the other role's.
+	 */
+
+	tlsPurpose = conn->isServer ? GNUTLS_KP_TLS_WWW_CLIENT :
+				      GNUTLS_KP_TLS_WWW_SERVER;
+	for (seq = 0;; seq++)
+	{
+		char   oid[128];
+		size_t oidLen = sizeof oid;
+
+		rc = gnutls_x509_crt_get_key_purpose_oid(crt, seq, oid, &oidLen,
+				&critical);
+		if (rc == GNUTLS_E_REQUESTED_DATA_NOT_AVAILABLE)
+		{
+			break; /* The end of the list, or no EKU at all. */
+		}
+
+		restricted = 1;
+		if (rc < 0)
+		{
+			/*
+			 * Too long to be a purpose this knows, which is
+			 * still a restriction; anything else leaves the
+			 * rest of the list unread, so unusable.
+			 */
+
+			if (rc == GNUTLS_E_SHORT_MEMORY_BUFFER)
+			{
+				continue;
+			}
+
+			usable = 0;
+			break;
+		}
+
+		if (strcmp(oid, GNUTLS_KP_ANY) == 0 ||
+				strcmp(oid, QBCL_OID_BUNDLE_SECURITY) == 0)
+		{
+			usable = 1;
+			forBundles = 1;
+		}
+		else if (strcmp(oid, tlsPurpose) == 0)
+		{
+			usable = 1;
+		}
+	}
+
+	gnutls_x509_crt_deinit(crt);
+	if (!restricted)
+	{
+		writeMemoNote("[i] qbcl: peer's certificate carries no extended"
+			      " key usage (RFC 9174 4.4.2);",
+				conn->peer);
+		return 0;
+	}
+
+	if (!usable)
+	{
+		writeMemoNote("[?] qbcl: peer's certificate is not valid for"
+			      " this role (RFC 9174 4.4.2);",
+				conn->peer);
+		return -1;
+	}
+
+	if (!forBundles && conn->ekuPolicy == QBCL_POL_REQUIRE)
+	{
+		writeMemoNote("[?] qbcl: peer's certificate carries no"
+			      " id-kp-bundleSecurity, which -B require asks"
+			      " for;",
+				conn->peer);
+		return -1;
+	}
+
+	if (!forBundles && conn->ekuPolicy == QBCL_POL_PREFER)
+	{
+		writeMemoNote("[i] qbcl: peer's certificate carries no"
+			      " id-kp-bundleSecurity (RFC 9174 4.4.5);",
+				conn->peer);
+	}
+
+	return 0;
+}
+
+/*
+ * Verify the peer's certificate as the handshake receives it: its chain
+ * against the trust anchors and the revocation lists, a dialled peer's
+ * for the address or name dialled, and then its profile (RFC 9174
+ * 4.4.2).  A certificate that passes authenticates the peer; one that
+ * does not is logged with the reason and the peer's address, a revoked
+ * one as such.  Only a dialled peer under -E require fails the
+ * handshake for it (mustVerify): otherwise the session goes on with its
+ * peer unauthenticated, for the node ID policy to judge once the
+ * handshake is done (see qbclTlsPeerVerified).  A peer that dials this
+ * node need present no certificate at all.
+ */
+
+static int verifyPeer(gnutls_session_t session)
+{
+	QbclTlsConn   *conn = gnutls_session_get_ptr(session);
+	unsigned int   count = 0;
+	unsigned int   status = GNUTLS_CERT_INVALID;
+	gnutls_datum_t why = { NULL, 0 };
+	char	       memo[512];
+
+	conn->authenticated = 0;
+	if (gnutls_certificate_get_peers(session, &count) == NULL || count == 0)
+	{
+		if (conn->isServer)
+		{
+			return 0;
+		}
+	}
+	else if (gnutls_certificate_verify_peers3(session, conn->peerHost,
+				 &status) < 0)
+	{
+		status = GNUTLS_CERT_INVALID; /* Whatever it left there. */
+	}
+
+	if (count > 0 && status == 0)
+	{
+		if (checkProfile(conn) == 0)
+		{
+			conn->authenticated = 1;
+			return 0;
+		}
+	}
+	else if (status & GNUTLS_CERT_REVOKED)
+	{
+		writeMemoNote("[?] qbcl: peer's certificate has been revoked"
+			      " by its issuer;",
+				conn->peer);
+	}
+	else
+	{
+		if (count > 0 &&
+				gnutls_certificate_verification_status_print(status,
+						GNUTLS_CRT_X509, &why, 0) < 0)
+		{
+			why.data = NULL;
+		}
+
+		isprintf(memo, sizeof memo,
+				"[?] qbcl: peer's certificate does not verify (%s);",
+				why.data ? (char *) why.data : "no certificate");
+		writeMemoNote(memo, conn->peer);
+		gnutls_free(why.data);
+	}
+
+	return conn->mustVerify ? GNUTLS_E_CERTIFICATE_VERIFICATION_ERROR : 0;
+}
+
 /* Whether host is an IPv4 or IPv6 address rather than a name. */
 
 static int isAddress(const char *host)
@@ -111,7 +394,7 @@ static int isAddress(const char *host)
 
 QbclTlsConn *qbclTlsConnNew(const QbclConfig *cfg, QbclTlsCreds *creds,
 		ngtcp2_crypto_conn_ref *connRef, int isServer,
-		const char *peerHost)
+		const char *peerHost, const char *peerAddr)
 {
 	QbclTlsConn   *conn = MTAKE(sizeof(QbclTlsConn));
 	gnutls_datum_t alpn;
@@ -122,6 +405,13 @@ QbclTlsConn *qbclTlsConnNew(const QbclConfig *cfg, QbclTlsCreds *creds,
 		return NULL;
 	}
 
+	memset(conn, 0, sizeof(*conn));
+	conn->ref = *connRef;
+	conn->isServer = isServer;
+	conn->peerHost = isServer ? NULL : peerHost;
+	conn->ekuPolicy = cfg->ekuPolicy;
+	conn->mustVerify = !isServer && cfg->nodeIdPolicy == QBCL_POL_REQUIRE;
+	istrcpy(conn->peer, peerAddr, sizeof(conn->peer));
 	if (gnutls_init(&conn->session,
 			    isServer ? GNUTLS_SERVER : GNUTLS_CLIENT) != 0)
 	{
@@ -176,11 +466,11 @@ QbclTlsConn *qbclTlsConnNew(const QbclConfig *cfg, QbclTlsCreds *creds,
 		 * be logged.  The list, every anchor's name, would also
 		 * swell the handshake.
 		 *
-		 * Nor is the certificate verified in the handshake, which
-		 * one that does not verify would fail: the session it opens
-		 * may still deliver bundles.  qbclTlsPeerVerified decides,
-		 * once the handshake is done, whether bundles go back over
-		 * it.
+		 * Nor does a certificate that does not verify fail the
+		 * handshake: the session it opens may still deliver
+		 * bundles.  verifyPeer records whether it authenticated
+		 * the peer, and that decides, once the handshake is done,
+		 * whether bundles go back over it.
 		 */
 
 		gnutls_certificate_send_x509_rdn_sequence(conn->session, 1);
@@ -200,26 +490,26 @@ QbclTlsConn *qbclTlsConnNew(const QbclConfig *cfg, QbclTlsCreds *creds,
 			gnutls_server_name_set(conn->session, GNUTLS_NAME_DNS,
 					peerHost, strlen(peerHost));
 		}
+	}
 
-		/*
-		 * Under -E require a dialled peer's certificate must verify,
-		 * for the address dialled, or the handshake fails.  Under
-		 * prefer it is checked once the handshake is done, and under
-		 * none not at all.
-		 */
+	/*
+	 * Under -E require a dialled peer's certificate must verify, for
+	 * the address dialled, and meet the profile, or the handshake
+	 * fails; under prefer, and for a peer that dials this node, the
+	 * session goes on unauthenticated.  Under none nothing is
+	 * verified.
+	 */
 
-		if (cfg->nodeIdPolicy == QBCL_NODEID_REQUIRE)
-		{
-			gnutls_session_set_verify_cert(conn->session, peerHost,
-					0);
-		}
+	if (cfg->nodeIdPolicy != QBCL_POL_NONE)
+	{
+		gnutls_session_set_verify_function(conn->session, verifyPeer);
 	}
 
 	alpn.data = (unsigned char *) (uintptr_t) cfg->alpn;
 	alpn.size = strlen(cfg->alpn);
 	gnutls_alpn_set_protocols(conn->session, &alpn, 1, 0);
 
-	gnutls_session_set_ptr(conn->session, connRef);
+	gnutls_session_set_ptr(conn->session, &conn->ref);
 	return conn;
 }
 
@@ -239,23 +529,9 @@ void *qbclTlsNativeHandle(QbclTlsConn *conn)
 	return conn->session;
 }
 
-int qbclTlsPeerVerified(QbclTlsConn *conn, const char *peerHost)
+int qbclTlsPeerVerified(QbclTlsConn *conn)
 {
-	unsigned int nCerts = 0;
-	unsigned int status = 0;
-	int	     rc;
-
-	if (gnutls_certificate_get_peers(conn->session, &nCerts) == NULL ||
-			nCerts == 0)
-	{
-		return 0;
-	}
-
-	rc = peerHost != NULL ?
-			gnutls_certificate_verify_peers3(conn->session,
-					peerHost, &status) :
-			gnutls_certificate_verify_peers2(conn->session, &status);
-	return rc == 0 && status == 0 ? 1 : 0;
+	return conn != NULL && conn->authenticated;
 }
 
 /*
