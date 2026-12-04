@@ -318,6 +318,40 @@ static inline int quicNodeIdOfEid(const char *eid, char *nodeId, size_t size)
 }
 
 /*
+ * The node ID of the neighbour an egress plan names, into nodeId, which
+ * holds size octets: a plan's neighbour EID is a node ID in whatever
+ * scheme, "ipn:2.0" from ipnadmin or bpadmin, "dtn://name/" from
+ * dtn2admin or bpadmin, and is reduced as quicNodeIdOfEid reduces an
+ * EID.  Returns -1, nodeId left empty, for a plan whose neighbour is no
+ * one node: one of ION's wild cards, which end in '~' and stand for
+ * every node whose ID they begin (lookupPlan), or an EID that names no
+ * node.
+ */
+static inline int quicPlanNodeId(const char *neighborEid, char *nodeId,
+		size_t size)
+{
+	size_t len;
+
+	if (nodeId != NULL && size > 0)
+	{
+		nodeId[0] = '\0';
+	}
+
+	if (neighborEid == NULL)
+	{
+		return -1;
+	}
+
+	len = strlen(neighborEid);
+	if (len > 0 && neighborEid[len - 1] == '~')
+	{
+		return -1;
+	}
+
+	return quicNodeIdOfEid(neighborEid, nodeId, size);
+}
+
+/*
  * Parse -W's "count[:bytes]": how many transfers, and how many octets
  * of their frames, may await acknowledgment on one session at once.
  * Omitting ":bytes" leaves the octet bound at its default.  Neither

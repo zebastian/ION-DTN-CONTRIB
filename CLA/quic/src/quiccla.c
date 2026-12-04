@@ -605,7 +605,12 @@ static int ensureNeighbor(const char *nodeId, const char *outductName,
 	return 0;
 }
 
-/* Scan egress plans for quic outducts and make sure each has a sender. */
+/*
+ * Scan egress plans for quic outducts and make sure each has a sender.
+ * Every plan whose neighbour is one node counts, in whatever scheme
+ * (quicPlanNodeId): an ipn plan, which ipnfw routes by, and a dtn plan,
+ * which the dtn scheme's forwarder, dtn2fw, routes by.
+ */
 
 static int scanPlans(void)
 {
@@ -641,11 +646,9 @@ static int scanPlans(void)
 			vplanElt = sm_list_next(wm, vplanElt))
 	{
 		vplan = (VPlan *) psp(wm, sm_list_data(wm, vplanElt));
-		if (strncmp(vplan->neighborEid, "ipn:", 4) != 0 ||
-				quicNodeIdOfEid(vplan->neighborEid, nodeId,
-						sizeof(nodeId)) < 0)
+		if (quicPlanNodeId(vplan->neighborEid, nodeId, sizeof(nodeId)) < 0)
 		{
-			continue; /* Not an ipn neighbour. */
+			continue; /* Its neighbour is no one node. */
 		}
 
 		planObj = sdr_list_data(sdr, vplan->planElt);

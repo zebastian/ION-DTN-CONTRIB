@@ -351,6 +351,45 @@ static void test_node_of_eid(void)
 	assert(nodeOf(longEid, QUIC_MAX_NODEID_LEN) == NULL);
 }
 
+/* The neighbour of an egress plan, as quicPlanNodeId gives it. */
+static int planIs(const char *neighborEid, const char *expected)
+{
+	char nodeId[QUIC_MAX_NODEID_LEN];
+
+	memset(nodeId, 'x', sizeof(nodeId));
+	if (quicPlanNodeId(neighborEid, nodeId, sizeof(nodeId)) < 0)
+	{
+		assert(nodeId[0] == '\0');
+		return expected == NULL;
+	}
+
+	return expected != NULL && strcmp(nodeId, expected) == 0;
+}
+
+static void test_plan_node_id(void)
+{
+	/* The neighbours ipnadmin, dtn2admin and bpadmin name. */
+	assert(planIs("ipn:2.0", "ipn:2.0"));
+	assert(planIs("ipn:2", "ipn:2.0"));
+	assert(planIs("dtn://peer-b/", "dtn://peer-b/"));
+	assert(planIs("x-scheme:peer", "x-scheme:peer"));
+
+	/* ION's wild cards stand for many nodes; no session is for them. */
+	assert(planIs("~", NULL));
+	assert(planIs("dtn://~", NULL));
+	assert(planIs("dtn://peer-~", NULL));
+	assert(planIs("ipn:2~", NULL));
+
+	/* A '~' that does not end the EID is no wild card. */
+	assert(planIs("dtn://peer-b/~mc", "dtn://peer-b/"));
+
+	/* Nor is a plan for no node. */
+	assert(planIs(NULL, NULL));
+	assert(planIs("", NULL));
+	assert(planIs("dtn:none", NULL));
+	assert(planIs("ipn:x", NULL));
+}
+
 int main(void)
 {
 	test_policy_names();
@@ -358,6 +397,7 @@ int main(void)
 	test_profile_options();
 	test_duct_names();
 	test_node_of_eid();
+	test_plan_node_id();
 	printf("quiccla_test: all tests passed\n");
 	return 0;
 }

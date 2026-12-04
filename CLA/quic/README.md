@@ -144,10 +144,10 @@ whether `quiccla` accepted it or opened it.
 - **Node IDs:** a node is named by its node ID, in whatever scheme, as
   RFC 9174 4.6 has it and the draft follows; sessions, dials and their
   backoff are keyed on it, not on an `ipn` node number, so a peer named
-  `dtn://peer-b/` is a node as one named `ipn:2.0` is. Two spellings of the
-  same `ipn` node ID (`ipn:5`, `ipn:5.0`, `ipn:0.5.0`) name the same node;
-  anything else is compared literally. A node ID longer than 127 octets is
-  taken as none.
+  `dtn://peer-b/` is as routable as one named `ipn:2.0`, by a `dtn` plan (see
+  "Configuration"). Two spellings of the same `ipn` node ID (`ipn:5`,
+  `ipn:5.0`, `ipn:0.5.0`) name the same node; anything else is compared
+  literally. A node ID longer than 127 octets is taken as none.
 - **Who the peer is:** the node ID in `SESS_INIT` is the peer's own claim,
   and a session carries bundles to a node only once the peer's certificate
   vouches for it, or the operator trusts the claim (`-E`; see
@@ -171,7 +171,7 @@ whether `quiccla` accepted it or opened it.
 | Notified service (datagram + per-segment ACK) | **not implemented** |
 | Cross-bundle pipelining (multiple transfers in flight) | implemented (window of 64 transfers / 256 KiB per session by default, `-W`; on one stream at a time) |
 | Session / transfer extension items | accepted and skipped (none emitted) |
-| Peer node ID (4.4.1) | any EID scheme; sessions are keyed on the node ID, not on an `ipn` node number |
+| Peer node ID (4.4.1) | any EID scheme; sessions are keyed on the node ID, not on an `ipn` node number, and `ipn` and `dtn` plans alike route to it |
 | Peer node ID other than the one dialled (4.4.3) | session ended with `SESS_TERM` "Init failure" (the draft permits either) |
 | Node ID that is no URI (4.4.1, "SHALL be a URI") | session ended with `SESS_TERM` "Init failure" |
 | Node ID authentication (not in the draft) | RFC 9174 4.4.1 / 4.4.4.3 applied as local policy: certificate NODE-ID, `-E require` (default), `prefer`, `none`; client certificates requested |
@@ -302,6 +302,27 @@ a protocol quic
 a induct  quic '0.0.0.0:4560' 'quiccla -c server.pem -k server.key -C ca.pem'
 a outduct quic 'peer.example:4560' ''
 ```
+
+A peer is named by the neighbour of the egress plan that cites its outduct,
+in whatever scheme: that node ID is what the peer's `SESS_INIT` is matched
+against and what its certificate has to authenticate. An `ipn` plan
+(`ipnadmin`'s `a plan 2 quic/peer.example:4560`) names `ipn:2.0`. ION routes
+the `dtn` scheme by a plan whose neighbour is the node's ID, `dtn://name/`,
+through the scheme's forwarder `dtn2fw`, so a node that reaches `dtn` nodes
+declares that scheme and makes such plans with `bpadmin` or `dtn2admin`; a
+peer that names itself `dtn://peer-b/` (and whose certificate's NODE-ID is
+that) is then as reachable as one named `ipn:2.0`:
+
+```
+a scheme dtn 'dtn2fw' 'dtn2adminep'
+a outduct quic 'peer.example:4560' ''
+a plan dtn://peer-b/
+a planduct dtn://peer-b/ quic peer.example:4560
+```
+
+or, in `dtn2admin`, `a plan peer-b x quic/peer.example:4560`. ION's wild-card
+plans, whose neighbour ends in `~`, stand for many nodes and name none, so
+`quiccla` serves no outduct only such a plan cites.
 
 The daemon drains the `quic` outducts that no plan cites as well. A shaper
 or tunnel CLA hands its bundles on to such a duct (`quotaclo <target>`,
@@ -480,8 +501,9 @@ bench/bench-quic-impaired    throughput over a delayed, lossy link, per
   data on a session the peer opened, sent before its `SESS_INIT` or after
   this node refused the session, ends the connection unacknowledged.
   In phase 13 the peer names itself `dtn://peer-b/`: its session must be
-  logged with that node ID, as one bundles may be routed over, and so must
-  its counts.
+  logged with that node ID, as one bundles may be routed over, and carry
+  the bundle of a `dtn` plan for that node, whose outduct names an address
+  where nothing answers.
 - `tests/nodeid-quic` — two nodes: node 2 opens a session to node 1 and
   sends it a bundle, and node 1, whose plan for node 2 names an address
   where nothing answers, can answer only over that session. With

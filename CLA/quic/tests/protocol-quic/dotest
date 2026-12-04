@@ -49,7 +49,8 @@
 #      the peer's SESS_INIT, or after the session was refused, ends the
 #      connection and is not taken.
 #   13  a peer named with a dtn node ID is keyed on it as it is spelled:
-#      its session is logged with it, as one bundles may be routed over.
+#      its session is logged with it and carries the bundles of a dtn
+#      plan for that node.
 #
 
 # Tear ION down on every exit path, a skip or a failure included.
@@ -817,17 +818,27 @@ connection."
 
 # --- Phase 13: a peer named with a dtn node ID ---------------------------
 # A node ID is a URI of any scheme (RFC 9174 4.6, which the draft
-# follows).  The peer names itself dtn://peer-b/, and -n implies -E
-# none, which trusts its claim: the session it opens is one to that
-# node, which this node may route bundles to, and is logged as such.
+# follows), and ION routes a dtn node by a plan whose neighbour is its
+# dtn node ID, through the dtn scheme's forwarder, dtn2fw.  The peer
+# names itself dtn://peer-b/, and such a plan sends its bundles to an
+# outduct where nothing answers, so the plan's bundle reaches the peer
+# only over the session the peer opened (-n implies -E none, which
+# trusts its claim).
 phase13()
 {
     echo
     echo "Phase 13: a peer named with a dtn node ID..."
-    start_node "-t 10" || { stop_node; exit 1; }
+    dtnduct="127.0.0.1:${QUIC_DTN_PORT:-4674}"
+    start_node "-t 10" "a scheme dtn 'dtn2fw' 'dtn2adminep'\
+\na outduct quic $dtnduct ''\na plan dtn://peer-b/\
+\na planduct dtn://peer-b/ quic $dtnduct" || { stop_node; exit 1; }
     peer_run -n dtn://peer-b/ 127.0.0.1 "$QUIC_PORT" init \
-        wait:SESS_INIT:10 seg:SE:0:32:32 wait:XFER_ACK:5 term:0 \
-        wait:SESS_TERM:5
+        wait:SESS_INIT:10 wait:XFER_END:20 sleep:500 term:0 \
+        wait:SESS_TERM:5 &
+    PEER_JOB=$!
+    sleep 2
+    "$BPSENDRELIABLE" ipn:1.1 dtn://peer-b/in "for a dtn node" 300
+    wait "$PEER_JOB"
 
     if peer_saw "RX SESS_INIT"; then
         pass "the session with a dtn node ID was established."
@@ -841,8 +852,12 @@ phase13()
         fail "the session was not logged with the dtn node ID, or was \
 inbound only ($(grep -o 'session with 127.*' ion.log | tail -1))."
     fi
-    if log_saw "session with node dtn://peer-b/ ended: .*received 1 (32\
- octets)"; then
+    if peer_saw "RX XFER_END stream=[0-9]* txid=0 "; then
+        pass "the dtn plan's bundle went over the peer's session."
+    else
+        fail "the dtn plan's bundle did not reach the peer."
+    fi
+    if log_saw "session with node dtn://peer-b/ ended: bundles sent 1 "; then
         pass "the session's counts were logged with the dtn node ID."
     else
         fail "the session's counts were not logged with the dtn node ID."
