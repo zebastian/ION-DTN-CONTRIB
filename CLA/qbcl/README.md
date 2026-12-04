@@ -34,7 +34,7 @@ side by side on different ports.
 | Stream credit returned as each bundle's stream ends | implemented |
 | Bidirectional streams | none opened, none admitted (`initial_max_streams_bidi` 0) |
 | Peer Node ID from the certificate's BundleEID otherName (6.1) | implemented |
-| Dialled peer that authenticates as another node | connection failed (logged only with `-n`) |
+| Dialled peer that authenticates as another node | closed with `QBCL_NO_ERROR`, the dial counted as failed (with `-n` too) |
 | CONNECTION_CLOSE with `QBCL_NO_ERROR` / `QBCL_PROTOCOL_ERROR` | implemented |
 | Keepalive with QUIC PING (4.6) | implemented (at half the idle timeout) |
 | Unreliable service (QUIC datagrams with BTP-U) | **not implemented** |
@@ -107,9 +107,11 @@ accepted, whose peer authenticated as node N, is used to send the bundles that
 the egress plan routes to node N, rather than opening a second connection back
 to it; bundles then flow both ways over one connection, on each side's own
 unidirectional streams.  A connection this node opened is held to the plan's
-claim in turn: a peer that authenticates as some other node is not the node the
-bundles were routed to, so the connection is failed (unless `-n` disables
-verification, when the mismatch is only logged).  A peer that offers no
+claim in turn: a peer that names some other node is not the node the bundles
+were routed to, so the session is ended with a CONNECTION_CLOSE and the dial
+counts as failed, with `-n` or without; the log names the address and both
+nodes.  Without `-n`, a peer whose certificate names no node is refused too.
+A peer that offers no
 certificate, or one carrying no Node ID, can still deliver bundles to this node
 but cannot be sent any over the connection it opened.
 
@@ -203,5 +205,8 @@ Qubicle is rate, not delivery.
   convergence layer that has not ended 5 s after it was asked to).
 - `tests/wrongnode-qbcl` - two nodes: node 1's plan routes node 2 to the
   address where node 3 answers, with a certificate naming node 3.  Node 1
-  sends a bundle a second for 28 s; its dials there must back off (at most
-  six), and it must log the outage's failed send once.
+  sends a bundle a second for 28 s, once verifying node 3's certificate and
+  once with `-n`; each time its dials there must back off (at most six), it
+  must log the outage's failed send once, establish no session, name the
+  address and both nodes for every dial, and close every session it opened,
+  which node 3 must see.

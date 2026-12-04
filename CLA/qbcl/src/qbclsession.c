@@ -75,6 +75,7 @@ typedef struct QbclConn
 	int			failed;
 	int			clientRole; /* 1 = we opened it. */
 	int protoError; /* close with QBCL_PROTOCOL_ERROR. */
+	int wrongNode;	/* close with QBCL_NO_ERROR: not the node dialled. */
 	int closeSent;	/* CONNECTION_CLOSE written. */
 	int sendBusy;	/* a sender thread holds it. */
 
@@ -396,7 +397,7 @@ static int handshakeDoneCb(ngtcp2_conn *conn, void *user_data)
 {
 	QbclConn    *qc = user_data;
 	QbclSession *s = qc->owner;
-	char	     memoBuf[160];
+	char	     memoBuf[400];
 
 	(void) conn;
 
@@ -410,16 +411,42 @@ static int handshakeDoneCb(ngtcp2_conn *conn, void *user_data)
 		writeMemo(memoBuf);
 	}
 
+	/*
+	 * A connection this node opened is for the node the plan routes to
+	 * the address dialled.  A peer that names another node is not that
+	 * node, whatever -n says: bundles sent over the connection would go
+	 * to the wrong node.  So the session is ended, and the dial counts
+	 * as failed.  A peer that names no node can only be trusted (-n).
+	 */
+
 	if (qc->clientRole && qc->expectNode != 0 &&
-			qc->peerNode != qc->expectNode && !s->cfg.noVerify)
+			qc->peerNode != qc->expectNode &&
+			(qc->peerNode != 0 || !s->cfg.noVerify))
 	{
-		isprintf(memoBuf, sizeof(memoBuf),
-				"[!] qbcl: peer at %s:%d authenticated as '%s', \
-not the node the plan routes there.",
-				qc->peerHost, qc->peerPort,
-				qc->peerEid[0] ? qc->peerEid : "(no Node ID)");
+		if (qc->peerNode != 0)
+		{
+			isprintf(memoBuf, sizeof(memoBuf),
+					"[?] qbcl: %s:%d is node " UVAST_FIELDSPEC
+					", not node " UVAST_FIELDSPEC ", which the \
+plan routes there; ending the session.",
+					qc->peerHost, qc->peerPort,
+					qc->peerNode, qc->expectNode);
+		}
+		else
+		{
+			isprintf(memoBuf, sizeof(memoBuf),
+					"[?] qbcl: %s:%d names no node, not node " UVAST_FIELDSPEC
+					", which the plan routes there; ending the \
+session.",
+					qc->peerHost, qc->peerPort,
+					qc->expectNode);
+		}
+
 		writeMemo(memoBuf);
-		failConn(qc);
+		pthread_mutex_lock(&s->mutex);
+		qc->wrongNode = 1;
+		qc->failed = 1;
+		pthread_mutex_unlock(&s->mutex);
 		return 0;
 	}
 
@@ -830,6 +857,20 @@ static void closeConn(QbclConn *qc, uint64_t code)
 	}
 }
 
+/* Send a failed connection's peer the close it is owed, if any. */
+
+static void closeFailedConn(QbclConn *qc)
+{
+	if (qc->protoError)
+	{
+		closeConn(qc, QBCL_PROTOCOL_ERROR);
+	}
+	else if (qc->wrongNode)
+	{
+		closeConn(qc, QBCL_NO_ERROR);
+	}
+}
+
 static int feedConn(QbclConn *qc, const uint8_t *pkt, size_t pktlen)
 {
 	ngtcp2_path_storage ps;
@@ -843,6 +884,21 @@ static int feedConn(QbclConn *qc, const uint8_t *pkt, size_t pktlen)
 
 	rc = ngtcp2_conn_read_pkt(qc->conn, &ps.path, &pi, pkt, pktlen,
 			qbclNow());
+	if (rc == NGTCP2_ERR_DRAINING)
+	{
+		/* The peer closed the connection: no failure of ours. */
+
+		ngtcp2_connection_close_error ccerr;
+		char			      note[64];
+
+		ngtcp2_conn_get_connection_close_error(qc->conn, &ccerr);
+		isprintf(note, sizeof note, "code %llu",
+				(unsigned long long) ccerr.error_code);
+		writeMemoNote("[i] qbcl: peer closed the session", note);
+		failConn(qc);
+		return -1;
+	}
+
 	if (rc != 0)
 	{
 		/*
@@ -1259,11 +1315,7 @@ static void engineServiceConns(QbclSession *s)
 	{
 		if (qc->failed)
 		{
-			if (qc->protoError)
-			{
-				closeConn(qc, QBCL_PROTOCOL_ERROR);
-			}
-
+			closeFailedConn(qc);
 			continue;
 		}
 
@@ -1395,11 +1447,7 @@ static void *engineIo(void *parm)
 			pthread_mutex_unlock(&s->mutex);
 			if (reap)
 			{
-				if (qc->protoError)
-				{
-					closeConn(qc, QBCL_PROTOCOL_ERROR);
-				}
-
+				closeFailedConn(qc);
 				engineWakeWaiters(s);
 				removeConn(s, qc);
 			}

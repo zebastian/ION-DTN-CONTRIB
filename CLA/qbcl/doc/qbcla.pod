@@ -29,8 +29,9 @@ identified by the Node ID in its certificate: the BundleEID otherName of
 RFC 9174, section 4.4.2 (OID 1.3.6.1.5.5.7.8.11).  A connection B<qbcla>
 accepted from node I<N> is used to send the bundles routed to node I<N> as
 well as to receive, sparing the two nodes a second connection; a connection it
-opened is failed if the peer authenticates as some node other than the one the
-plan routes there (with B<-n>, the mismatch is only logged).  A peer that
+opened is closed (C<QBCL_NO_ERROR>) and the dial counted as failed if the peer
+names some node other than the one the plan routes there, with B<-n> or
+without; without B<-n>, a peer that names no node is refused too.  A peer that
 presents no certificate, or one carrying no Node ID, may deliver bundles to
 this node but cannot be sent any.
 
@@ -72,8 +73,9 @@ to this node and to verify peers this node connects to.
 =item B<-n>
 
 Do not verify the certificate of a peer this node connects to, and do not
-refuse a peer whose Node ID is not the one the plan routes to its endpoint;
-useful with self-signed certificates.
+refuse one whose certificate carries no Node ID; useful with self-signed
+certificates.  A peer that names another node than the one the plan routes
+there is refused all the same.
 
 =item B<-A> I<alpn>
 

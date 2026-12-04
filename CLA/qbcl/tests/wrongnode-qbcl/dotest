@@ -5,11 +5,17 @@
 # Wrong-node test for the Qubicle CLA (qbcla).
 #
 # Node 1's egress plan routes node 2 to an address where node 3 answers,
-# with a certificate that names node 3.  Node 1 verifies that
-# certificate, so no session to node 2 can be had there, and node 1
-# must back off redialling it: each failed dial doubles the wait before
-# the next, and the sender pauses after each bundle that found no
-# session rather than spin on it.
+# with a certificate that names node 3.  A session there is not one to
+# node 2, whether node 1 verifies the certificate or trusts it (-n), so
+# node 1 must:
+#
+#   1. back off redialling it: each failed dial doubles the wait before
+#      the next;
+#   2. pause its sender after each bundle that found no session rather
+#      than spin on it, and log the failure once;
+#   3. establish no session, and log the address and both nodes for
+#      every dial;
+#   4. close each session it opened, which node 3 sees.
 #
 # Node 1 sends a bundle a second for SEND_SECS seconds.  With the
 # backoff, a dial can come no sooner than 0, 1, 2, 4, 8, 16 and 32 s
@@ -39,8 +45,8 @@ echo "########################################"
 echo
 pwd | sed "s/\/.*\///" | xargs echo "NAME: "
 echo
-echo "PURPOSE: Testing that qbcla backs off redialling an address where"
-echo "         the node its plan names cannot be reached."
+echo "PURPOSE: Testing that qbcla ends a session it opened whose peer"
+echo "         is not the node its plan names, and backs off redialling."
 echo
 echo "########################################"
 
@@ -162,10 +168,35 @@ scenario()
         fail "node 1 logged $failed failed sends; one was wanted."
     fi
 
+    WRONG="127\.0\.0\.1:${PORT3} is node 3, not node 2, which the plan \
+routes there; ending the session\."
+    wrong=$(grep -c "$WRONG" node1/ion.log)
+    opened=$(grep -c "qbcl: session established" node1/ion.log)
+
+    echo "3: a session to the wrong node is ended..."
+    if [ "$wrong" -eq "$dials" ] && [ "$opened" -eq 0 ]; then
+        pass "node 1 named the address and both nodes, for all $dials dials."
+    else
+        fail "of $dials dials, $wrong were ended and $opened established."
+        grep "qbcl" node1/ion.log | tail -8 | sed 's/^/      | /'
+    fi
+
+    # Read node 3's count a second after node 1's, so that a close for
+    # every dial node 1 has counted has had time to arrive.
+    sleep 1
+    closes=$(grep -c "qbcl: peer closed the session" node3/ion.log)
+    echo "4: node 3 sees each session closed..."
+    if [ "$dials" -ge 1 ] && [ "$closes" -ge "$dials" ]; then
+        pass "node 3 saw a close for every session dialled ($closes)."
+    else
+        fail "node 3 saw $closes closes for $dials sessions dialled."
+    fi
+
     ./cleanup
 }
 
 scenario verify "-C ${CERTDIR}/c3.pem"
+scenario trust "-n"
 
 echo "Cleaning up..."
 ./cleanup
