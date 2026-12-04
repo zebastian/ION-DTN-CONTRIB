@@ -1,0 +1,218 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 Sebastian Jennen
+#
+# Test of a qbcl outduct that no plan cites, as a shaper or tunnel CLA
+# hands its bundles on to (quotaclo; zclo -T): neither can have its target
+# in a plan, or bpclm could pass bundles to it directly.  qbcla must drain
+# such an outduct too, and send each bundle to the node its plan named -
+# ION's proximate node for it - or, for an anonymous bundle, which ION
+# can't look up, to the node it is destined for, over a session it opens
+# to the outduct's host:port.
+#
+# One node in loopback, twice:
+#   quota  bundles for node 1 take the quota duct, whose quotaclo, with no
+#          rules, hands every one on to the qbcl outduct;
+#   zcl    bundles for node 1 take the zcl duct, whose zclo hands its
+#          carriers - anonymous bundles - on to the qbcl outduct.
+# A case whose daemons aren't there is skipped; the test is skipped if
+# both are.
+#
+# Needs qbcla, openssl, and quotaclo and quotaadmin or zclo and zcli
+# (installed, or built in this tree), and ION's bp test tools.
+#
+# Tunables (env overridable):
+#   QBCL_PORT    UDP port of the qbcl duct; the zcl case takes the next
+#                one   (default 4683)
+#
+
+# Tear ION down on every exit path, a skip or a failure included.
+trap 'killm f >/dev/null 2>&1' EXIT
+
+QBCL_PORT="${QBCL_PORT:-4683}"
+CONFIGDIR="./config"
+
+# Prefer the daemons built in this tree.
+for dir in ../.. ../../../quota ../../../zcl; do
+    BUILT=$(cd "$dir" 2>/dev/null && pwd)
+    if [ -n "$BUILT" ]; then
+        PATH="$PATH:$BUILT"
+    fi
+done
+export PATH
+
+echo "########################################"
+echo
+pwd | sed "s/\/.*\///" | xargs echo "NAME: "
+echo
+echo "PURPOSE: Testing that qbcla drains a qbcl outduct that no plan"
+echo "         cites, sending each bundle to the node it is for."
+echo
+echo "########################################"
+
+FAIL=0
+fail() { echo "FAILURE: $1"; FAIL=1; }
+
+have() {
+    _h_t=
+
+    for _h_t in "$@"; do
+        command -v "$_h_t" >/dev/null 2>&1 || return 1
+    done
+
+    return 0
+}
+
+# The induct's command is an SDR string of at most 255 characters, which a
+# deep checkout's absolute paths would overrun; qbcla runs here, so the
+# plain names do.
+CERT="server.pem"
+KEY="server.key"
+
+# Wait for a delivered copy of $1; $2 caps the wait in seconds.
+await_file()
+{
+    _af_src="$1"
+    _af_cap="${2:-10}"
+
+    _af_i=0
+    while [ "$_af_i" -lt $((_af_cap * 10)) ]; do
+        _af_i=$((_af_i + 1))
+        if [ -f testfile1 ] && cmp -s "$_af_src" testfile1; then
+            return 0
+        fi
+        sleep 0.1
+    done
+
+    return 1
+}
+
+# run_case name port: one node in loopback with config/<name>.bprc and
+# .ipnrc, the qbcl duct on 127.0.0.1:<port>.
+run_case()
+{
+    _rc_name="$1"
+    _rc_duct="127.0.0.1:$2"
+
+    echo
+    echo "=== Case ${_rc_name}: ${_rc_name} in front of the qbcl outduct ==="
+    ./cleanup 2>/dev/null
+    sleep 1
+
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
+        -keyout "$KEY" -out "$CERT" -days 1 -nodes -subj "/CN=localhost" \
+        -addext "subjectAltName=otherName:1.3.6.1.5.5.7.8.11;IA5:ipn:1.0" \
+        >/dev/null 2>&1
+    if [ ! -f "$CERT" ] || [ ! -f "$KEY" ]; then
+        fail "${_rc_name}: could not generate a certificate."
+        return
+    fi
+
+    sed -e "s|QBCLDUCT|${_rc_duct}|g" -e "s|CERT|${CERT}|g" \
+        -e "s|KEY|${KEY}|g" "${CONFIGDIR}/${_rc_name}.bprc" \
+        > "${CONFIGDIR}/${_rc_name}_runtime.bprc"
+    sed -e "s|TESTDIR|$(pwd)|g" \
+        "${CONFIGDIR}/unplanned.ionconfig" \
+        > "${CONFIGDIR}/unplanned_runtime.ionconfig"
+
+    ionadmin "${CONFIGDIR}/unplanned.ionrc" >/dev/null
+    sleep 1
+    bpadmin "${CONFIGDIR}/${_rc_name}_runtime.bprc" >/dev/null
+    if [ -f "${CONFIGDIR}/${_rc_name}.quotarc" ] \
+            && ! quotaadmin "${CONFIGDIR}/${_rc_name}.quotarc"; then
+        fail "${_rc_name}: quotaadmin rejected the configuration."
+    fi
+
+    _rc_i=0
+    while [ "$_rc_i" -lt 50 ]; do
+        _rc_i=$((_rc_i + 1))
+        grep -q "qbcla is running" ion.log 2>/dev/null && break
+        sleep 0.1
+    done
+
+    if ! grep -q "qbcla is running" ion.log 2>/dev/null; then
+        fail "${_rc_name}: qbcla did not start."
+        tail -30 ion.log 2>/dev/null
+        ./cleanup
+        return
+    fi
+
+    # The point of the test: no plan cites the qbcl outduct.
+    if echo "l plan" | ipnadmin 2>/dev/null | grep -q "qbcl"; then
+        fail "${_rc_name}: a plan cites the qbcl outduct."
+    fi
+
+    echo "Phase 1: a file..."
+    head -c 4000 /dev/urandom | base64 | head -c 4000 > sendfile
+    rm -f testfile*
+    bprecvfile ipn:1.2 & RP=$!
+    sleep 1
+    bpsendfile ipn:1.1 ipn:1.2 sendfile
+    if await_file sendfile 15; then
+        echo "  PASS: bundle delivered over the outduct no plan cites."
+    else
+        fail "${_rc_name}: bundle not delivered over the outduct."
+        grep "qbcl" ion.log | tail -5 | sed 's/^/      | /'
+    fi
+    kill $RP 2>/dev/null; wait $RP 2>/dev/null
+
+    # qbcla dialled the outduct for node 1, and the peer's certificate
+    # named it.
+    if grep -q "qbcl: session established" ion.log \
+            && grep -q "peer is 'ipn:1.0'" ion.log; then
+        echo "  PASS: session opened to ${_rc_duct} for node ipn:1.0."
+    else
+        fail "${_rc_name}: no session opened for node ipn:1.0."
+    fi
+
+    echo "Phase 2: 30 streamed bundles..."
+    bpcounter ipn:1.2 30 > counter.out 2>&1 & CP=$!
+    sleep 1
+    bpdriver 30 ipn:1.1 ipn:1.2 -1024 >/dev/null 2>&1
+    _rc_i=0
+    while [ "$_rc_i" -lt 30 ]; do
+        _rc_i=$((_rc_i + 1))
+        kill -0 $CP 2>/dev/null || break
+        sleep 1
+    done
+    kill -9 $CP 2>/dev/null
+    if grep -q "bundles received: 30" counter.out; then
+        echo "  PASS: 30 bundles received."
+    else
+        fail "${_rc_name}: did not receive 30 bundles ($(grep -o \
+            'received: [0-9]*' counter.out | tail -1))."
+    fi
+
+    if grep -q "names no node to send it to" ion.log; then
+        fail "${_rc_name}: qbcla found a bundle naming no node."
+    fi
+
+    ./cleanup
+}
+
+if ! have qbcla openssl bpsendfile bprecvfile bpdriver bpcounter; then
+    echo "SKIP: qbcla, openssl or the bp test tools not found."
+    exit 2
+fi
+
+cases=0
+if have quotaclo quotaadmin; then
+    run_case quota "$QBCL_PORT"
+    cases=$((cases + 1))
+else
+    echo "Case quota skipped: quotaclo or quotaadmin not found."
+fi
+
+if have zclo zcli; then
+    run_case zcl $((QBCL_PORT + 1))
+    cases=$((cases + 1))
+else
+    echo "Case zcl skipped: zclo or zcli not found."
+fi
+
+if [ "$cases" -eq 0 ]; then
+    echo "SKIP: neither quotaclo nor zclo found."
+    exit 2
+fi
+
+exit $FAIL

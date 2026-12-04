@@ -25,7 +25,10 @@ each "qbcl" outduct, each outduct name being the peer's I<host>[:I<port>],
 opening a connection to that endpoint on demand and reusing it for subsequent
 bundles.  Several bundles are in flight on a connection at once, each on a
 stream of its own (see B<-W>).  A bundle is deemed transmitted once QUIC has
-acknowledged its whole stream.
+acknowledged its whole stream.  It drains the "qbcl" outducts that no plan
+cites as well, which a shaper or tunnel CLA (B<quotaclo>, B<zclo> B<-T>) hands
+its bundles on to, sending each bundle to its proximate node, or an anonymous
+one to the node it is destined for.
 
 Qubicle sends no node identifier on the wire, so the node at the far end is
 identified by the Node ID in its certificate: the BundleEID otherName of

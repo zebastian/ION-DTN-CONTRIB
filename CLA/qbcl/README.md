@@ -189,6 +189,22 @@ after the first failure, a second longer after each further one, at most 5 s.
 It logs the first failure of an outage only.  A session the peer opens carries
 bundles as soon as it is up.
 
+**Outducts no plan cites.**  A shaper or tunnel CLA hands its bundles on
+to an outduct that no plan cites (`quotaclo qbcl/peer:4570`,
+`zclo -T qbcl/peer:4570`), and insists on it, or bpclm could pass bundles
+to the target directly and skip it.  qbcla drains such an outduct too.  It
+names an address but no node, so each of its bundles goes to its proximate
+node: the neighbour of the plan that enqueued it, which ION records with the
+bundle and quotaclo and zclo leave as it is.  ION can look a bundle up only
+by its ID, which an anonymous bundle lacks, and zclo's carriers are
+anonymous; such a bundle goes to the node it is destined for, which for a
+carrier is the peer's.  Either way the node comes from local data, not from
+the wire, and is matched against the peer's certificate as a plan's is.  A
+bundle that names no node goes back to ION like one no session took.  This
+reads ION's Bundle record, so it is built only where the vendored `bpP.h` is
+the installed release's own (`BPP_BUNDLE_LAYOUT_EXACT`); elsewhere such
+outducts are left alone, as before.
+
 **Idle sessions.**  A session is kept alive with QUIC PING at half the
 idle timeout (`-t`), so it stays up for as long as both nodes run, whether
 it carries bundles or not.  `-I seconds` ends one that has carried no bundle
@@ -352,6 +368,11 @@ Unimpaired, the same node carries 431 64 KiB bundles a second.
 - `tests/startup-qbcl` - one node with 50 MB of working memory: with
   heapmax at its default and `-L 64`, both start-up warnings must be
   logged; with `m heapmax 65536` and `-L 4`, neither.
+- `tests/unplanned-qbcl` - one node in loopback, first with quotaclo and
+  then with zclo in front of a qbcl outduct that no plan cites: a file and
+  30 streamed bundles must arrive, over a session qbcla dialled for
+  `ipn:1.0`, and no bundle may name no node.  A case whose daemons are not
+  there is skipped.
 - `tests/idle-qbcl` - one node and `tests/qbclpeer`: with `-I 3`, a session
   that carries nothing must be closed with `QBCL_NO_ERROR`, reason `idle`;
   a bundle a second for 8 s must all go over the one session the node

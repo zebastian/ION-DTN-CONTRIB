@@ -1,0 +1,23 @@
+# bprc for the test of a qbcl outduct that no plan cites, with zclo in front
+# of it: node 1 sends to itself through zcl, and zclo hands its carriers, which
+# are anonymous, to the qbcl outduct.  QBCLDUCT, CERT and KEY substituted by
+# dotest.
+1
+m heapmax 262144
+a scheme ipn 'ipnfw' 'ipnadminep'
+a endpoint ipn:1.1 q
+a endpoint ipn:1.2 q
+a endpoint ipn:1.7 q
+
+# Qubicle carries the carriers, but its outduct is in no plan: only zclo feeds
+# it, and qbcla sends each carrier to the node it is destined for.
+a protocol qbcl 1400 100
+a induct  qbcl QBCLDUCT 'qbcla -c CERT -k KEY -n -L 8'
+a outduct qbcl QBCLDUCT ''
+
+a protocol zcl
+a induct  zcl ipn:1.7 'zcli -r 2000'
+a outduct zcl ipn:1.7 'zclo -w 200 -T qbcl/QBCLDUCT'
+
+r 'ipnadmin config/zcl.ipnrc'
+s

@@ -1,0 +1,22 @@
+# bprc for the test of a qbcl outduct that no plan cites, with quotaclo in
+# front of it.  QBCLDUCT, CERT and KEY substituted by dotest.
+1
+m heapmax 262144
+a scheme ipn 'ipnfw' 'ipnadminep'
+a endpoint ipn:1.1 q
+a endpoint ipn:1.2 q
+
+# Qubicle carries everything, but its outduct is in no plan: only quotaclo
+# feeds it, and qbcla takes the node to send each bundle to from the
+# bundle's proximate node.
+a protocol qbcl 1400 100
+a induct  qbcl QBCLDUCT 'qbcla -c CERT -k KEY -n -L 8'
+a outduct qbcl QBCLDUCT ''
+
+# The shaper, with no rules: it passes every bundle on.  Class 26 so that
+# every bundle for node 1 takes it.
+a protocol quota 26
+a outduct quota 1 'quotaclo qbcl/QBCLDUCT'
+
+r 'ipnadmin config/quota.ipnrc'
+s
