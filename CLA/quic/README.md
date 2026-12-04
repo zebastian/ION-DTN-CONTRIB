@@ -241,7 +241,12 @@ can be added as a sibling `quictls_*.c` without touching the engine.
 
 ## Configuration
 
-Duct name is `host[:port]` (default port 4560, UDP). Declare a `quic` induct
+Duct name is `host[:port]` (default port 4560, UDP), an IPv6 address in
+brackets: `[::1]:4560` (`::1` alone is taken whole, with the default port).
+The daemon opens its connections from its induct's socket, so an induct on
+an IPv4 address reaches IPv4 peers, and one on an IPv6 address IPv6 peers;
+it sends no TLS server name for a peer named by its address (RFC 6066 3
+leaves addresses out of it). Declare a `quic` induct
 (its command starts the daemon) and a `quic` outduct per reachable peer; the
 daemon drains the outducts, so their command is empty:
 
@@ -327,8 +332,8 @@ bench/bench-quic             throughput benchmark
 ## Testing
 
 - `make check` — codec round-trip unit tests for every message type, unit
-  tests of the command-line parsing (`tests/quiccla_test.c`), and a
-  replay of the fuzz corpus in `tests/fuzz`.
+  tests of the command-line and duct name parsing (`tests/quiccla_test.c`),
+  and a replay of the fuzz corpus in `tests/fuzz`.
 - `make fuzz` — fuzzes the codec with libFuzzer, AddressSanitizer and UBSan
   for `FUZZ_TIME` seconds (default 60, `FUZZ_JOBS` workers), starting from
   the checked-in corpus. Every decoder runs over each input; whatever one
@@ -337,7 +342,8 @@ bench/bench-quic             throughput benchmark
   `fuzz-artifacts/` and fails the target.
 - `tests/loopback-quic` — reliable service: single- and multi-segment
   transfers, multiple streamed bundles, priority-to-stream routing
-  (a high-ordinal bundle must use stream 4), and graceful SESS_TERM.
+  (a high-ordinal bundle must use stream 4), and graceful SESS_TERM; then,
+  if the loopback interface has `::1`, a bundle over the duct `[::1]:port`.
 - `tests/loopback-quic-dgram` — unreliable service over multiple datagrams.
 - `tests/interop-unibo-bp` — live cross-project interop against a Unibo-BP
   node (picoquic/OpenSSL). Two phases, each using a single QUIC connection to

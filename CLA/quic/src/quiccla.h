@@ -13,9 +13,9 @@
 #define QUICCLA_H
 
 #include <errno.h>
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "contribnum.h"
 #include "platform.h"
 
 #ifdef __cplusplus
@@ -155,46 +155,67 @@ typedef struct
 } QuicClaConfig;
 
 /*
- * Parse a duct name of the form "host[:port]" into components.
- * Returns 0 on success, -1 on error.  Leaves *port at the caller's
- * default when no ":port" is present.
+ * Parse a duct name of the form "host[:port]" into components, where
+ * host is a DNS name, an IPv4 address, or an IPv6 address in brackets
+ * ("[::1]:4556"); the brackets are stripped, so host is what
+ * getaddrinfo() wants.  An IPv6 address without them ("::1") is taken
+ * whole, as a host with no port.  Returns 0 on success, -1 on error.
+ * Leaves *port at the caller's default when no ":port" is present.
  */
 static inline int parseQuicDuctName(const char *ductName, char *host, int *port)
 {
+	const char *hostStart;
 	const char *colon;
-	int	    hostLen;
+	size_t	    hostLen;
 
 	if (ductName == NULL || host == NULL || port == NULL)
 	{
 		return -1;
 	}
 
-	colon = strchr(ductName, ':');
-	if (colon == NULL)
+	if (*ductName == '[') /* An IPv6 address in brackets. */
 	{
-		if (strlen(ductName) == 0 || strlen(ductName) >= QUIC_MAX_HOST_LEN)
+		hostStart = ductName + 1;
+		colon = strchr(hostStart, ']');
+		if (colon == NULL || (colon[1] != ':' && colon[1] != '\0'))
 		{
 			return -1;
 		}
 
-		istrcpy(host, ductName, QUIC_MAX_HOST_LEN);
-		return 0;
+		hostLen = (size_t) (colon - hostStart);
+		colon = (colon[1] == ':' ? colon + 1 : NULL);
+	}
+	else
+	{
+		/*
+		 * A name without brackets has at most one colon, before
+		 * the port; more than one makes it an IPv6 address,
+		 * with no port.
+		 */
+
+		hostStart = ductName;
+		colon = strchr(hostStart, ':');
+		if (colon != NULL && strchr(colon + 1, ':') != NULL)
+		{
+			colon = NULL;
+		}
+
+		hostLen = (colon == NULL ? strlen(hostStart) :
+					   (size_t) (colon - hostStart));
 	}
 
-	hostLen = colon - ductName;
-	if (hostLen <= 0 || hostLen >= QUIC_MAX_HOST_LEN)
+	if (hostLen == 0 || hostLen >= QUIC_MAX_HOST_LEN)
 	{
 		return -1;
 	}
 
-	memcpy(host, ductName, hostLen);
+	if (colon != NULL && contribParseInt(colon + 1, 1, 65535, port) < 0)
+	{
+		return -1;
+	}
+
+	memcpy(host, hostStart, hostLen);
 	host[hostLen] = '\0';
-
-	if (sscanf(colon + 1, "%d", port) != 1 || *port <= 0 || *port > 65535)
-	{
-		return -1;
-	}
-
 	return 0;
 }
 

@@ -637,6 +637,7 @@ static void noteWrongNode(const QuicConn *qc)
 {
 	char memo[QUIC_MAX_HOST_LEN + 192];
 	char peer[48];
+	int  ipv6 = (strchr(qc->peerHost, ':') != NULL); /* Bracket it. */
 
 	if (qc->peerNode == 0)
 	{
@@ -649,9 +650,10 @@ static void noteWrongNode(const QuicConn *qc)
 	}
 
 	isprintf(memo, sizeof(memo),
-			"[?] quic: %s:%d is %s, not node " UVAST_FIELDSPEC
+			"[?] quic: %s%s%s:%d is %s, not node " UVAST_FIELDSPEC
 			", which the plan routes there; ending the session.",
-			qc->peerHost, qc->peerPort, peer, qc->dialNode);
+			ipv6 ? "[" : "", qc->peerHost, ipv6 ? "]" : "",
+			qc->peerPort, peer, qc->dialNode);
 	writeMemo(memo);
 }
 

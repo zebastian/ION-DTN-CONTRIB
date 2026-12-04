@@ -10,9 +10,11 @@
 #include "platform.h" /* First: ION's feature-test macros. */
 // clang-format on
 
+#include <arpa/inet.h>
 #include <gnutls/crypto.h>
 #include <gnutls/gnutls.h>
 #include <gnutls/x509.h>
+#include <netinet/in.h>
 #include <ngtcp2/ngtcp2.h>
 #include <ngtcp2/ngtcp2_crypto.h>
 #include <ngtcp2/ngtcp2_crypto_gnutls.h>
@@ -398,6 +400,18 @@ static int verifyPeer(gnutls_session_t session)
 	return GNUTLS_E_CERTIFICATE_VERIFICATION_ERROR;
 }
 
+/*
+ * Whether host is an address rather than a name: an IPv4 one, or an
+ * IPv6 one, which has a colon (a name never does) and may have a zone.
+ */
+
+static int isAddress(const char *host)
+{
+	unsigned char addr[sizeof(struct in_addr)];
+
+	return strchr(host, ':') != NULL || inet_pton(AF_INET, host, addr) == 1;
+}
+
 QuicTlsConn *quicTlsConnNew(const QuicClaConfig *cfg, QuicTlsCreds *creds,
 		ngtcp2_crypto_conn_ref *connRef, int isServer,
 		const char *peerHost)
@@ -449,11 +463,13 @@ QuicTlsConn *quicTlsConnNew(const QuicClaConfig *cfg, QuicTlsCreds *creds,
 	gnutls_credentials_set(conn->session, GNUTLS_CRD_CERTIFICATE,
 			creds->cred);
 
-	if (!isServer)
+	if (!isServer && !isAddress(peerHost))
 	{
 		/*
 		 * The peer's name, not cfg->host: that is the host
-		 * of this node's own induct, e.g. 0.0.0.0.
+		 * of this node's own induct, e.g. 0.0.0.0.  An address
+		 * is no name: RFC 6066 3 keeps it out of server_name,
+		 * and a GnuTLS server refuses an IPv6 one there.
 		 */
 		gnutls_server_name_set(conn->session, GNUTLS_NAME_DNS, peerHost,
 				strlen(peerHost));

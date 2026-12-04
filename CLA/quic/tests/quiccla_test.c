@@ -204,11 +204,74 @@ static void test_profile_options(void)
 	assert(errmsgs == 2);
 }
 
+/*
+ * Parse name as a duct name, the port defaulting to 4560; returns the
+ * parser's result, with the host and port in *host and *port.
+ */
+static int duct(const char *name, char *host, int *port)
+{
+	*port = QUIC_DEFAULT_PORT;
+	memset(host, 'x', QUIC_MAX_HOST_LEN);
+	return parseQuicDuctName(name, host, port);
+}
+
+static void test_duct_names(void)
+{
+	char host[QUIC_MAX_HOST_LEN];
+	char longName[QUIC_MAX_HOST_LEN + 8];
+	int  port;
+
+	assert(duct("127.0.0.1:4556", host, &port) == 0);
+	assert(strcmp(host, "127.0.0.1") == 0 && port == 4556);
+	assert(duct("peer.example", host, &port) == 0);
+	assert(strcmp(host, "peer.example") == 0 && port == 4560);
+
+	/* An IPv6 address takes brackets to be given a port. */
+	assert(duct("[::1]:4556", host, &port) == 0);
+	assert(strcmp(host, "::1") == 0 && port == 4556);
+	assert(duct("[fe80::1%lo]:1", host, &port) == 0);
+	assert(strcmp(host, "fe80::1%lo") == 0 && port == 1);
+	assert(duct("[::1]", host, &port) == 0);
+	assert(strcmp(host, "::1") == 0 && port == 4560);
+
+	/* Without them it is taken whole, with no port. */
+	assert(duct("::1", host, &port) == 0);
+	assert(strcmp(host, "::1") == 0 && port == 4560);
+	assert(duct("2001:db8::1:4556", host, &port) == 0);
+	assert(strcmp(host, "2001:db8::1:4556") == 0 && port == 4560);
+
+	/* No host, no port after a colon, a port out of range or with
+	 * more than digits in it, and unmatched brackets are refused. */
+	assert(duct("", host, &port) < 0);
+	assert(duct(":4556", host, &port) < 0);
+	assert(duct("[]:4556", host, &port) < 0);
+	assert(duct("host:", host, &port) < 0);
+	assert(duct("host:0", host, &port) < 0);
+	assert(duct("host:65536", host, &port) < 0);
+	assert(duct("host:4556x", host, &port) < 0);
+	assert(duct("host:-1", host, &port) < 0);
+	assert(duct("[::1", host, &port) < 0);
+	assert(duct("[::1]4556", host, &port) < 0);
+	assert(duct("[::1]:", host, &port) < 0);
+	assert(port == 4560); /* Left as it was. */
+	assert(parseQuicDuctName(NULL, host, &port) < 0);
+
+	/* The host has to fit, with its NUL. */
+	memset(longName, 'a', QUIC_MAX_HOST_LEN - 1);
+	longName[QUIC_MAX_HOST_LEN - 1] = '\0';
+	assert(duct(longName, host, &port) == 0);
+	assert(strlen(host) == QUIC_MAX_HOST_LEN - 1);
+	longName[QUIC_MAX_HOST_LEN - 1] = 'a';
+	longName[QUIC_MAX_HOST_LEN] = '\0';
+	assert(duct(longName, host, &port) < 0);
+}
+
 int main(void)
 {
 	test_policy_names();
 	test_node_id_policy();
 	test_profile_options();
+	test_duct_names();
 	printf("quiccla_test: all tests passed\n");
 	return 0;
 }

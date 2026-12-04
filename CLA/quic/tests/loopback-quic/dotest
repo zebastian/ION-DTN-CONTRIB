@@ -9,7 +9,8 @@
 # with -S), multiple streamed bundles, priority->stream routing (a
 # bundle with a high ECOS ordinal must use the expedited stream 4), and
 # graceful SESS_TERM on shutdown, all under -G bbr, which the daemon's
-# start-up message must name.
+# start-up message must name; then, if the loopback interface has ::1,
+# a bundle over a duct named by an IPv6 address, "[::1]:port".
 #
 # Requires openssl plus the standard bp test tools.
 #
@@ -163,6 +164,59 @@ if grep -q "sending SESS_TERM" ion.log; then
     echo "  PASS: SESS_TERM sent on shutdown."
 else
     fail "no SESS_TERM observed on shutdown."
+fi
+
+# --- Phase 6: an IPv6 duct name ----------------------------------------
+# An IPv6 address takes brackets in a duct name, "[::1]:port", since
+# its own colons would otherwise run into the port's.  The node comes
+# up again with its induct and its plan on ::1, if the loopback
+# interface has that address.
+echo "Phase 6: IPv6 loopback, duct [::1]:${QUIC_PORT}..."
+pkill -9 -x quiccla 2>/dev/null
+ionstop >/dev/null 2>&1
+killm f >/dev/null 2>&1
+if ! grep -q '^00000000000000000000000000000001 .* lo$' /proc/net/if_inet6 \
+        2>/dev/null; then
+    echo "  SKIP: the loopback interface has no ::1."
+else
+    QUICDUCT6="[::1]:${QUIC_PORT}"
+    sed -e "s|QUICDUCT|${QUICDUCT6}|g" -e "s|CERT|${CERT}|g" \
+        -e "s|KEY|${KEY}|g" \
+        "${CONFIGDIR}/loopback.bprc" > "${CONFIGDIR}/loopback_runtime.bprc"
+    sed -e "s|QUICDUCT|${QUICDUCT6}|g" \
+        "${CONFIGDIR}/loopback.ipnrc" > "${CONFIGDIR}/loopback_runtime.ipnrc"
+    : > ion.log
+    ionadmin "${CONFIGDIR}/loopback.ionrc" >/dev/null 2>&1
+    bpadmin "${CONFIGDIR}/loopback_runtime.bprc" >/dev/null 2>&1
+    i=0
+    while [ "$i" -lt 100 ] && ! grep -q "quiccla is running" ion.log; do
+        i=$((i + 1))
+        sleep 0.1
+    done
+    if grep -q "quiccla is running, duct '\[::1\]:${QUIC_PORT}'" ion.log
+    then
+        echo "  PASS: quiccla runs on ${QUICDUCT6}."
+    else
+        fail "quiccla did not start on ${QUICDUCT6}."
+        grep -F "[?]" ion.log | tail -3
+    fi
+    rm -f testfile*
+    bprecvfile ipn:1.2 1 & RP=$!
+    sleep 1
+    bpsendfile ipn:1.1 ipn:1.2 sendfile
+    i=0
+    while [ "$i" -lt 80 ] && ! cmp -s sendfile testfile1 2>/dev/null; do
+        i=$((i + 1))
+        sleep 0.1
+    done
+    if cmp -s sendfile testfile1 2>/dev/null &&
+            grep -q "session with \[::1\]:" ion.log; then
+        echo "  PASS: a bundle went over a session with [::1]."
+    else
+        fail "no bundle went over a session with [::1]:"
+        grep -E "session|\[\?\]" ion.log | tail -5
+    fi
+    kill $RP 2>/dev/null; wait $RP 2>/dev/null
 fi
 
 echo "Cleaning up..."

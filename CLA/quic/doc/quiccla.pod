@@ -55,8 +55,10 @@ deviation from 4.4.2 is logged.
 
 A certificate (B<-c>) and private key (B<-k>) are required, since the node
 accepts connections; they are also presented when a peer this node connects
-to asks for them.  The duct name format is I<host>[:I<port>]; an empty
-I<host> binds all interfaces.
+to asks for them.  The duct name format is I<host>[:I<port>], an IPv6
+address in brackets (C<[::1]:4556>).  The node opens its connections from
+its induct's socket, so an induct on an IPv4 address reaches IPv4 peers,
+and one on an IPv6 address IPv6 peers.
 
 B<quiccla> is spawned automatically by B<bpadmin> in response to the 's'
 (START) command; the spawning command text is supplied when the "quic"
