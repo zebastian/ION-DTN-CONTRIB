@@ -30,7 +30,9 @@ typedef struct QbclSession QbclSession;
  * a connection's reception memory is fixed.  A bundle arrives as one or
  * more append calls, a window at a time, and then end; cancel abandons
  * one whose stream was aborted.  append and end return 0, or -1 to fail
- * the connection.  All but open run on the engine's I/O thread.
+ * the connection; they run on the engine's delivery thread, and may wait
+ * there for reception space while the I/O thread goes on.  cancel and
+ * close run on the I/O thread, never on a context append or end holds.
  */
 typedef struct
 {

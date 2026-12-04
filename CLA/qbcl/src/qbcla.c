@@ -195,8 +195,10 @@ int parseQbclArgs(int argc, char *argv[], QbclConfig *cfg)
  * the streams of a connection interleave, so their bundles are acquired
  * side by side.  bpContinueAcq is given the attendant so that, when ZCO
  * reception space is exhausted, it blocks until space frees rather than
- * dropping the bundle; that stalls the engine's I/O thread and so
- * backpressures the QUIC sender.  All but rxOpen run on that thread.
+ * dropping the bundle; that stalls the engine's delivery thread, and the
+ * stream's flow-control window, which is extended only by what was
+ * delivered, backpressures the QUIC sender.  rxAppend and rxEnd run on
+ * the delivery thread, rxCancel and rxClose on the I/O thread.
  */
 
 static void *rxOpen(void *user)

@@ -1,0 +1,171 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 Sebastian Jennen
+#
+# Delivery test for the Qubicle CLA (qbcla).
+#
+# Node 3's inbound ZCO space is 1 MB of heap and 1 MB of file, and node 1
+# sends it a 3 MB bundle, so node 3's acquisition of that bundle waits
+# for space that never frees.  That wait must hold up that bundle's
+# stream only: node 3's engine must go on serving its connections, so
+# that a bundle node 3 then sends to node 1 arrives, and node 3 still
+# stops when asked to.
+#
+# Requires openssl plus the standard bp test tools.
+#
+
+# Tear ION down on every exit path, a skip or a failure included.
+trap 'killm f >/dev/null 2>&1' EXIT
+
+HERE=$PWD
+export ION_NODE_LIST_DIR="$HERE"
+
+PORT1="${QBCL_PORT:-4676}"	   # node 1's induct
+PORT3="${QBCL_PEER_PORT:-4677}"   # node 3's induct
+CONFIGDIR="./config"
+
+# Short path: ION caps an induct command at 255 characters.
+CERTDIR="${TMPDIR:-/tmp}/qbcla-deliver"
+
+echo "########################################"
+echo
+pwd | sed "s/\/.*\///" | xargs echo "NAME: "
+echo
+echo "PURPOSE: Testing that an acquisition waiting for reception space"
+echo "         holds up its own stream only, not qbcla's engine."
+echo
+echo "########################################"
+
+FAIL=0
+fail() { echo "FAILURE: $1"; FAIL=1; }
+pass() { echo "  PASS: $1"; }
+
+for t in qbcla openssl ionadmin bpadmin ipnadmin ionstop killm bpsource \
+        bpsendfile bpcounter; do
+    if ! command -v "$t" >/dev/null 2>&1; then
+        echo "SKIP: '$t' not found."
+        exit 2
+    fi
+done
+
+echo "Killing old ION..."
+./cleanup
+sleep 1
+
+rm -rf "$CERTDIR"
+mkdir -p "$CERTDIR" || { echo "SKIP: cannot create $CERTDIR."; exit 2; }
+echo "Generating self-signed certificates for nodes 1 and 3..."
+for n in 1 3; do
+    SAN="IP:127.0.0.1,otherName:1.3.6.1.5.5.7.8.11;IA5:ipn:$n.0"
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
+        -keyout "$CERTDIR/k$n.pem" -out "$CERTDIR/c$n.pem" -days 1 -nodes \
+        -subj "/CN=127.0.0.1" -addext "subjectAltName=$SAN" >/dev/null 2>&1
+    if [ ! -f "$CERTDIR/c$n.pem" ] || [ ! -f "$CERTDIR/k$n.pem" ]; then
+        echo "SKIP: could not generate a certificate."
+        exit 2
+    fi
+done
+
+# subst <template> <node> <peer>: a config template for node <node>,
+# whose peer is node <peer>.
+subst()
+{
+    if [ "$2" = 1 ]; then pn=$PORT1; pp=$PORT3; else pn=$PORT3; pp=$PORT1; fi
+    sed -e "s|NODE|$2|g" -e "s|PEER|$3|g" -e "s|PORTN|$pn|g" \
+        -e "s|PORTP|$pp|g" -e "s|CERT|${CERTDIR}/c$2.pem|g" \
+        -e "s|KEY|${CERTDIR}/k$2.pem|g" "$1"
+}
+
+for n in 1 3; do
+    p=$((4 - n))
+    mkdir -p "node$n"
+    for f in node.ionconfig node.ionrc node.bprc node.ipnrc; do
+        subst "${CONFIGDIR}/$f" $n $p > "node$n/$f"
+    done
+done
+cp "${CONFIGDIR}/node3.limit.ionrc" node3/limit.ionrc
+
+start_node()
+{
+    (
+        cd "node$1" || exit 1
+        ionadmin node.ionrc >/dev/null
+        ionadmin ../config/global.ionrc >/dev/null
+        [ -f limit.ionrc ] && ionadmin limit.ionrc >/dev/null
+        bpadmin node.bprc >/dev/null
+        ipnadmin node.ipnrc >/dev/null
+    )
+}
+
+# await_node <n>: until node n's forwarder and Qubicle daemon are running.
+await_node()
+{
+    _an_i=0
+    while [ "$_an_i" -lt 50 ]; do
+        _an_i=$((_an_i + 1))
+        if grep -q "ipnfw is running" "node$1/ion.log" 2>/dev/null &&
+                grep -q "qbcla is running" "node$1/ion.log"; then
+            return 0
+        fi
+
+        sleep 0.2
+    done
+
+    return 1
+}
+
+echo "Starting node 3, then node 1..."
+for n in 3 1; do
+    start_node $n
+    if ! await_node $n; then
+        echo "ERROR: node $n did not start."
+        tail -20 "node$n/ion.log" 2>/dev/null
+        ./cleanup
+        exit 1
+    fi
+done
+
+echo "Node 1 sends node 3 a 3 MB bundle, more than node 3 has room for..."
+head -c 3000000 /dev/urandom > node1/hugefile
+(cd node1 && bpsendfile ipn:1.1 ipn:3.2 hugefile >/dev/null 2>&1)
+sleep 6
+
+# --- 1: node 3's engine goes on serving ------------------------------
+echo "1: node 3 sends node 1 a bundle while that acquisition waits..."
+(cd node1 && exec bpcounter ipn:1.2 1 > counter.out 2>&1) &
+CP=$!
+sleep 1
+(cd node3 && bpsource ipn:1.2 "while waiting" >/dev/null 2>&1)
+i=0
+until grep -q "bundles received: 1" node1/counter.out \
+        2>/dev/null; do
+    i=$((i + 1))
+    [ "$i" -ge 20 ] && break
+    sleep 0.5
+done
+kill $CP 2>/dev/null
+wait $CP 2>/dev/null
+if grep -q "bundles received: 1" node1/counter.out \
+        2>/dev/null; then
+    pass "node 1 received node 3's bundle."
+else
+    fail "node 1 did not receive node 3's bundle within 10 s."
+    grep "qbcl" node3/ion.log | tail -6 | sed 's/^/      | /'
+fi
+
+# --- 2: node 3 still stops ---------------------------------------------
+echo "2: node 3 stops while the acquisition waits..."
+start=$(date +%s)
+(cd node3 && ionstop >/dev/null 2>&1)
+took=$(($(date +%s) - start))
+if grep -q "qbcla duct has ended\|qbcla has ended" node3/ion.log; then
+    pass "qbcla on node 3 ended (ionstop took ${took} s)."
+else
+    fail "qbcla on node 3 did not end."
+fi
+
+echo "Cleaning up..."
+./cleanup
+rm -rf "$CERTDIR"
+
+exit $FAIL

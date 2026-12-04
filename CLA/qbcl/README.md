@@ -147,6 +147,14 @@ moment it is set up.  The largest bundle accepted (the MRU) defaults to the
 node's reception ZCO budget; a peer that sends more than that on one stream is
 closed with `QBCL_PROTOCOL_ERROR`.  `-M mru[:window]` sets both.
 
+**Delivery.**  The windows of inbound streams are handed to ION by a delivery
+thread, not by the I/O thread that serves every connection: an acquisition
+that waits for ZCO reception space (`bpContinueAcq` is given an attendant, so
+it waits rather than drop the bundle) holds up its own stream only.  A
+stream's flow-control window is its window, extended only by what has been
+delivered, so a peer never has more than one window in flight per stream, and
+ION's congestion reaches it as QUIC backpressure on that stream.
+
 ## Layout
 
 | File | Contents |
@@ -218,3 +226,7 @@ Qubicle is rate, not delivery.
   must log the outage's failed send once, establish no session, name the
   address and both nodes for every dial, and close every session it opened,
   which node 3 must see.
+- `tests/deliver-qbcl` - two nodes; node 3 has 1 MB of inbound heap and 1 MB
+  of inbound file space, and node 1 sends it a 3 MB bundle, so node 3's
+  acquisition waits for space that never frees.  A bundle node 3 then sends
+  node 1 must arrive, and node 3 must still stop when asked to.

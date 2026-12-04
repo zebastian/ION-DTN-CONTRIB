@@ -1,0 +1,10 @@
+# bprc for node N (1 or 3) of the delivery test.  PORTN, PORTP, CERT and
+# KEY are substituted by dotest.
+1
+a scheme ipn 'ipnfw' 'ipnadminep'
+a endpoint ipn:NODE.1 q
+a endpoint ipn:NODE.2 q
+a protocol qbcl
+a induct  qbcl 127.0.0.1:PORTN 'qbcla -c CERT -k KEY -n -M 0 -t 6'
+a outduct qbcl 127.0.0.1:PORTP ''
+s
