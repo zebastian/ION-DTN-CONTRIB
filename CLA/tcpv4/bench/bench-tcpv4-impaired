@@ -53,7 +53,10 @@
 # Tunables (env overridable):
 #   BENCH_DELAYS      one-way delays to sweep, ms   (default "0 5 25 100")
 #   BENCH_JITTER      extra uniform jitter, ms      (default 0)
-#   BENCH_LOSS        packets dropped, percent      (default 0)
+#   BENCH_LOSS        packets dropped, percent      (default 0; netem
+#                     takes fractions such as 0.1, linkimpair whole ones)
+#   BENCH_RATE        link rate, netem only         (default none, e.g. 20mbit)
+#   BENCH_LIMIT       netem queue, packets          (default netem's 1000)
 #   BENCH_MSS         clamp TCP MSS, bytes          (default 0 = off)
 #   BENCH_IMPAIRER    linkimpair | netem            (default linkimpair)
 #   MESSAGE_SIZE      payload, bytes                (default 4096)
@@ -64,6 +67,7 @@
 #   TCPV4_PORT        TCP port for the tcpv4 link   (default 4856)
 #   TCPV3_PORT        TCP port for the tcpcli link  (default 4857)
 #   BENCH_WINDOW      tcpv4cla -W count[:bytes]     (default: the CLA's own)
+#   BENCH_CC          tcpv4cla -G congestion control (default: the OS's)
 #   BENCH_RCVBUF      SO_RCVBUF, bytes              (default 0 = OS default)
 #   BENCH_SNDBUF      SO_SNDBUF, bytes              (default 0 = OS default)
 #   NFQUEUE_NUM       NFQUEUE number to use         (default 17)
@@ -113,6 +117,8 @@ set -u
 BENCH_DELAYS="${BENCH_DELAYS:-0 5 25 100}"
 BENCH_JITTER="${BENCH_JITTER:-0}"
 BENCH_LOSS="${BENCH_LOSS:-0}"
+BENCH_RATE="${BENCH_RATE:-}"
+BENCH_LIMIT="${BENCH_LIMIT:-}"
 BENCH_MSS="${BENCH_MSS:-0}"
 BENCH_IMPAIRER="${BENCH_IMPAIRER:-linkimpair}"
 TC="${TC:-/usr/sbin/tc}"
@@ -130,6 +136,7 @@ BENCH_MODES="${BENCH_MODES:-tls plaintext tcpv3}"
 TCPV4_PORT="${TCPV4_PORT:-4856}"
 TCPV3_PORT="${TCPV3_PORT:-4857}"
 BENCH_WINDOW="${BENCH_WINDOW:-}"
+BENCH_CC="${BENCH_CC:-}"
 BENCH_RCVBUF="${BENCH_RCVBUF:-0}"
 BENCH_SNDBUF="${BENCH_SNDBUF:-0}"
 NFQUEUE_NUM="${NFQUEUE_NUM:-17}"
@@ -146,6 +153,7 @@ STALL_SECS="${STALL_SECS:-30}"
 # against it.
 CLAOPTS=""
 [ -n "$BENCH_WINDOW" ] && CLAOPTS="$CLAOPTS -W $BENCH_WINDOW"
+[ -n "$BENCH_CC" ] && CLAOPTS="$CLAOPTS -G $BENCH_CC"
 [ "$BENCH_RCVBUF" -gt 0 ] && CLAOPTS="$CLAOPTS -r $BENCH_RCVBUF"
 [ "$BENCH_SNDBUF" -gt 0 ] && CLAOPTS="$CLAOPTS -w $BENCH_SNDBUF"
 
@@ -189,6 +197,22 @@ linkimpair | netem) ;;
     exit 1
     ;;
 esac
+
+# netem holds the packets it delays in its queue too, so with a rate and a
+# long delay its default 1000 packets drop on their own: set BENCH_LIMIT
+# above rate x delay in packets.
+if [ "$BENCH_IMPAIRER" = linkimpair ]; then
+    case "$BENCH_LOSS" in
+    *[!0-9]*)
+        echo "ERROR: linkimpair takes BENCH_LOSS in whole percent." >&2
+        exit 1
+        ;;
+    esac
+    if [ -n "$BENCH_RATE" ] || [ -n "$BENCH_LIMIT" ]; then
+        echo "ERROR: BENCH_RATE and BENCH_LIMIT need netem." >&2
+        exit 1
+    fi
+fi
 
 for tool in tcpv4cla tcpcli bpdriver bpcounter openssl ionadmin bpadmin; do
     if ! command -v "$tool" >/dev/null 2>&1; then
@@ -295,7 +319,9 @@ start_impair()
         # bottleneck the way a userspace handler does.
         set -- delay "${delay}ms"
         [ "$BENCH_JITTER" -gt 0 ] && set -- "$@" "${BENCH_JITTER}ms"
-        [ "$BENCH_LOSS" -gt 0 ] && set -- "$@" loss "${BENCH_LOSS}%"
+        [ "$BENCH_LOSS" != 0 ] && set -- "$@" loss "${BENCH_LOSS}%"
+        [ -n "$BENCH_RATE" ] && set -- "$@" rate "$BENCH_RATE"
+        [ -n "$BENCH_LIMIT" ] && set -- "$@" limit "$BENCH_LIMIT"
         if ! $SUDO "$TC" qdisc replace dev lo root netem "$@"; then
             echo "ERROR: could not install netem on lo." >&2
             return 1
@@ -643,7 +669,8 @@ else
 fi
 
 echo "one-way delays [${BENCH_DELAYS}] ms; RTT is about twice that."\
-    "jitter ${BENCH_JITTER} ms, loss ${BENCH_LOSS}%, ${mssnote}"
+    "jitter ${BENCH_JITTER} ms, loss ${BENCH_LOSS}%,"\
+    "rate ${BENCH_RATE:-unlimited}, ${mssnote}"
 
 # During the preflight only the rules need undoing; ION is not running yet,
 # so the full cleanup must not be armed until it is.
@@ -694,7 +721,7 @@ for mode in $BENCH_MODES; do
     for delay in $BENCH_DELAYS; do
         impaired=0
         if [ "$delay" -gt 0 ] || [ "$BENCH_JITTER" -gt 0 ] \
-                || [ "$BENCH_LOSS" -gt 0 ]; then
+                || [ "$BENCH_LOSS" != 0 ] || [ -n "$BENCH_RATE" ]; then
             start_impair "$delay" || exit 1
             impaired=1
         fi

@@ -813,6 +813,47 @@ both bounds in one argument.
 > single `writev` (or a single corked TLS record), and every socket sets
 > `TCP_NODELAY`.
 
+### Congestion control under random loss
+
+On a radio link most loss is noise, not congestion. CUBIC, the usual
+default, backs off on every lost packet; BBR estimates the bottleneck
+bandwidth and the round trip and paces at that rate, so isolated losses
+barely move it. `bench/bench-tcpv4-impaired` with netem (plaintext,
+64 KiB bundles, `-W 1000:16777216`), a 20 Mbit/s link with MTU 1500 and
+loss on every packet in both directions, Mbit/s:
+
+| loss | 40 ms RTT CUBIC | 40 ms RTT BBR | 600 ms RTT CUBIC | 600 ms RTT BBR |
+|-----:|----------------:|--------------:|-----------------:|---------------:|
+| 0    | 17.6 | 18.2 | 11.6 | 13.9 |
+| 0.1% | 12.8 | 18.4 |  6.2 | 10.6 |
+| 1%   |  4.4 | 17.7 | 0.56 |  3.8 |
+| 5%   |  1.5 | 15.2 | 0.25 |  2.4 |
+
+Each run moved a fixed amount (32, 16, 4 and 2 MB as the loss grows) over a
+fresh session, so the 600 ms rows include session set-up and BBR's start-up,
+about seven round trips to find a 1.5 MB bandwidth-delay product: they
+understate what BBR sustains there. CUBIC lands where the steady-state models
+put it (about 3.5 and 0.4 Mbit/s at 1%). BBR paces by itself on any qdisc;
+CUBIC is paced only under `fq`, so on a link with a shallow buffer its bursts
+add losses of their own.
+
+netem needs `CAP_NET_ADMIN` on the device, and on the host's loopback it would
+delay every program on it; a private network namespace needs neither sudo
+nor care, and also allows a real 1500-octet MTU instead of `BENCH_MSS`:
+
+    unshare --user --map-root-user --pid --fork --mount-proc --net --ipc \
+        --mount --propagation private -- sh -c '
+        mount -t tmpfs t /dev/shm && mount -t tmpfs t /tmp &&
+        ip link set lo up mtu 1500 &&
+        BENCH_IMPAIRER=netem BENCH_MODES=plaintext BENCH_DELAYS=300 \
+        BENCH_LOSS=1 BENCH_RATE=20mbit BENCH_LIMIT=10000 BENCH_CC=bbr \
+        MESSAGE_SIZE=65536 TOTALBYTES=4000000 \
+        BENCH_WINDOW=1000:16777216 ./bench-tcpv4-impaired'
+
+`BENCH_LOSS` takes fractions with netem, `BENCH_RATE` caps the link and
+`BENCH_LIMIT` sizes netem's queue, which holds the packets it is delaying
+too: keep it above rate times delay, in packets. `BENCH_CC` passes `-G`.
+
 ### Latency
 
 `bench/bench-tcpv4-latency` measures how long one bundle takes rather than
