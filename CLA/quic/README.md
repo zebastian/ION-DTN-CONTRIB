@@ -608,7 +608,7 @@ packet in both directions, `-W 1000:16777216`, 64 KiB bundles, Mbit/s:
 |-----:|----------------:|--------------:|-----------------:|---------------:|
 | 0 | 18.3 | 17.6 | 12.0 | 11.0 |
 | 1% | 9.7 | 17.6 | 8.1 | 11.0 |
-| 5% | 4.5 | 16.5 | 3.3 | 0.83 |
+| 5% | 4.5 | 16.5 | 3.5 | 7.5 |
 
 Each row moved 16 MB (8 MB at 5%) over a fresh session, so the 600 ms rows
 include the set-up and the start-up, several round trips to find a 1.5 MB
@@ -616,9 +616,19 @@ bandwidth-delay product: they understate what either sustains there. Over
 40 ms BBR shrugs the loss off, as TCP's does in `CLA/tcpv4/README.md`
 ("Congestion control under random loss"), and CUBIC halves at 1%, though
 it keeps more than TCP's CUBIC did (9.7 against 4.4 Mbit/s; why was not
-looked into). At 600 ms
-and 5% ngtcp2's BBR fell to 0.83 Mbit/s, a quarter of CUBIC's, in the one
-run here; TCP's BBR kept 2.4 there. For a long, lossy link, measure both:
+looked into).
+
+At 600 ms and 5% both vary from run to run, so those two cells are
+medians, of 6 runs for CUBIC (1.7 to 6.8 Mbit/s) and of 12 for BBR. Eleven
+of BBR's runs kept 5.9 to 9.3 Mbit/s, twice CUBIC's and three times the
+2.4 TCP's BBR kept there; one fell to 0.83 Mbit/s, about one 64 KiB
+bundle per round trip, as an earlier run had done. Why it falls was not
+looked into. That is ngtcp2 0.12.1, whose `bbr` is BBR v2 as
+draft-cardwell-iccrg-bbr-congestion-control-01 has it. ngtcp2's 1.x
+releases (1.26 the latest looked at) implement the same draft, and its
+main branch has moved on to draft-ietf-ccwg-bbr (BBR v3): whoever ports
+`quiccla` to ngtcp2 1.x, rerun this row a dozen times and see whether
+the fall remains. For a long, lossy link, measure both:
 
     BENCH_IMPAIRER=netem BENCH_CCS="cubic bbr" BENCH_DELAYS=300 \
         BENCH_LOSS=5 BENCH_RATE=20mbit BENCH_LIMIT=10000 \
