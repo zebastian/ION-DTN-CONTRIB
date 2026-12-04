@@ -54,7 +54,10 @@ not speak that format yet.
 
 ## Building
 
-Needs ngtcp2 and GnuTLS:
+Needs ngtcp2 and GnuTLS.  It builds against ngtcp2 0.12, which Ubuntu 24.04
+carries, and is written for the 1.x API as well (Debian 13, Alpine 3.21):
+the calls that 1.0 renamed or changed are chosen by `NGTCP2_VERSION_NUM`.
+Only the 0.12 build has been compiled and tested here.
 
 ```
 ./install-deps.sh              # libngtcp2-dev libngtcp2-crypto-gnutls-dev libgnutls28-dev

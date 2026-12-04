@@ -40,6 +40,44 @@
 #include "qbcludp.h"
 
 /*
+ * ngtcp2 1.0 renamed the connection close error ngtcp2_ccerr, and the
+ * call that reads a connection's now hands back a pointer to the
+ * connection's own.  0.12, which Ubuntu 24.04 still carries, has the old
+ * names; these take either.
+ */
+
+#if NGTCP2_VERSION_NUM >= 0x010000
+typedef ngtcp2_ccerr QbclCcErr;
+#else
+typedef ngtcp2_connection_close_error QbclCcErr;
+#endif
+
+static void qbclCcErrApp(QbclCcErr *ccerr, uint64_t code, const char *reason)
+{
+	const uint8_t *text = (const uint8_t *) reason;
+	size_t	       len = reason ? strlen(reason) : 0;
+
+#if NGTCP2_VERSION_NUM >= 0x010000
+	ngtcp2_ccerr_default(ccerr);
+	ngtcp2_ccerr_set_application_error(ccerr, code, text, len);
+#else
+	ngtcp2_connection_close_error_default(ccerr);
+	ngtcp2_connection_close_error_set_application_error(ccerr, code, text,
+			len);
+#endif
+}
+
+/* The close error of conn, valid while conn is. */
+static void qbclConnCcErr(ngtcp2_conn *conn, QbclCcErr *ccerr)
+{
+#if NGTCP2_VERSION_NUM >= 0x010000
+	*ccerr = *ngtcp2_conn_get_ccerr(conn);
+#else
+	ngtcp2_conn_get_connection_close_error(conn, ccerr);
+#endif
+}
+
+/*
  * One inbound bundle under way, on one unidirectional stream.  Its octets
  * are gathered into buf, a window of the configured size, and handed to
  * the engine's delivery thread each time the window fills and when the
@@ -1324,12 +1362,12 @@ static int writeConn(QbclConn *qc)
 
 static void closeConn(QbclConn *qc, uint64_t code, const char *reason)
 {
-	QbclSession		     *s = qc->owner;
-	uint8_t			      buf[QBCL_MAX_UDP];
-	ngtcp2_path_storage	      ps;
-	ngtcp2_pkt_info		      pi;
-	ngtcp2_connection_close_error ccerr;
-	ngtcp2_ssize		      n;
+	QbclSession	   *s = qc->owner;
+	uint8_t		    buf[QBCL_MAX_UDP];
+	ngtcp2_path_storage ps;
+	ngtcp2_pkt_info	    pi;
+	QbclCcErr	    ccerr;
+	ngtcp2_ssize	    n;
 
 	if (qc->closeSent || qc->conn == NULL)
 	{
@@ -1337,9 +1375,7 @@ static void closeConn(QbclConn *qc, uint64_t code, const char *reason)
 	}
 
 	qc->closeSent = 1;
-	ngtcp2_connection_close_error_default(&ccerr);
-	ngtcp2_connection_close_error_set_application_error(&ccerr, code,
-			(const uint8_t *) reason, reason ? strlen(reason) : 0);
+	qbclCcErrApp(&ccerr, code, reason);
 	ngtcp2_path_storage_init(&ps, (struct sockaddr *) &qc->local,
 			qc->localLen, (struct sockaddr *) &qc->remote,
 			qc->remoteLen, NULL);
@@ -1391,10 +1427,10 @@ static int feedConn(QbclConn *qc, const uint8_t *pkt, size_t pktlen)
 	{
 		/* The peer closed the connection: no failure of ours. */
 
-		ngtcp2_connection_close_error ccerr;
-		char			      note[64];
+		QbclCcErr ccerr;
+		char	  note[64];
 
-		ngtcp2_conn_get_connection_close_error(qc->conn, &ccerr);
+		qbclConnCcErr(qc->conn, &ccerr);
 		isprintf(note, sizeof note, "code %llu%s%.*s",
 				(unsigned long long) ccerr.error_code,
 				ccerr.reasonlen > 0 ? ", " : "",
@@ -1415,10 +1451,10 @@ static int feedConn(QbclConn *qc, const uint8_t *pkt, size_t pktlen)
 		 * interop against a different QUIC/TLS stack.
 		 */
 
-		ngtcp2_connection_close_error ccerr;
-		char			      note[160];
+		QbclCcErr ccerr;
+		char	  note[160];
 
-		ngtcp2_conn_get_connection_close_error(qc->conn, &ccerr);
+		qbclConnCcErr(qc->conn, &ccerr);
 		isprintf(note, sizeof note, "%s (peer close type %d, code %llu)",
 				ngtcp2_strerror(rc), (int) ccerr.type,
 				(unsigned long long) ccerr.error_code);
@@ -2975,6 +3011,9 @@ static QbclConn *acceptConn(QbclSession *s, const uint8_t *pkt, size_t pktlen,
 	settings.cc_algo = ccAlgo(&s->cfg);
 	defaultTransportParams(&s->cfg, &params);
 	params.original_dcid = hd.dcid;
+#if NGTCP2_VERSION_NUM >= 0x010000
+	params.original_dcid_present = 1; /* Since 1.0 a server must say so. */
+#endif
 	setCallbacks(&callbacks, 1);
 
 	ngtcp2_path_storage_init(&ps, (struct sockaddr *) &qc->local,
