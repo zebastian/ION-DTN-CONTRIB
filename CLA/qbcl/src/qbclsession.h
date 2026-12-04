@@ -64,6 +64,13 @@ typedef void (*QbclXmitFn)(Object bundle, int succeeded);
  * outcome of each bundle sent is reported to done.  Returns NULL on
  * failure.
  */
+/*
+ * The ION working memory one connection takes from the moment it is set
+ * up: its own state, its transmit slots and ring, and an acquisition
+ * window for each inbound stream it may have open.
+ */
+uvast qbclConnFootprint(const QbclConfig *cfg);
+
 QbclSession *qbclEngineStart(const QbclConfig *cfg, const QbclRxOps *rx,
 		QbclXmitFn done);
 

@@ -102,6 +102,22 @@ needs.
 
 See `doc/qbcla.pod` (installed as `qbcla(1)`) for all options.
 
+Two of ION's own settings matter, and qbcla warns at start-up when either
+falls short.  ION acquires a received bundle into the SDR heap only while
+it fits `m heapmax` (bpadmin), 560 bytes by default, and spools a larger one
+through a file, one open, write, close and unlink per bundle; set it to at
+least the acquisition window (`-M`, 64 KiB by default):
+
+```
+m heapmax 65536
+```
+
+And every connection takes its windows and ring from ION's working memory
+(`wmSize` in the ionconfig), about 1.3 MB at the defaults, so the `-L`
+connections and the 8 refused past them must fit in it: at the default
+`-L 64`, those 72 take some 95 MB.  Lower `-L`, `-W` or the `-M` window, or
+raise `wmSize`.
+
 ## Design notes
 
 **The certificate names the peer.**  Qubicle sends no node identifier on the
@@ -333,6 +349,9 @@ Unimpaired, the same node carries 431 64 KiB bundles a second.
   100 small ones must all arrive, the large one intact.  Under vgcheck, which
   runs the test without the capabilities netem needs, the phases run
   unimpaired and the time limit is not applied.
+- `tests/startup-qbcl` - one node with 50 MB of working memory: with
+  heapmax at its default and `-L 64`, both start-up warnings must be
+  logged; with `m heapmax 65536` and `-L 4`, neither.
 - `tests/idle-qbcl` - one node and `tests/qbclpeer`: with `-I 3`, a session
   that carries nothing must be closed with `QBCL_NO_ERROR`, reason `idle`;
   a bundle a second for 8 s must all go over the one session the node

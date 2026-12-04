@@ -52,6 +52,11 @@ interface, IPv4 included.  Every connection goes out of the induct's socket,
 so an induct on an IPv4 address dials only IPv4 peers, and one on an IPv6
 address other than C<[::]> only IPv6 peers.
 
+As it starts, B<qbcla> warns when ION's C<m heapmax> is below the acquisition
+window of B<-M>, since ION spools every larger bundle through a file on
+reception, and when the working memory the B<-L> connections and the 8 refused
+past them could take exceeds ION's working memory (C<wmSize>).
+
 As a session ends, qbcla logs what it carried: the bundles sent, failed and
 refused by the peer, and those received and cancelled, with the octets of
 those sent and received.

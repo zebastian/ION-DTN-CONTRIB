@@ -574,6 +574,15 @@ static void *engineDeliver(void *parm)
  * with what is sent either way.
  */
 
+uvast qbclConnFootprint(const QbclConfig *cfg)
+{
+	return (uvast) sizeof(QbclConn) +
+			(uvast) cfg->txWindow *
+			(sizeof(QbclTxSlot) + sizeof(QbclRxStream) +
+					(uvast) cfg->window) +
+			(uvast) cfg->txWindowBytes;
+}
+
 static int allocRx(QbclConn *qc)
 {
 	QbclSession *s = qc->owner;

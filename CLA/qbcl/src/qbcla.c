@@ -659,6 +659,75 @@ static int scanPlans(void)
 	return result;
 }
 
+/*
+ * ION acquires a bundle into the SDR heap only while the whole of it fits
+ * maxAcqInHeap - bpadmin's "m heapmax" - and writes the rest to a file,
+ * one open/write/close/unlink per bundle.  That costs far more than this
+ * convergence layer does, and the default is 560 bytes, so a node that
+ * has not raised it spools very nearly every bundle through the file
+ * system.  The cliff is silent, so say so when it lies below a bundle
+ * that fits one acquisition window (-M), as tcpv4cla does.
+ */
+
+static void checkAcqHeapMax(int window)
+{
+	Sdr	     sdr = getIonsdr();
+	unsigned int maxAcqInHeap;
+	char	     txt[400];
+	OBJ_POINTER(BpDB, bpdb);
+
+	CHKVOID(sdr_begin_xn(sdr));
+	GET_OBJ_POINTER(sdr, BpDB, bpdb, getBpDbObject());
+	maxAcqInHeap = bpdb->maxAcqInHeap;
+	sdr_exit_xn(sdr);
+	if (maxAcqInHeap >= (unsigned int) window)
+	{
+		return;
+	}
+
+	isprintf(txt, sizeof(txt),
+			"[?] qbcla: ION acquires at most %u bytes into the heap, "
+			"below the acquisition window of %d; every larger bundle "
+			"is spooled through a file on reception.  Consider "
+			"'m heapmax %d' in bpadmin.",
+			maxAcqInHeap, window, window);
+	writeMemo(txt);
+}
+
+/*
+ * ION's working memory is one partition shared by every ION task on the
+ * node, and each connection takes its windows and ring from it as it is
+ * set up: the -L sessions, and the few refused past them once their
+ * handshake is done.  A partition too small for them fails only as they
+ * come up, a connection at a time, so compare the two at start-up.
+ */
+
+static void checkWorkingMemory(const QbclConfig *cfg)
+{
+	PsmUsageSummary usage;
+	uvast		perConn = qbclConnFootprint(cfg);
+	uvast		total;
+	char		txt[400];
+
+	total = perConn * (uvast) (cfg->maxSessions + QBCL_BUSY_SLACK);
+	psm_usage(getIonwm(), &usage);
+	if (total <= (uvast) usage.partitionSize)
+	{
+		return;
+	}
+
+	isprintf(txt, sizeof(txt),
+			"[?] qbcla: a connection takes " UVAST_FIELDSPEC
+			" bytes of ION working memory, so the %d that -L %d "
+			"admits could take " UVAST_FIELDSPEC
+			", more than the " UVAST_FIELDSPEC
+			" there is.  Lower -L, -W or the -M "
+			"window, or raise wmSize.",
+			perConn, cfg->maxSessions + QBCL_BUSY_SLACK,
+			cfg->maxSessions, total, (uvast) usage.partitionSize);
+	writeMemo(txt);
+}
+
 #if defined(ION_LWT)
 int qbcla(saddr a1, saddr a2, saddr a3, saddr a4, saddr a5, saddr a6, saddr a7,
 		saddr a8, saddr a9, saddr a10)
@@ -740,6 +809,8 @@ int main(int argc, char *argv[])
 	}
 
 	resolveMru(&cfg);
+	checkAcqHeapMax(cfg.window);
+	checkWorkingMemory(&cfg);
 	rxOps.open = rxOpen;
 	rxOps.append = rxAppend;
 	rxOps.end = rxEnd;

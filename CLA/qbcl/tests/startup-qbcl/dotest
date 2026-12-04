@@ -1,0 +1,137 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 Sebastian Jennen
+#
+# Start-up warning test for the Qubicle CLA (qbcla).
+#
+# One ION node with 50 MB of working memory, started twice:
+#
+#   1. warned    ION's "m heapmax" left at its default, below the 64 KiB
+#                acquisition window, and the default -L 64, whose
+#                connections and the 8 refused past them could take more
+#                working memory than there is: qbcla must say both as it
+#                starts, and still start.
+#   2. quiet     "m heapmax 65536" and -L 4: neither warning.
+#
+# Requires openssl.
+
+# Tear ION down on every exit path, a skip or a failure included.
+trap 'killm f >/dev/null 2>&1' EXIT
+
+QBCL_PORT="${QBCL_PORT:-4682}"
+QBCLDUCT="127.0.0.1:${QBCL_PORT}"
+CONFIGDIR="./config"
+
+echo "########################################"
+echo
+pwd | sed "s/\/.*\///" | xargs echo "NAME: "
+echo
+echo "PURPOSE: Testing the Qubicle CLA's start-up warnings about ION's"
+echo "         heapmax and working memory."
+echo
+echo "########################################"
+
+FAIL=0
+fail() { echo "FAILURE: $1"; FAIL=1; }
+pass() { echo "  PASS: $1"; }
+
+for t in qbcla openssl; do
+    if ! command -v "$t" >/dev/null 2>&1; then
+        echo "SKIP: '$t' not found."
+        exit 2
+    fi
+done
+
+# The induct's command is an SDR string of at most 255 characters, which a
+# deep checkout's absolute paths would overrun; qbcla runs here, so the
+# plain names do.
+CERT="server.pem"
+KEY="server.key"
+
+echo "Killing old ION..."
+./cleanup
+sleep 1
+
+echo "Generating self-signed certificate (Node ID ipn:1.0)..."
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
+    -keyout "$KEY" -out "$CERT" -days 1 -nodes -subj "/CN=localhost" \
+    -addext "subjectAltName=otherName:1.3.6.1.5.5.7.8.11;IA5:ipn:1.0" \
+    >/dev/null 2>&1
+if [ ! -f "$CERT" ] || [ ! -f "$KEY" ]; then
+    echo "SKIP: could not generate a certificate."
+    exit 2
+fi
+
+# start_node <qbcla options> <bpadmin heapmax line>: start ION so.
+start_node()
+{
+    sed -e "s|QBCLDUCT|${QBCLDUCT}|g" -e "s|CERT|${CERT}|g" \
+        -e "s|KEY|${KEY}|g" -e "s|QBCLOPTS|$1|g" -e "s|HEAPMAX|$2|g" \
+        "${CONFIGDIR}/startup.bprc" > "${CONFIGDIR}/startup_runtime.bprc"
+    sed -e "s|QBCLDUCT|${QBCLDUCT}|g" \
+        "${CONFIGDIR}/startup.ipnrc" > "${CONFIGDIR}/startup_runtime.ipnrc"
+    ionadmin "${CONFIGDIR}/startup.ionrc" >/dev/null
+    sleep 1
+    bpadmin "${CONFIGDIR}/startup_runtime.bprc" >/dev/null
+    _sn_i=0
+    until grep -q "qbcla is running" ion.log 2>/dev/null; do
+        _sn_i=$((_sn_i + 1))
+        if [ "$_sn_i" -ge 50 ]; then
+            echo "ERROR: Qubicle CLA daemon did not start."
+            tail -20 ion.log 2>/dev/null
+            exit 1
+        fi
+        sleep 0.2
+    done
+}
+
+# stop_node: stop ION, keeping the certificate for the next start.
+stop_node()
+{
+    ionstop >/dev/null 2>&1
+    pkill -9 -f "qbcla -c" 2>/dev/null
+    killm f >/dev/null 2>&1
+    rm -f ion.log
+    sleep 1
+}
+
+HEAPWARN="ION acquires at most 560 bytes into the heap, below the acquisition window of 65536"
+WMWARN="so the 72 that -L 64 admits could take"
+
+# --- Phase 1: both warnings ---------------------------------------------
+echo "Phase 1: default heapmax and -L..."
+start_node "" "# heapmax left at its default"
+if grep -q "$HEAPWARN" ion.log; then
+    pass "the low heapmax was reported."
+    grep "$HEAPWARN" ion.log | sed 's/^/      | /'
+else
+    fail "the low heapmax was not reported."
+    grep "qbcla" ion.log | sed 's/^/      | /'
+fi
+if grep -q "$WMWARN" ion.log; then
+    pass "the working memory -L could take was reported."
+    grep "$WMWARN" ion.log | sed 's/^/      | /'
+else
+    fail "the working memory -L could take was not reported."
+    grep "qbcla" ion.log | sed 's/^/      | /'
+fi
+stop_node
+
+# --- Phase 2: neither ---------------------------------------------------
+echo "Phase 2: m heapmax 65536 and -L 4..."
+start_node "-L 4" "m heapmax 65536"
+if grep -q "ION acquires at most" ion.log; then
+    fail "a heapmax of 65536 was reported as low."
+else
+    pass "a heapmax of 65536 was not reported."
+fi
+if grep -q "bytes of ION working memory" ion.log; then
+    fail "the working memory of -L 4 was reported as too much."
+else
+    pass "the working memory of -L 4 was not reported."
+fi
+
+echo "Cleaning up..."
+./cleanup
+
+exit $FAIL
