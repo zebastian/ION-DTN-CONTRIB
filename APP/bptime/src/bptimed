@@ -1,0 +1,644 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 Sebastian Jennen
+"""bptimed - contact-triggered time sync for an ION-DTN node.
+
+The only configuration is DTN endpoints:
+
+    bptimed ipn:20.124                 # own client endpoint
+            [--service 123]            # service number neighbors serve on
+
+Every few seconds bptimed asks ION which neighbors the node is in contact
+with (`bptime neighbors`). When a contact to a neighbor opens, it runs one
+session with ipn:<neighbor>.<service> (`bptime probe`). The probe sizes
+itself from the measured round trip, may go on over several contacts with
+the same neighbor (as long as the contact plan between the two stays the
+same), and accepts the session only if every request and reply went over a
+live contact. An accepted session is fitted (estimate() below), and the
+offset goes to chrony's SOCK refclock (default) or steps the clock
+(--direct).
+
+One session per contact pass; a long pass is synced again every --resync
+seconds. A rejected session is retried while the pass lasts (at most 3
+attempts). A neighbor that never answers (it doesn't run `bptime serve`) is
+skipped until its next pass.
+
+Every neighbor that answers is treated as a time authority (no strata yet):
+run `bptime serve` only on nodes whose clock should be trusted.
+
+The estimator, for one accepted session of t1..t4 exchanges with a direct
+neighbor, possibly spread over several contacts:
+
+  1. RTT model     R(t) = (t4-t1) - (t3-t2) against the exchange midpoint.
+                   Candidates: polynomials of degree 1..3 and, for long
+                   sessions, a polynomial plus one sinusoid whose period is
+                   estimated from the data (an orbit, found without an
+                   ephemeris). Chosen by BIC. Replies delayed well above
+                   the model (queuing) are dropped, up to 20 % of the
+                   session.
+  2. leg split     Delta = d_up - d_down = -[rho(T4) - rho(T1)], from the
+                   model: h*P'(t) for the polynomial part, tan(w h)/w*S'(t)
+                   for the sinusoid (exact), h = (R + dwell)/2. The
+                   responder is taken as at rest. Applied only where it is
+                   statistically significant.
+  3. per sample    theta = (t2 - t1) - (R + Delta)/2      (server - client)
+                   tagged at t1 + d_up on the client clock
+  4. offset        theta(t) = a + b*t over the session; residual, frequency
+                   and uncertainty checks. sigma = statistics (+) leg-split
+                   error (+) model spread (how far any other RTT model
+                   within 6 BIC units would move the result).
+
+Frame note: two-way timing observes only relative motion. Treating the
+responder as at rest is one convention; it differs from barycentric (TDB)
+simultaneity by up to ~R*v/c/2 (tens of ms Earth<->Mars, microseconds for
+near-Earth links). frame="none" gives the plain NTP formula for comparison.
+"""
+
+import argparse
+import json
+import math
+import os
+import socket
+import struct
+import subprocess
+import sys
+import time
+
+C = 299792458.0
+SOCK_MAGIC = 0x534F434B
+MAX_TRIES = 3
+MAX_FREQ = 500e-6  # no clock drifts faster: 500 ppm
+
+
+# --------------------------------------------------------------------------
+# small least-squares helpers (no numpy needed on the target)
+
+
+def _solve(A, b):
+    n = len(b)
+    M = [row[:] + [b[i]] for i, row in enumerate(A)]
+    for col in range(n):
+        piv = max(range(col, n), key=lambda r: abs(M[r][col]))
+        if abs(M[piv][col]) < 1e-300:
+            raise ValueError("singular fit")
+        M[col], M[piv] = M[piv], M[col]
+        for r in range(n):
+            if r != col:
+                f = M[r][col] / M[col][col]
+                for k in range(col, n + 1):
+                    M[r][k] -= f * M[col][k]
+    return [M[i][n] / M[i][i] for i in range(n)]
+
+
+class RttModel:
+    """Least-squares model of RTT vs exchange midpoint time:
+         R(t) = sum_k a_k u^k  [+ b cos(w t) + c sin(w t)]
+    R samples rho(t-h) + rho(t+h), a sum; the leg split needs the
+    difference rho(t+h) - rho(t-h), h = (R + dwell)/2:
+         polynomial part:  h * P'(t)                (exact up to quadratic)
+         periodic part:    tan(w h)/w * S'(t)       (exact for a sinusoid)
+    The period, if any, is estimated from the data (no ephemeris)."""
+
+    def __init__(self, xs, ys, deg, omega=None):
+        self.x0 = sum(xs) / len(xs)
+        span = max(xs) - min(xs)
+        self.sc = span / 2 if span > 0 else 1.0
+        self.w = omega
+        self.deg = max(0, deg) if span > 0 else 0
+        rows = [self._basis(x) for x in xs]
+        n = len(rows[0])
+        self.k = n + (1 if omega else 0)  # free parameters
+        self.A = [[sum(r[i] * r[j] for r in rows) for j in range(n)] for i in range(n)]
+        b = [sum(r[i] * y for r, y in zip(rows, ys)) for i in range(n)]
+        self.c = _solve(self.A, b)
+        res = [y - sum(ci * ri for ci, ri in zip(self.c, r)) for r, y in zip(rows, ys)]
+        self.rss = sum(e * e for e in res)
+        self.rms = math.sqrt(self.rss / max(len(xs) - self.k, 1))
+        N = len(xs)
+        self.bic = N * math.log(max(self.rss, 1e-30) / N) + self.k * math.log(N)
+
+    def _basis(self, x):
+        u = (x - self.x0) / self.sc
+        out = [u**k for k in range(self.deg + 1)]
+        if self.w:
+            ph = self.w * (x - self.x0)
+            out += [math.cos(ph), math.sin(ph)]
+        return out
+
+    def _diff_vector(self, x, h):
+        u = (x - self.x0) / self.sc
+        g = [h * k * u ** (k - 1) / self.sc if k else 0.0 for k in range(self.deg + 1)]
+        if self.w:
+            f = math.tan(self.w * h) / self.w
+            ph = self.w * (x - self.x0)
+            g += [-f * self.w * math.sin(ph), f * self.w * math.cos(ph)]
+        return g
+
+    def predict(self, x):
+        return sum(c * b for c, b in zip(self.c, self._basis(x)))
+
+    def rho_diff(self, x, h):
+        return sum(gi * ci for gi, ci in zip(self._diff_vector(x, h), self.c))
+
+    def rho_diff_sigma(self, x, h, sigma_y):
+        g = self._diff_vector(x, h)
+        if not any(g):
+            return 0.0
+        v = _solve(self.A, g)
+        return sigma_y * math.sqrt(max(sum(a * b for a, b in zip(g, v)), 0.0))
+
+    def slope(self, x):
+        return self.rho_diff(x, 1.0)
+
+    @property
+    def name(self):
+        if self.w:
+            return f"poly{self.deg}+sin(P={2 * math.pi / self.w:.0f}s)"
+        return f"poly{self.deg}"
+
+
+def _candidates(tc, R, h_max):
+    """Candidate RTT models: polynomials of degree 1..3 and, when the
+    session is long and dense enough, polynomial (deg 1..2) + one sinusoid
+    whose period is searched over [4 * median spacing, span]. Periods that
+    put w*h near pi/2 (where the sum->difference transfer blows up) are
+    skipped: those components are not observable from two-way timing."""
+    n = len(tc)
+    out = []
+    for deg in (1, 2, 3):
+        if n - (deg + 1) >= 3:
+            out.append(RttModel(tc, R, deg))
+    span = max(tc) - min(tc)
+    if n < 10 or span <= 0:
+        return out
+    gaps = sorted(tc[i + 1] - tc[i] for i in range(n - 1) if tc[i + 1] > tc[i])
+    pmin = max(4 * gaps[len(gaps) // 2], 60.0)
+    pmax = span
+    if pmin >= pmax:
+        return out
+    for deg in (1, 2):
+        if n - (deg + 4) < 3:
+            continue
+        best = None
+        steps = 240
+        for i in range(steps + 1):  # log grid, then refine
+            P = pmin * (pmax / pmin) ** (i / steps)
+            w = 2 * math.pi / P
+            if abs(math.cos(w * h_max)) < 0.3:
+                continue
+            m = RttModel(tc, R, deg, w)
+            if best is None or m.rss < best.rss:
+                best = m
+        if best is None:
+            continue
+        lo, hi = best.w * 0.97, best.w * 1.03
+        for _ in range(30):  # golden-section refine
+            a = hi - (hi - lo) * 0.618
+            b = lo + (hi - lo) * 0.618
+            if RttModel(tc, R, deg, a).rss < RttModel(tc, R, deg, b).rss:
+                hi = b
+            else:
+                lo = a
+        w = (lo + hi) / 2
+        if abs(math.cos(w * h_max)) >= 0.3:
+            out.append(RttModel(tc, R, deg, w))
+    return out
+
+
+class Reject(Exception):
+    pass
+
+
+def _offset_from(rfit, samples, tc, R, w, t21, rel, frame, timestamp_sigma):
+    """Steps 2-4 for one RTT model. Returns (tags, theta, sig_delta, info)."""
+    sig_R = max(rfit.rms, 2 * timestamp_sigma)
+    deltas, sds = [], []
+    for i in range(len(samples)):
+        h = (R[i] + w[i]) / 2
+        deltas.append(-rfit.rho_diff(tc[i], h))
+        sds.append(rfit.rho_diff_sigma(tc[i], h, sig_R))
+    mean_d = sum(deltas) / len(deltas)
+    mean_sd = sum(sds) / len(sds)
+    # Applied only where significant: near Earth the asymmetry is
+    # microseconds and estimating it would only add noise.
+    corrected = frame == "ground" and abs(mean_d) > 2 * mean_sd
+    theta, tags, sig_delta = [], [], []
+    for i, s in enumerate(samples):
+        if corrected:
+            delta, sd = deltas[i], sds[i]
+        else:  # residual bias is bounded by the (insignificant) asymmetry
+            delta, sd = 0.0, (abs(deltas[i]) if frame == "ground" else 0.0)
+        d_up = (R[i] + delta) / 2
+        theta.append(t21[i] - d_up)
+        tags.append(rel(s["t1"]) + d_up)  # epoch of theta, client clock
+        sig_delta.append(sd / 2)
+    return tags, theta, sig_delta, {"corrected": corrected, "mean_delta": mean_d}
+
+
+def _linfit(xs, ys):
+    """y = a + b (x - xbar); returns a, b, xbar, residual sigma, Sxx."""
+    n = len(xs)
+    xbar = sum(xs) / n
+    ybar = sum(ys) / n
+    sxx = sum((x - xbar) ** 2 for x in xs)
+    b = sum((x - xbar) * (y - ybar) for x, y in zip(xs, ys)) / sxx if sxx > 0 else 0.0
+    res = [y - ybar - b * (x - xbar) for x, y in zip(xs, ys)]
+    sres = math.sqrt(sum(r * r for r in res) / max(n - 2, 1))
+    return ybar, b, xbar, sres, sxx
+
+
+def estimate(
+    samples,
+    frame="ground",
+    max_rtt_resid=0.010,
+    max_offset_resid=0.010,
+    max_freq=MAX_FREQ,
+    min_samples=6,
+    max_sigma=0.020,
+    timestamp_sigma=0.0,
+    bic_window=6.0,
+    max_outlier_frac=0.2,
+):
+    """samples: list of dicts with integer-ns t1..t4.
+
+    Returns the offset (true - local, s) at two epochs on the client clock:
+      tag_local / offset / sigma:           centroid of the measurement
+                                            epochs (best constrained)
+      tag_last_local / offset_last / sigma_last: last measurement epoch
+                                            (for long sessions whose centroid
+                                            is too old for chrony)
+    sigma = statistical error (+) leg-split error (+) model spread: the
+    largest offset difference between the chosen RTT model and any other
+    candidate within bic_window of it.
+    Raises Reject if the session does not meet the quality limits."""
+    if frame not in ("ground", "none"):
+        raise ValueError(frame)
+    if len(samples) < min_samples:
+        raise Reject(f"only {len(samples)} samples, need {min_samples}")
+    ref_ns = samples[0]["t1"]
+
+    def rel(ns):  # exact int math, then float
+        return (ns - ref_ns) / 1e9
+
+    tc, R, w, t21 = [], [], [], []
+    for s in samples:
+        tc.append((rel(s["t1"]) + rel(s["t4"])) / 2)
+        R.append(((s["t4"] - s["t1"]) - (s["t3"] - s["t2"])) / 1e9)
+        w.append((s["t3"] - s["t2"]) / 1e9)
+        t21.append((s["t2"] - s["t1"]) / 1e9)
+
+    # Queuing inside a contact can only *add* delay. Samples whose RTT sits
+    # far above the model (robust 5-sigma, at least 3 ms) are dropped from
+    # the fit, up to max_outlier_frac of the session; beyond that the
+    # session is rejected. (Every request still had to be answered inside
+    # the contact: that is enforced by the probe, not relaxed here.)
+    h_max = max((r + d) / 2 for r, d in zip(R, w))
+    cands = _candidates(tc, R, h_max)
+    if not cands:
+        raise Reject("too few samples for any RTT model")
+    cands.sort(key=lambda m: m.bic)
+    res = [y - cands[0].predict(x) for x, y in zip(tc, R)]
+    med = sorted(res)[len(res) // 2]
+    mad = sorted(abs(r - med) for r in res)[len(res) // 2] * 1.4826
+    cut = max(5 * mad, 0.003)
+    bad = [i for i, r in enumerate(res) if r - med > cut]
+    if len(bad) > max_outlier_frac * len(samples):
+        raise Reject(
+            f"{len(bad)} of {len(samples)} replies delayed > "
+            f"{cut * 1e3:.1f} ms (queuing)"
+        )
+    if bad:
+        keep = [i for i in range(len(samples)) if i not in bad]
+        samples = [samples[i] for i in keep]
+        tc, R, w, t21 = ([v[i] for i in keep] for v in (tc, R, w, t21))
+        if len(samples) < min_samples:
+            raise Reject(f"only {len(samples)} samples after dropping delayed ones")
+        cands = _candidates(tc, R, h_max)
+        cands.sort(key=lambda m: m.bic)
+    rfit = cands[0]
+    if rfit.rms > max_rtt_resid:
+        raise Reject(
+            f"RTT fit residual {rfit.rms * 1e3:.2f} ms > "
+            f"{max_rtt_resid * 1e3:.2f} ms (jitter/queuing?)"
+        )
+
+    tags, theta, sig_delta, info = _offset_from(
+        rfit, samples, tc, R, w, t21, rel, frame, timestamp_sigma
+    )
+    a, b, tbar, sres, sxx = _linfit(tags, theta)
+    if sres > max_offset_resid:
+        raise Reject(
+            f"offset fit residual {sres * 1e3:.2f} ms > {max_offset_resid * 1e3:.2f} ms"
+        )
+    n = len(samples)
+    t_last = max(tags)
+
+    # model spread: how much would a comparably plausible RTT model move it?
+    spread = 0.0
+    freq_spread = 0.0
+    if frame == "ground":
+        for m in cands[1:]:
+            if m.bic - rfit.bic > bic_window or m.rms > max_rtt_resid:
+                continue
+            tg, th, _, _ = _offset_from(
+                m, samples, tc, R, w, t21, rel, frame, timestamp_sigma
+            )
+            a2, b2, tb2, _, _ = _linfit(tg, th)
+            spread = max(
+                spread,
+                abs(a2 - a),
+                abs(a2 + b2 * (t_last - tb2) - (a + b * (t_last - tbar))),
+            )
+            freq_spread = max(freq_spread, abs(b2 - b))
+
+    # No clock drifts by max_freq, so a frequency beyond it marks a bad
+    # session - but only if the session determines the frequency that
+    # well. A short one, with ms of timestamp jitter, does not: there the
+    # frequency is beyond the limit only if it is so by more than three
+    # standard errors and the model spread.
+    freq_tol = (3 * sres / math.sqrt(sxx) if sxx > 0 else 0.0) + freq_spread
+    if abs(b) > max_freq + freq_tol:
+        raise Reject(
+            f"frequency error {b * 1e6:.1f} ppm > {max_freq * 1e6:.0f} ppm "
+            f"(+{freq_tol * 1e6:.0f} ppm for its uncertainty)"
+        )
+
+    sys_d = sum(sig_delta) / len(sig_delta)
+    stat_c = sres / math.sqrt(n)
+    stat_l = sres * math.sqrt(1 / n + (t_last - tbar) ** 2 / sxx) if sxx > 0 else stat_c
+    sigma = math.sqrt(stat_c**2 + sys_d**2 + spread**2)
+    sigma_last = math.sqrt(stat_l**2 + sys_d**2 + spread**2)
+    if sigma > max_sigma:
+        raise Reject(
+            f"offset uncertainty {sigma * 1e3:.1f} ms > "
+            f"{max_sigma * 1e3:.1f} ms (session too short?)"
+        )
+    return {
+        "offset": a,
+        "tag_local": ref_ns / 1e9 + tbar,
+        "sigma": sigma,
+        "offset_last": a + b * (t_last - tbar),
+        "tag_last_local": ref_ns / 1e9 + t_last,
+        "sigma_last": sigma_last,
+        "freq": b,
+        "model_spread": spread,
+        "rtt_model": rfit.name,
+        "rtt_resid": rfit.rms,
+        "asymmetry_corrected": info["corrected"],
+        "asymmetry_mean": info["mean_delta"],
+        "offset_resid": sres,
+        "range_rate_mps": 0.5 * rfit.slope(tc[-1]) * C,
+        "rtt_last": R[-1],
+        "n": n,
+        "delayed_dropped": len(bad),
+        "frame": frame,
+        "plain_ntp_offset_mean": sum(x - r / 2 for x, r in zip(t21, R)) / len(R),
+    }
+
+
+# --------------------------------------------------------------------------
+# output: chrony SOCK refclock, or a direct clock step
+
+
+def send_chrony(path, offset, now_local):
+    sec = math.floor(now_local)
+    usec = round((now_local - sec) * 1e6)
+    if usec >= 1000000:
+        sec, usec = sec + 1, usec - 1000000
+    # struct sock_sample { struct timeval tv; double offset; int pulse;
+    #                      int leap; int _pad; int magic; }  (native layout)
+    msg = struct.pack("@lldiiii", sec, usec, offset, 0, 0, 0, SOCK_MAGIC)
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as s:
+        s.sendto(msg, path)
+
+
+def step_clock(offset):
+    now = time.clock_gettime_ns(time.CLOCK_REALTIME)
+    time.clock_settime_ns(time.CLOCK_REALTIME, now + round(offset * 1e9))
+
+
+# --------------------------------------------------------------------------
+# the daemon
+
+
+def log(**kw):
+    kw.setdefault("ts", round(time.time(), 3))
+    print(json.dumps(kw), flush=True)
+
+
+def eid_parts(eid):
+    if not eid.startswith("ipn:") or "." not in eid:
+        raise SystemExit(f"endpoint must be ipn:<node>.<service>, got {eid}")
+    node, svc = eid[4:].split(".", 1)
+    return int(node), int(svc)
+
+
+def neighbors(bptime):
+    p = subprocess.run(
+        [bptime, "neighbors"], capture_output=True, text=True, timeout=30, check=False
+    )
+    if p.returncode != 0:
+        raise RuntimeError(p.stderr.strip()[-300:] or "neighbors failed")
+    return json.loads(p.stdout)
+
+
+def apply(est, delta_utc, args):
+    """Send the session's offset to chrony or the clock. Returns action text.
+    The centroid epoch is best constrained; a long (multi-contact) session's
+    centroid can be older than chrony accepts, so then the last epoch is
+    used (its uncertainty includes the frequency extrapolation)."""
+    now = time.clock_gettime_ns(time.CLOCK_REALTIME) / 1e9
+    epoch, off = est["tag_local"], est["offset"]
+    if now - (epoch + delta_utc) > 0.8 * args.max_sample_age:
+        epoch, off = est["tag_last_local"], est["offset_last"]
+    tag_real = epoch + delta_utc  # ION UTC -> CLOCK_REALTIME
+    age = now - tag_real
+    if args.dry_run:
+        return "none (dry run)", age
+    if args.direct:
+        if args.use_freq:
+            # A short session may report more than any clock drifts.
+            off += max(-MAX_FREQ, min(MAX_FREQ, est["freq"])) * age
+        step_clock(off)
+        return f"stepped CLOCK_REALTIME by {off:+.6f} s", age
+    if age > args.max_sample_age:
+        raise Reject(
+            f"sample age {age:.0f} s > {args.max_sample_age:.0f} s "
+            f"(raise chrony refclock poll)"
+        )
+    send_chrony(args.sock, off, tag_real)
+    return f"sample sent to chrony ({args.sock})", age
+
+
+def session(args, peer_eid):
+    p = subprocess.run(
+        [args.bptime, "probe", args.eid, peer_eid],
+        capture_output=True,
+        text=True,
+        timeout=args.probe_timeout,
+        check=False,
+    )
+    if p.returncode == 1 or not p.stdout.strip():
+        return {"ok": False, "stage": "probe", "error": p.stderr.strip()[-300:]}, None
+    sess = json.loads(p.stdout.strip().splitlines()[-1])
+    out = {
+        "peer": peer_eid,
+        "session": sess["session"],
+        "sent": sess["sent"],
+        "windows": sess.get("windows", 1),
+        "received": sess["received"],
+        "first_rtt": sess["first_rtt"],
+        "stopped_because": sess["stopped_because"],
+    }
+    if not sess["ok"]:
+        out.update(ok=False, stage="contact", reasons=sess["reasons"])
+        return out, sess
+    try:
+        est = estimate(
+            [s for s in sess["samples"] if s["ok"]],
+            min_samples=args.min_samples,
+            max_sigma=args.max_sigma,
+        )
+        action, age = apply(est, sess.get("delta_from_utc", 0), args)
+    except Reject as e:
+        out.update(ok=False, stage="fit", reasons=[str(e)])
+        return out, sess
+    out.update(
+        ok=True,
+        offset=est["offset"],
+        sigma=est["sigma"],
+        freq_ppm=est["freq"] * 1e6,
+        rtt_model=est["rtt_model"],
+        model_spread=est["model_spread"],
+        delayed_dropped=est["delayed_dropped"],
+        asymmetry_corrected=est["asymmetry_corrected"],
+        asymmetry_mean=est["asymmetry_mean"],
+        plain_ntp_offset=est["plain_ntp_offset_mean"],
+        sample_age=age,
+        action=action,
+    )
+    return out, sess
+
+
+def pick(nb, passes, own_node, args):
+    """The neighbor to sync with now, nearest (by plan OWLT) first, or None."""
+    now = nb["now"]
+    for n in sorted(nb["neighbors"], key=lambda n: n["owlt"] or 0):
+        key = (n["node"], n["contact_start"])
+        if n["node"] == own_node or n["in_until"] <= now:
+            continue  # no contact back
+        if n["out_until"] - now < args.min_window:
+            continue
+        st = passes.setdefault(
+            key, {"tries": 0, "last_ok": None, "retry_at": 0, "dead": False}
+        )
+        if st["dead"] or time.time() < st["retry_at"]:
+            continue
+        if st["last_ok"] is not None and time.time() - st["last_ok"] < args.resync:
+            continue
+        if st["last_ok"] is None and st["tries"] >= MAX_TRIES:
+            continue
+        return key, n, st
+    return None
+
+
+def main():
+    ap = argparse.ArgumentParser(
+        description=__doc__.split("\n\n")[0],
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    ap.add_argument("eid", help="own client endpoint, e.g. ipn:20.124")
+    ap.add_argument(
+        "--service",
+        type=int,
+        default=123,
+        help="service number on which neighbors run `bptime serve`",
+    )
+    ap.add_argument("--sock", default="/run/chrony.bptime.sock")
+    ap.add_argument(
+        "--direct",
+        action="store_true",
+        help="step CLOCK_REALTIME instead of feeding chrony",
+    )
+    ap.add_argument(
+        "--use-freq",
+        action="store_true",
+        help="--direct: extrapolate with the session's frequency estimate",
+    )
+    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--once", action="store_true", help="exit after the first session")
+    # Tuning; the defaults are meant to need no change.
+    ap.add_argument(
+        "--bptime",
+        default=os.environ.get("BPTIME", "bptime"),
+        help="the bptime program (default: $BPTIME, else bptime on PATH)",
+    )
+    ap.add_argument("--poll", type=float, default=5.0)
+    ap.add_argument("--resync", type=float, default=6 * 3600)
+    ap.add_argument(
+        "--min-window",
+        type=float,
+        default=3.0,
+        help="don't start a session with less contact left (s)",
+    )
+    ap.add_argument("--min-samples", type=int, default=6)
+    ap.add_argument("--max-sigma", type=float, default=0.020)
+    ap.add_argument(
+        "--max-sample-age",
+        type=float,
+        default=4096,
+        help="must be <= 2^(chrony refclock poll + 1)",
+    )
+    ap.add_argument("--probe-timeout", type=float, default=12 * 3600)
+    args = ap.parse_args()
+    own_node, _ = eid_parts(args.eid)
+
+    # (node, contact_start) -> {"tries", "last_ok", "retry_at", "dead"}
+    passes = {}
+    log(event="start", eid=args.eid, service=args.service)
+    while True:
+        try:
+            nb = neighbors(args.bptime)
+        # A daemon: one failed poll must not end it.
+        except Exception as e:  # noqa: BLE001
+            log(event="error", error=f"neighbors: {e}")
+            time.sleep(args.poll)
+            continue
+        live = {(n["node"], n["contact_start"]) for n in nb["neighbors"]}
+        for key in list(passes):
+            if key not in live:
+                del passes[key]  # pass ended: forget it
+
+        chosen = pick(nb, passes, own_node, args)
+        if chosen is None:
+            time.sleep(args.poll)
+            continue
+
+        _key, n, st = chosen
+        peer = f"ipn:{n['node']}.{args.service}"
+        log(
+            event="session_start",
+            peer=peer,
+            contact_until=n["out_until"],
+            plan_owlt=n["owlt"],
+        )
+        st["tries"] += 1
+        try:
+            res, sess = session(args, peer)
+        # Nor one failed session.
+        except Exception as e:  # noqa: BLE001
+            res, sess = {"ok": False, "stage": "driver", "error": repr(e)}, None
+        log(event="session_end", **res)
+        if res["ok"]:
+            st["last_ok"], st["tries"] = time.time(), 0
+        else:
+            if sess is not None and sess.get("received", 0) == 0:
+                st["dead"] = True  # neighbor doesn't serve time
+            rtt = (sess or {}).get("first_rtt", -1)
+            st["retry_at"] = time.time() + max(60.0, 2 * rtt if rtt > 0 else 0)
+        if args.once:
+            return 0 if res["ok"] else 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,29 @@
+# Generated man pages
+doc/*.1
+
+# Built program, unit tests and corpus replays
+bptime
+bptime_msg_test
+bptime_plan_test
+fuzz_msg_replay
+
+# make fuzz
+fuzz-bin/
+fuzz-corpus/
+fuzz-artifacts/
+fuzz-*.log
+
+tests/*/ion.log
+tests/*/ion_nodes
+tests/*/*.out
+tests/*/*.json
+tests/*/*.pid
+tests/*/plan.ionrc
+tests/*/*/ion.log
+tests/*/*/*.out
+tests/*/*/*.pid
+tests/__pycache__/
+
+# Automake test output (make check)
+*.log
+*.trs

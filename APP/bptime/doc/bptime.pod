@@ -1,0 +1,161 @@
+=head1 NAME
+
+bptime - two-way time transfer between ION-DTN neighbors
+
+=head1 SYNOPSIS
+
+B<bptime serve> I<own endpoint ID>
+
+B<bptime neighbors>
+
+B<bptime probe> I<own endpoint ID> I<peer endpoint ID> [I<options>]
+
+=head1 DESCRIPTION
+
+B<bptime> measures the clock offset between two neighboring nodes the way
+NTP does, with four timestamps per exchange, but carries the exchanges in
+bundles and runs them only over contacts the contact plan has.  It works
+over light times of seconds to tens of minutes.  B<bptimed>(1) runs it when
+a contact opens, fits the result and steers the clock; B<bptime> alone
+does no fitting and sets no clock.
+
+Times are UTC as ION sees it: CLOCK_REALTIME less the node's B<utcdelta>,
+in integer nanoseconds.
+
+=over 4
+
+=item B<serve>
+
+Answers every request that reaches I<own endpoint ID> with the time it
+arrived (t2) and the time the reply leaves (t3), by this node's clock.
+Run it on the nodes whose clock others should follow: every node that
+answers is trusted.  It runs until SIGINT or SIGTERM, or until BP stops,
+and notes start and stop in the ION log.
+
+=item B<neighbors>
+
+Prints, as one line of JSON, the nodes this node has a scheduled contact
+with now: the start of that contact (it names the pass), when the
+contacts to the neighbor and back end, counting back-to-back contacts as
+one, and the one-way light time the plan's ranges give (B<null> if
+none).
+
+=item B<probe>
+
+Runs one session with the direct neighbor I<peer endpoint ID>, which must
+be an B<ipn> endpoint, and prints it as one line of JSON: every exchange
+with its t1 to t4, its round-trip time and the contact it was sent in;
+whether the session was accepted, and if not, why.
+
+=back
+
+A session sizes itself.  One request goes out at once, more at doubling
+gaps until the first reply gives the round-trip time (RTT), then one
+every max(RTT/8, 0.25 s) until the burst spans at least twice the RTT and
+holds at least 16 requests.  A request goes out only while the contact to
+the peer is open and the contact back will be open for the reply, and
+never in the first 2 s of a contact.  If the contact closes first, the
+session pauses and goes on in the next contact with the peer, as long as
+the contacts and ranges between the two nodes are those it started with;
+a session split like this goes on until it has used at least 3 contacts.
+
+A session is rejected if a request goes unanswered or is answered twice,
+if a request left outside the contact to the peer or a reply outside the
+contact back, if a round-trip time differs from what the plan's ranges
+give by more than 3 s, or if the plan between the two nodes changed.
+
+Requests and replies are text, one per bundle, sent at expedited
+priority:
+
+    BPTIME/1 REQ <session> <seq> <t1>
+    BPTIME/1 RSP <session> <seq> <t1> <t2> <t3>
+
+=head1 OPTIONS
+
+The options of B<probe> are tuning knobs for tests; the defaults need no
+change.
+
+=over 4
+
+=item B<--min-interval> I<s>
+
+Shortest time between requests (default 0.25).
+
+=item B<--min-samples> I<n>
+
+Fewest requests in a session (default 16, at most 512).
+
+=item B<--margin> I<s>
+
+How long a contact must stay open after a request or reply (default 1).
+
+=item B<--start-guard> I<s>
+
+Time skipped at the start of each contact (default 2).
+
+=item B<--max-wait> I<s>
+
+How long to wait for the first reply (default twice the plan's one-way
+light time plus 60 s, or an hour without a range).
+
+=item B<--max-gap> I<s>
+
+Longest pause between two contacts of a session (default 7200).
+
+=item B<--max-duration> I<s>
+
+Longest session (default 43200).
+
+=item B<--min-arcs> I<n>
+
+Contacts a split session uses at least (default 3).
+
+=item B<--rtt-tol> I<s>
+
+How far a round trip may be from the plan's ranges (default 3).
+
+=item B<--min-confidence> I<c>
+
+Lowest confidence of a contact the session relies on (default 1).
+
+=item B<--allow-predicted>
+
+Rely on predicted contacts too, not only scheduled ones.
+
+=back
+
+=head1 REQUIREMENTS
+
+Both nodes need the endpoints registered (B<bpadmin>):
+
+    a endpoint ipn:<node>.123 q     the time service, for serve
+    a endpoint ipn:<node>.124 q     the client endpoint, for probe
+
+and contacts and ranges between them in their contact plans.  A contact
+plan with more than 1024 contacts or 1024 ranges between the two nodes is
+refused.
+
+=head1 EXIT STATUS
+
+=over 4
+
+=item B<0>
+
+B<probe>: the session was accepted.  B<serve>, B<neighbors>: done.
+
+=item B<1>
+
+Error: ION could not be reached, an endpoint could not be opened, or an
+option was wrong.
+
+=item B<2>
+
+B<probe>: the session was rejected; the JSON gives the reasons.
+
+=back
+
+=head1 SEE ALSO
+
+bptimed(1), bpadmin(1), ionadmin(1), chronyd(8)
+
+=cut

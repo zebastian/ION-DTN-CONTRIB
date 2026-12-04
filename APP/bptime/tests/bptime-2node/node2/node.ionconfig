@@ -1,0 +1,8 @@
+wmKey 61762
+sdrName bptime2
+wmSize 20000000
+# ION's default SDR configuration: in DRAM (1), reversible (4) and
+# bounded (8), which lets a transaction write only objects it allocated
+# or staged - so that the test catches a write that ION would refuse.
+configFlags 13
+heapWords 400000

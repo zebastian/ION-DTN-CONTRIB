@@ -1,0 +1,99 @@
+=head1 NAME
+
+bptimed - contact-triggered time sync for an ION-DTN node
+
+=head1 SYNOPSIS
+
+B<bptimed> [B<--service> I<n>] [B<--sock> I<path>] [B<--direct>
+[B<--use-freq>]] [B<--dry-run>] [B<--once>] I<own endpoint ID>
+
+=head1 DESCRIPTION
+
+B<bptimed> keeps a node's clock in step with its neighbors' over DTN
+contacts.  Every few seconds it asks B<bptime neighbors> which neighbors
+the node is in contact with.  When a contact to one opens, it runs one
+session with B<ipn:>I<neighbor>B<.>I<service> through B<bptime probe>,
+from I<own endpoint ID>, nearest neighbor (by the plan's light time)
+first.  It fits each accepted session and hands the offset to chrony's
+SOCK refclock, or steps the clock.
+
+The fit models the round-trip time over the session: polynomials and,
+for long sessions, one sinusoid whose period it finds in the data (an
+orbit, with no ephemeris).  From the model it splits each round trip
+into its two legs, which differ when the distance changes, and it
+reports an uncertainty that includes how far any other plausible model
+would move the result.  A session whose uncertainty is above 20 ms is
+rejected, and so is one whose frequency is off by more than 500 ppm,
+more than the session's own frequency uncertainty: no clock drifts that
+fast.
+
+There is one session per contact pass and another every 6 h in a long
+pass.  A rejected session is retried up to three times in the pass; a
+neighbor that never answers is left alone until its next pass.
+
+B<bptimed> logs one line of JSON per event to standard output.
+
+=head1 OPTIONS
+
+=over 4
+
+=item B<--service> I<n>
+
+The service number on which the neighbors run B<bptime serve>
+(default 123).
+
+=item B<--sock> I<path>
+
+chrony's SOCK refclock socket (default F</run/chrony.bptime.sock>).
+
+=item B<--direct>
+
+Step CLOCK_REALTIME instead of feeding chrony.  Needs the privilege to
+set the clock.
+
+=item B<--use-freq>
+
+With B<--direct>: carry the offset forward to now with the session's
+frequency estimate, bounded at 500 ppm.
+
+=item B<--dry-run>
+
+Fit and log, but leave the clock alone.
+
+=item B<--once>
+
+Exit after the first session: 0 if it was accepted, 2 if not.
+
+=back
+
+Tuning, for tests: B<--bptime> I<program> (default B<$BPTIME>, else
+B<bptime> on the B<PATH>), B<--poll> I<s> (5), B<--resync> I<s> (21600),
+B<--min-window> I<s> (3), B<--min-samples> I<n> (6), B<--max-sigma> I<s>
+(0.020), B<--max-sample-age> I<s> (4096), B<--probe-timeout> I<s> (43200).
+
+=head1 CHRONY
+
+    refclock SOCK /run/chrony.bptime.sock refid DTN poll 11 filter 1 stratum 2
+
+B<poll 11> lets chrony take samples up to 4096 s old: a long session
+reports the offset at its last exchange, not its middle, when the middle
+would be older than that.  B<filter 1> makes one sample per poll enough
+on older chrony releases, which wanted several.  B<stratum 2> keeps
+chrony from announcing itself as stratum 1 on time that came from
+another node's clock.
+
+=head1 FILES
+
+=over 4
+
+=item F</run/chrony.bptime.sock>
+
+The SOCK refclock socket chronyd creates.
+
+=back
+
+=head1 SEE ALSO
+
+bptime(1), chronyd(8), chrony.conf(5)
+
+=cut

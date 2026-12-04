@@ -36,6 +36,9 @@ endif
 if ENABLE_APP_BPDEMUX
 SUBDIRS += APP/bpdemux
 endif
+if ENABLE_APP_BPTIME
+SUBDIRS += APP/bptime
+endif
 
 # Vendored ION-DTN private headers and the compatibility shims, shared by all
 # contributions (see include/README).
