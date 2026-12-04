@@ -90,7 +90,8 @@ The target can be any outduct whose daemon drains it with no plan citing
 it: LTP's or UDP's, or a `tcpv4` one, which `tcpv4cla` drains by sending
 each carrier - an anonymous bundle - to the node it is destined for, the
 peer's (`-T tcpv4/peer.example:4556`), or a `quic` one, which `quiccla`
-drains in the same way (`-T quic/peer.example:4560`).
+drains in the same way (`-T quic/peer.example:4560`), or a `qbcl` one,
+which `qbcla` drains in the same way too (`-T qbcl/peer.example:4570`).
 
 On node 20:
 
