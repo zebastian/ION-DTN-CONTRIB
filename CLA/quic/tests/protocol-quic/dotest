@@ -29,6 +29,9 @@
 #      session is closed once both SESS_TERMs are out, and a connection
 #      that failed is closed with a CONNECTION_CLOSE, so that the peer
 #      need not wait out its idle timeout.
+#   7  traffic both ways: the peer's XFER_ACK on our stream, arriving
+#      while one of its own segments is half here, is not taken for part
+#      of that segment.
 #   Each session's counts are checked in the log as it ends (1, 3, 4).
 #   6  -L: a session past the limit is refused with SESS_TERM "Busy", and
 #      no address may hold more than 4 sessions in negotiation.
@@ -510,6 +513,49 @@ phase6()
     stop_node
 }
 
+# --- Phase 7: traffic both ways -----------------------------------------
+# QUIC delivers each stream in order, but streams in any order.  The
+# peer sends the first half of a 100-octet segment on its stream, then
+# acknowledges the bundle quiccla sends it on quiccla's stream, then
+# sends the second half.  Read through one buffer, the acknowledgment
+# lands in the middle of the segment: the bundle quiccla sent is never
+# settled, and what is left of the segment reads as a message of an
+# unknown type.
+phase7()
+{
+    echo
+    echo "Phase 7: answers on our stream amid the peer's segment..."
+    # XFER_SEGMENT, START and END, Transfer ID 0, 100 octets of 100.
+    head=0203000000010000000000000000000000000000000000000064
+    head=${head}000000000000006400
+    half=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+    half=$half$half
+    start_node "-t 10" || { stop_node; exit 1; }
+    peer_run -K 1 127.0.0.1 "$QUIC_PORT" init wait:SESS_INIT:10 \
+        "data:$head$half" wait:XFER_END:10 sleep:500 \
+        "data:$half" wait:XFER_ACK:5 term:0 wait:SESS_TERM:5 &
+    PEER_JOB=$!
+    sleep 3
+    "$BPSENDRELIABLE" ipn:1.1 ipn:2.1 "both ways" 300
+    wait "$PEER_JOB"
+    if peer_saw "RX XFER_ACK stream=4 txid=0 flags=SE len=100"; then
+        pass "the peer's split segment was taken whole."
+    else
+        fail "the peer's split segment was not acknowledged."
+    fi
+    if peer_saw "RX MSG_REJECT"; then
+        fail "the peer's octets were misread as a message of their own."
+    else
+        pass "nothing the peer sent was misread."
+    fi
+    if log_saw "ended: bundles sent 1 "; then
+        pass "the peer's acknowledgment settled the bundle sent."
+    else
+        fail "the peer's acknowledgment did not settle the bundle sent."
+    fi
+    stop_node
+}
+
 # PHASES, when set, names the phases to run, e.g. PHASES="1 3".
 want() { case " ${PHASES:-$1} " in *" $1 "*) return 0 ;; esac; return 1; }
 want 1 && phase1
@@ -518,6 +564,7 @@ want 3 && phase3
 want 4 && phase4
 want 5 && phase5
 want 6 && phase6
+want 7 && phase7
 
 echo
 echo "Cleaning up..."

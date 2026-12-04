@@ -52,7 +52,10 @@ whether `quiccla` accepted it or opened it.
   nothing for twice the idle timeout is ended, and its bundles go back to
   ION. An `XFER_REFUSE` hands the refused bundle back to ION, to be offered
   again, unless its reason is "Completed": the peer has the bundle already,
-  so it counts as sent. Each refusal is logged with its reason.
+  so it counts as sent. Each refusal is logged with its reason. The peer's
+  answers on this node's data streams are read apart from the peer's own
+  transfers on its streams: QUIC orders each stream but not the streams
+  between them, so in one buffer an answer could split a segment.
 - **Pacing:** packets leave at the congestion controller's rate (ngtcp2's
   pacing: BBR sets a rate of its own; CUBIC and Reno set none, so it is the
   window per round trip times 1.25), at most one send quantum (64 KiB for
@@ -245,7 +248,8 @@ bench/bench-quic             throughput benchmark
   `CONNECTION_CLOSE` after both `SESS_TERM`s and on a failed connection;
   `-L 1` refusing a second session with "Busy", and five peers from one
   address getting four sessions in negotiation. Phases 1, 3 and 4 also
-  check each session's counts as it ends.
+  check each session's counts as it ends. Phase 7 has the peer acknowledge
+  a bundle while one of its own segments is half sent.
 - `tests/dissect-quic` — captures a loopback session, decrypts it with the
   `SSLKEYLOGFILE` key log, and checks that the `quiccl-wireshark` dissector
   decodes the QUICCL messages. SKIPs without `tshark`, capture privilege, or

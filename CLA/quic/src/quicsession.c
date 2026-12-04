@@ -53,7 +53,14 @@ typedef struct DgNode
  * Room for the receiver's answers that QUIC has yet to acknowledge: a
  * dozen XFER_ACKs, or two dozen XFER_REFUSEs.
  */
-#define QUIC_REV_BUFSZ 256
+#define QUIC_REV_BUFSZ	256
+
+/*
+ * The peer's answers on this node's own data streams - XFER_ACK (20
+ * octets), XFER_REFUSE (10), MSG_REJECT (3) - are read through a buffer
+ * of their own, a few messages long.
+ */
+#define QUIC_RESP_BUFSZ 64
 
 /*
  * One transfer in a session's transmission window, from the moment a
@@ -133,6 +140,10 @@ typedef struct QuicConn
 	int	       sigRxLen;
 	int	       sigRxCap;
 	uint64_t       sigAcked; /* stream-0 octets the peer has. */
+
+	/* The peer's answers on our data streams, being parsed. */
+	unsigned char respBuf[QUIC_RESP_BUFSZ];
+	int	      respLen;
 
 	/*
 	 * Set once the connection is to be closed: nothing more is read
@@ -1220,23 +1231,28 @@ static void noteRefusal(QuicConn *qc, const QuicXferRefuse *ref)
 }
 
 /*
- * Parse XFER_* messages from the inbound data stream: reassemble and
- * deliver bundles (XFER_SEGMENT), and settle the transfers of the
- * transmission window that an XFER_ACK or XFER_REFUSE reports on.
+ * Parse the XFER_* messages in buf, *len octets read from a data
+ * stream: reassemble and deliver bundles (XFER_SEGMENT), and settle the
+ * transfers of the transmission window that an XFER_ACK or XFER_REFUSE
+ * reports on.  What was parsed is taken out of buf.  own says the
+ * stream is one of this node's, which carries its transfers one way
+ * and the peer's answers to them the other: never a transfer of the
+ * peer's.
  */
 
-static int deliverBundles(QuicConn *qc)
+static int parseDataStream(QuicConn *qc, unsigned char *buf, int *len,
+		int64_t stream, int own)
 {
 	int off = 0;
 
-	while (off < qc->rxLen)
+	while (off < *len)
 	{
-		const uint8_t *p = qc->rxBuf + off;
-		int	       avail = qc->rxLen - off;
+		const uint8_t *p = buf + off;
+		int	       avail = *len - off;
 		int	       type = quicMsgType(p, avail);
 		int	       hdr;
 
-		if (type == QMSG_XFER_SEGMENT)
+		if (type == QMSG_XFER_SEGMENT && !own)
 		{
 			QuicXferSegment seg;
 
@@ -1354,20 +1370,57 @@ static int deliverBundles(QuicConn *qc)
 			 * longer be told apart from it.
 			 */
 
-			rejectMsg(qc, qc->ackStreamId, (uint8_t) type,
+			rejectMsg(qc, stream, (uint8_t) type,
 					type >= QMSG_SESS_INIT && type <= QMSG_MSG_REJECT ?
 							QMSG_REJECT_UNEXPECTED :
 							QMSG_REJECT_UNKNOWN,
 					1);
-			qc->rxLen = 0;
+			*len = 0;
 			return 0;
 		}
 	}
 
 	if (off > 0)
 	{
-		memmove(qc->rxBuf, qc->rxBuf + off, qc->rxLen - off);
-		qc->rxLen -= off;
+		memmove(buf, buf + off, *len - off);
+		*len -= off;
+	}
+
+	return 0;
+}
+
+/*
+ * Read the peer's answers on one of this node's data streams, apart
+ * from its transfers on its own streams: QUIC delivers each stream in
+ * order but the streams in any order, so in one buffer an XFER_ACK could
+ * land in the middle of one of the peer's XFER_SEGMENTs.
+ */
+
+static int recvResponses(QuicConn *qc, int64_t stream, const uint8_t *data,
+		size_t datalen)
+{
+	while (datalen > 0 && !qc->closing)
+	{
+		size_t n = (size_t) (QUIC_RESP_BUFSZ - qc->respLen);
+
+		if (n > datalen)
+		{
+			n = datalen;
+		}
+
+		if (n == 0)
+		{
+			return -1; /* Cannot happen: every answer fits. */
+		}
+
+		memcpy(qc->respBuf + qc->respLen, data, n);
+		qc->respLen += (int) n;
+		data += n;
+		datalen -= n;
+		if (parseDataStream(qc, qc->respBuf, &qc->respLen, stream, 1) < 0)
+		{
+			return -1;
+		}
 	}
 
 	return 0;
@@ -1397,14 +1450,23 @@ static int recvStreamDataCb(ngtcp2_conn *conn, uint32_t flags,
 			return NGTCP2_ERR_CALLBACK_FAILURE;
 		}
 	}
+	else if (datalen > 0 && (stream_id & 1) == (qc->clientRole ? 0 : 1))
+	{
+		/* One of our own data streams: the peer's answers. */
+
+		if (recvResponses(qc, stream_id, data, datalen) < 0)
+		{
+			return NGTCP2_ERR_CALLBACK_FAILURE;
+		}
+	}
 	else if (datalen > 0)
 	{
 		/*
-		 * Any other stream carries bundle data; track the current
-		 * transfer's stream so XFER_ACKs go back on it.  Transfers
-		 * do not interleave - a sender keeps its whole window on
-		 * one stream - so a single reassembly buffer suffices
-		 * across the priority streams.
+		 * One of the peer's data streams carries its bundles;
+		 * track the current transfer's stream so XFER_ACKs go
+		 * back on it.  Transfers do not interleave - a sender
+		 * keeps its whole window on one stream - so a single
+		 * reassembly buffer suffices across the priority streams.
 		 */
 
 		qc->ackStreamId = stream_id;
@@ -1434,7 +1496,7 @@ static int recvStreamDataCb(ngtcp2_conn *conn, uint32_t flags,
 		memcpy(qc->rxBuf + qc->rxLen, data, datalen);
 		qc->rxLen += (int) datalen;
 
-		if (deliverBundles(qc) < 0)
+		if (parseDataStream(qc, qc->rxBuf, &qc->rxLen, stream_id, 0) < 0)
 		{
 			return NGTCP2_ERR_CALLBACK_FAILURE;
 		}
