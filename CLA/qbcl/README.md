@@ -127,6 +127,14 @@ receiver hands a stream's credit back (MAX_STREAMS) as soon as that stream's
 FIN completes its bundle, which is what lets a connection carry more than
 `QBCL_MAX_RX_STREAMS` (16) bundles.
 
+**Outages.**  Dials to a node back off as RFC 9174 4.1 has TCPCLv4 do: each
+failed dial doubles the wait before the next, randomized and at most 60 s, and
+only an established session resets it.  A bundle that finds no session goes
+back to ION, and its outduct's sender waits before taking the next one: 1 s
+after the first failure, a second longer after each further one, at most 5 s.
+It logs the first failure of an outage only.  A session the peer opens carries
+bundles as soon as it is up.
+
 **Bundle size.**  Bundles up to 256 KB are handled (`QBCLA_BUFSZ`).  A peer
 that sends more than that on one stream is closed with `QBCL_PROTOCOL_ERROR`.
 
@@ -193,3 +201,7 @@ Qubicle is rate, not delivery.
   bulk traffic to node 1 keeps the I/O thread busy, and stopping `qbcla`
   in the middle of a dial must end it within 4 s (`bpStop` kills a
   convergence layer that has not ended 5 s after it was asked to).
+- `tests/wrongnode-qbcl` - two nodes: node 1's plan routes node 2 to the
+  address where node 3 answers, with a certificate naming node 3.  Node 1
+  sends a bundle a second for 28 s; its dials there must back off (at most
+  six), and it must log the outage's failed send once.

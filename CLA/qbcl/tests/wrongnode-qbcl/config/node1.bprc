@@ -1,0 +1,10 @@
+# bprc for node 1, the sender.  Its qbcl outduct is the address that its
+# plan for node 2 names, where node 3 answers.  PORT1, PORT3, CERT, KEY
+# and VERIFY are substituted by dotest.
+1
+a scheme ipn 'ipnfw' 'ipnadminep'
+a endpoint ipn:1.1 q
+a protocol qbcl
+a induct  qbcl 127.0.0.1:PORT1 'qbcla -c CERT -k KEY VERIFY -t 6'
+a outduct qbcl 127.0.0.1:PORT3 ''
+s

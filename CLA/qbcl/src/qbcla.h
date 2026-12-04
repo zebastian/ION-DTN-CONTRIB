@@ -30,6 +30,18 @@ extern "C" {
 #define QBCLA_BUFSZ	      (256 * 1024) /* Max bundle handled. */
 #define QBCL_DEFAULT_IDLE_SEC 30
 
+/*
+ * Each failed dial to a node doubles the wait before the next one, up to
+ * this cap (seconds), as RFC 9174 4.1 has TCPCLv4 do.
+ */
+#define QBCL_MAX_RECONNECT    60
+
+/*
+ * The longest a sender waits before taking a bundle again after one found
+ * no session (seconds).
+ */
+#define QBCL_RETRY_MAX_SEC    5
+
 /* Qubicle application error codes, for QUIC CONNECTION_CLOSE. */
 #define QBCL_NO_ERROR	      0x00
 #define QBCL_PROTOCOL_ERROR   0x01

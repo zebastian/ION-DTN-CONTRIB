@@ -191,6 +191,24 @@ static int acquireBundle(void *user, unsigned char *bundle, int len)
  * the outduct's endpoint (opening one on demand).
  */
 
+/*
+ * Wait seconds before the next bundle, or less if the outduct is stopped
+ * meanwhile: a stop joins the sender, and bpStop kills a convergence
+ * layer that has not ended 5 s after it was asked to.
+ */
+
+static void pauseSender(QbclNeighbor *nb, int seconds)
+{
+	int tenths;
+
+	for (tenths = 10 * seconds;
+			tenths > 0 && !sm_SemEnded(nb->vduct->semaphore);
+			tenths--)
+	{
+		microsnooze(100000);
+	}
+}
+
 static void *senderThread(void *parm)
 {
 	QbclNeighbor   *nb = parm;
@@ -201,6 +219,7 @@ static void *senderThread(void *parm)
 	unsigned int	bundleLength;
 	ZcoReader	reader;
 	int		bytesToSend;
+	int		refusals = 0;
 
 	buffer = MTAKE(QBCLA_BUFSZ);
 	if (buffer == NULL)
@@ -267,14 +286,38 @@ static void *senderThread(void *parm)
 		if (qbclEngineSendTo(Engine, nb->nodeNbr, nb->host, nb->port,
 				    buffer, bytesToSend) < 0)
 		{
-			writeMemo("[?] qbcla: send failed; will retry.");
+			/*
+			 * No session took the bundle, so it goes back to
+			 * BP, which offers it again at once.  What stopped
+			 * it - a peer that cannot be reached, a dial
+			 * backoff with seconds to run - has not gone away
+			 * a microsecond later, and without a pause here
+			 * the two of us spin: dequeue, fail, requeue,
+			 * dequeue.  So wait, a little longer after each
+			 * successive failure, and say so once rather than
+			 * each time round the loop.
+			 */
+
+			if (refusals == 0)
+			{
+				writeMemoNote("[?] qbcla: send failed, will retry",
+						nb->outductName);
+			}
+
 			if (bpHandleXmitFailure(bundleZco) < 0)
 			{
 				break;
 			}
 
+			refusals++;
+			pauseSender(nb,
+					refusals < QBCL_RETRY_MAX_SEC ?
+							refusals :
+							QBCL_RETRY_MAX_SEC);
 			continue;
 		}
+
+		refusals = 0;
 
 		if (bpHandleXmitSuccess(bundleZco) < 0)
 		{

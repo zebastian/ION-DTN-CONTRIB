@@ -113,6 +113,23 @@ typedef struct QbclConn
 	QbclRxStream *rxStreams;
 } QbclConn;
 
+/*
+ * The reconnection backoff of one node.  Without it every bundle offered
+ * for a node that cannot be reached dials afresh.  As RFC 9174 4.1 has
+ * TCPCLv4 do, each failed dial doubles the wait before the next, up to
+ * QBCL_MAX_RECONNECT, and only an established session resets it.
+ * Sessions the peer opens are not held back: they carry bundles as soon
+ * as they are up.
+ */
+
+typedef struct QbclDial
+{
+	struct QbclDial *next;
+	uvast		 nodeNbr;
+	int		 interval;  /* Current backoff, seconds. */
+	time_t		 notBefore; /* No dial before (monotonic s). */
+} QbclDial;
+
 struct QbclSession
 {
 	int	      fd;
@@ -136,6 +153,8 @@ struct QbclSession
 	int		wakePipe[2];
 
 	QbclConn    *conns;
+	QbclDial    *dials;	/* Per node, under the mutex. */
+	unsigned int randState; /* Backoff randomization (4.1). */
 	QbclBundleCb cb;
 	void	    *cbUser;
 };
@@ -953,6 +972,7 @@ QbclSession *qbclEngineStart(const QbclConfig *cfg, QbclBundleCb cb, void *user)
 	s->wakePipe[0] = s->wakePipe[1] = -1;
 	pthread_mutex_init(&s->mutex, NULL);
 	pthread_cond_init(&s->cond, NULL);
+	s->randState = (unsigned int) (getpid() ^ (int) time(NULL));
 
 	/*
 	 * Two credential sets: one for connections this node accepts (TLS
@@ -1509,6 +1529,100 @@ static int doSend(QbclSession *s, QbclConn *qc, const unsigned char *bundle,
 	return qc->failed ? -1 : 0;
 }
 
+/* Reconnection backoff */
+
+static time_t monotonicSec(void)
+{
+	struct timespec ts;
+
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return ts.tv_sec;
+}
+
+/* The backoff of a node, made on first use.  Called with s->mutex held. */
+
+static QbclDial *findDial(QbclSession *s, uvast nodeNbr)
+{
+	QbclDial *dial;
+
+	for (dial = s->dials; dial != NULL; dial = dial->next)
+	{
+		if (dial->nodeNbr == nodeNbr)
+		{
+			return dial;
+		}
+	}
+
+	dial = MTAKE(sizeof(QbclDial));
+	if (dial == NULL)
+	{
+		return NULL;
+	}
+
+	memset(dial, 0, sizeof(*dial));
+	dial->nodeNbr = nodeNbr;
+	dial->interval = 1;
+	dial->next = s->dials;
+	s->dials = dial;
+	return dial;
+}
+
+/*
+ * Whether a dial to the node may start now.  A node whose backoff found
+ * no memory is dialled as if it had none.
+ */
+
+static int mayDial(QbclSession *s, uvast nodeNbr)
+{
+	QbclDial *dial;
+	int	  allowed;
+
+	pthread_mutex_lock(&s->mutex);
+	dial = findDial(s, nodeNbr);
+	allowed = (dial == NULL || monotonicSec() >= dial->notBefore);
+	pthread_mutex_unlock(&s->mutex);
+	return allowed;
+}
+
+/*
+ * Record how a dial to the node ended.  A failure sets the wait before
+ * the next dial and doubles the interval for the one after that.  The
+ * wait is drawn from the upper half of the interval rather than being the
+ * interval itself: 4.1 asks for randomization, so that nodes cut off
+ * together do not come back in lockstep and collide again.
+ */
+
+static void noteDial(QbclSession *s, uvast nodeNbr, int established)
+{
+	QbclDial *dial;
+	int	  half;
+
+	pthread_mutex_lock(&s->mutex);
+	dial = findDial(s, nodeNbr);
+	if (dial != NULL)
+	{
+		if (established)
+		{
+			dial->interval = 1;
+			dial->notBefore = 0;
+		}
+		else
+		{
+			half = dial->interval / 2;
+			dial->notBefore = monotonicSec() + dial->interval - half +
+					(int) (rand_r(&s->randState) %
+							(unsigned) (half + 1));
+			dial->interval <<= 1;
+			if (dial->interval > QBCL_MAX_RECONNECT)
+			{
+				dial->interval = QBCL_MAX_RECONNECT;
+			}
+		}
+	}
+
+	pthread_mutex_unlock(&s->mutex);
+}
+
 int qbclEngineSendTo(QbclSession *s, uvast nodeNbr, const char *host, int port,
 		const unsigned char *bundle, int len)
 {
@@ -1516,6 +1630,7 @@ int qbclEngineSendTo(QbclSession *s, uvast nodeNbr, const char *host, int port,
 	int	  exists;
 	int	  dialed = 0;
 	int	  waited = 0;
+	int	  established;
 	int	  rc;
 
 	for (;;)
@@ -1546,10 +1661,25 @@ int qbclEngineSendTo(QbclSession *s, uvast nodeNbr, const char *host, int port,
 			continue;
 		}
 
-		/* No session to this peer: open one (once). */
+		/*
+		 * No session to this peer: open one (once), unless a dial
+		 * to it failed too recently.
+		 */
 
-		if (dialed || sendersReleased(s) ||
-				qbclEngineConnect(s, nodeNbr, host, port) < 0)
+		if (dialed || sendersReleased(s) || !mayDial(s, nodeNbr))
+		{
+			return -1;
+		}
+
+		established = (qbclEngineConnect(s, nodeNbr, host, port) == 0);
+		if (!sendersReleased(s))
+		{
+			/* A dial a stop cut short says nothing of the peer. */
+
+			noteDial(s, nodeNbr, established);
+		}
+
+		if (!established)
 		{
 			return -1;
 		}
@@ -1582,6 +1712,8 @@ void qbclEngineStop(QbclSession *s)
 {
 	QbclConn *qc;
 	QbclConn *next;
+	QbclDial *dial;
+	QbclDial *nextDial;
 
 	if (s == NULL)
 	{
@@ -1607,6 +1739,12 @@ void qbclEngineStop(QbclSession *s)
 	{
 		next = qc->next;
 		freeConn(qc);
+	}
+
+	for (dial = s->dials; dial != NULL; dial = nextDial)
+	{
+		nextDial = dial->next;
+		MRELEASE(dial);
 	}
 
 	if (s->fd >= 0)

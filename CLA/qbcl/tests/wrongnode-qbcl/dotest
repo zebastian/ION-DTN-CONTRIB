@@ -1,0 +1,174 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 Sebastian Jennen
+#
+# Wrong-node test for the Qubicle CLA (qbcla).
+#
+# Node 1's egress plan routes node 2 to an address where node 3 answers,
+# with a certificate that names node 3.  Node 1 verifies that
+# certificate, so no session to node 2 can be had there, and node 1
+# must back off redialling it: each failed dial doubles the wait before
+# the next, and the sender pauses after each bundle that found no
+# session rather than spin on it.
+#
+# Node 1 sends a bundle a second for SEND_SECS seconds.  With the
+# backoff, a dial can come no sooner than 0, 1, 2, 4, 8, 16 and 32 s
+# after the first, so at most six fit in 28 s; without it, the sender's
+# own pause after a failure (1 s, then 2, 3, 4 and 5 s) lets eight in,
+# and with neither every bundle redials as soon as BP offers it again.
+#
+# Requires openssl plus the standard bp test tools.
+#
+
+# Tear ION down on every exit path, a skip or a failure included.
+trap 'killm f >/dev/null 2>&1' EXIT
+
+HERE=$PWD
+export ION_NODE_LIST_DIR="$HERE"
+
+PORT1="${QBCL_PORT:-4674}"	   # node 1's induct
+PORT3="${QBCL_PEER_PORT:-4675}"   # node 3's induct, node 1's plan for node 2
+SEND_SECS=28
+MAX_DIALS=6
+CONFIGDIR="./config"
+
+# Short path: ION caps an induct command at 255 characters.
+CERTDIR="${TMPDIR:-/tmp}/qbcla-wrongnode"
+
+echo "########################################"
+echo
+pwd | sed "s/\/.*\///" | xargs echo "NAME: "
+echo
+echo "PURPOSE: Testing that qbcla backs off redialling an address where"
+echo "         the node its plan names cannot be reached."
+echo
+echo "########################################"
+
+FAIL=0
+fail() { echo "FAILURE: $1"; FAIL=1; }
+pass() { echo "  PASS: $1"; }
+
+for t in qbcla openssl ionadmin bpadmin ipnadmin ionstop killm bpsource; do
+    if ! command -v "$t" >/dev/null 2>&1; then
+        echo "SKIP: '$t' not found."
+        exit 2
+    fi
+done
+
+echo "Killing old ION..."
+./cleanup
+sleep 1
+
+rm -rf "$CERTDIR"
+mkdir -p "$CERTDIR" || { echo "SKIP: cannot create $CERTDIR."; exit 2; }
+
+# A certificate per node, each naming its node and 127.0.0.1.
+echo "Generating self-signed certificates for nodes 1 and 3..."
+for n in 1 3; do
+    SAN="IP:127.0.0.1,otherName:1.3.6.1.5.5.7.8.11;IA5:ipn:$n.0"
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
+        -keyout "$CERTDIR/k$n.pem" -out "$CERTDIR/c$n.pem" -days 1 -nodes \
+        -subj "/CN=127.0.0.1" -addext "subjectAltName=$SAN" >/dev/null 2>&1
+    if [ ! -f "$CERTDIR/c$n.pem" ] || [ ! -f "$CERTDIR/k$n.pem" ]; then
+        echo "SKIP: could not generate a certificate."
+        exit 2
+    fi
+done
+
+# subst <template> <node> <verify>: a config template with this run's
+# values; <verify> is node 1's peer verification option.
+subst()
+{
+    sed -e "s|NODE|$2|g" -e "s|PORT1|${PORT1}|g" -e "s|PORT3|${PORT3}|g" \
+        -e "s|CERT|${CERTDIR}/c$2.pem|g" -e "s|KEY|${CERTDIR}/k$2.pem|g" \
+        -e "s|VERIFY|$3|g" "$1"
+}
+
+start_node()
+{
+    (
+        cd "node$1" || exit 1
+        ionadmin node.ionrc >/dev/null
+        ionadmin ../config/global.ionrc >/dev/null
+        bpadmin node.bprc >/dev/null
+        [ -f node.ipnrc ] && ipnadmin node.ipnrc >/dev/null
+    )
+}
+
+# await_node <n>: until node n's forwarder and Qubicle daemon are running.
+await_node()
+{
+    _an_i=0
+    while [ "$_an_i" -lt 50 ]; do
+        _an_i=$((_an_i + 1))
+        if grep -q "ipnfw is running" "node$1/ion.log" 2>/dev/null &&
+                grep -q "qbcla is running" "node$1/ion.log"; then
+            return 0
+        fi
+
+        sleep 0.2
+    done
+
+    return 1
+}
+
+# scenario <name> <verify>: one run of both nodes, node 1 started with
+# <verify> as its peer verification option.
+scenario()
+{
+    echo "--- $1: node 1 runs qbcla with '$2' ---"
+    for n in 1 3; do
+        mkdir -p "node$n"
+        subst "${CONFIGDIR}/node.ionconfig" $n "$2" > "node$n/node.ionconfig"
+        subst "${CONFIGDIR}/node.ionrc" $n "$2" > "node$n/node.ionrc"
+        subst "${CONFIGDIR}/node$n.bprc" $n "$2" > "node$n/node.bprc"
+    done
+    subst "${CONFIGDIR}/node1.ipnrc" 1 "$2" > node1/node.ipnrc
+
+    echo "Starting node 3, then node 1..."
+    for n in 3 1; do
+        start_node $n
+        if ! await_node $n; then
+            echo "ERROR: node $n did not start."
+            tail -20 "node$n/ion.log" 2>/dev/null
+            ./cleanup
+            exit 1
+        fi
+    done
+
+    echo "Node 1 sends a bundle a second to ipn:2.1 for ${SEND_SECS} s..."
+    end=$(($(date +%s) + SEND_SECS))
+    i=0
+    while [ "$(date +%s)" -lt "$end" ]; do
+        i=$((i + 1))
+        (cd node1 && bpsource ipn:2.1 "wrong node $i" -t600 >/dev/null 2>&1)
+        sleep 1
+    done
+
+    dials=$(grep -c "qbcl: peer is 'ipn:3.0'" node1/ion.log)
+    failed=$(grep -c "qbcla: send failed" node1/ion.log)
+
+    echo "1: dials to the wrong node are backed off..."
+    if [ "$dials" -ge 1 ] && [ "$dials" -le "$MAX_DIALS" ]; then
+        pass "$dials dials in ${SEND_SECS} s (at most ${MAX_DIALS})."
+    else
+        fail "$dials dials in ${SEND_SECS} s; backed off, at most ${MAX_DIALS}."
+    fi
+
+    echo "2: the sender pauses, and says so once..."
+    if [ "$failed" -eq 1 ]; then
+        pass "node 1 logged one failed send for the outage."
+    else
+        fail "node 1 logged $failed failed sends; one was wanted."
+    fi
+
+    ./cleanup
+}
+
+scenario verify "-C ${CERTDIR}/c3.pem"
+
+echo "Cleaning up..."
+./cleanup
+rm -rf "$CERTDIR"
+
+exit $FAIL
