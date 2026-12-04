@@ -8,6 +8,8 @@ not much else: they cannot send a MSG_REJECT, refuse a transfer, stall
 half way through negotiation or leave a connection unanswered.  Those are
 the paths this speaks directly, over a plaintext session (tcpv4cla -T
 none), so that the behaviour of each can be asserted rather than read.
+It also takes the passive side (serve), as a peer named as no ION node
+names itself - with a dtn node ID - for tcpv4cla to dial.
 
 Each subcommand prints "RESULT: <key>=<value>" lines for the test script
 to check, and exits non-zero when the exchange itself went wrong.
@@ -257,6 +259,56 @@ class Peer:
             self.sock.close()
         except OSError:
             pass
+
+
+class PassivePeer(Peer):
+    """One TCPCL session, from the passive (listening) side."""
+
+    def __init__(self, sock, node_id):
+        self.sock = sock
+        self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        self.node_id = node_id
+        self.keepalive = 0
+        self.segment_mru = 65536
+        self.transfer_mru = 1048576
+        self.buffered = b""
+
+    def establish(self):
+        """RFC 9174 4.1 and 4.6: the active entity sends its contact
+        header first, and its SESS_INIT.  Returns its node ID."""
+        header = self.recv(6)
+        if header[:4] != MAGIC:
+            raise Fault(f"bad contact header magic: {header[:4]!r}")
+        if header[4] != VERSION:
+            raise Fault(f"peer speaks TCPCL version {header[4]}")
+        self.send(MAGIC + bytes([VERSION, 0x00]))
+        theirs = self.read_sess_init()
+        self.send_sess_init()
+        return theirs
+
+    def receive_transfer(self, timeout):
+        """Take one whole transfer, acknowledging each segment as RFC
+        9174 5.2.3 has a receiver do.  Returns its data, or None if no
+        transfer began within timeout seconds."""
+        first = self.await_transfer(timeout=timeout)
+        if first is None:
+            return None
+        transfer_id, flags, data = first
+        self.send_xfer_ack(flags, transfer_id, len(data))
+        while not flags & FLAG_END:
+            msg = self.recv_type()
+            if msg == KEEPALIVE:
+                continue
+            if msg != XFER_SEGMENT:
+                raise Fault(
+                    f"got {TYPE_NAMES.get(msg, msg)} part way through a transfer"
+                )
+            flags, segment_id, segment = self.read_segment()
+            if segment_id != transfer_id:
+                raise Fault(f"transfer {segment_id} began inside {transfer_id}")
+            data += segment
+            self.send_xfer_ack(flags, transfer_id, len(data))
+        return data
 
 
 # --- subcommands ---------------------------------------------------------
@@ -689,6 +741,68 @@ def cmd_listen(port, seconds):
     return 0
 
 
+def cmd_serve(port, node_id, seconds, expect=None):
+    """The passive end of the sessions tcpv4cla dials, naming this peer
+    node_id, until one carries a transfer or seconds have passed.
+
+    RFC 9174 4.6 has a session the node dialled be for the node it
+    dialled, so one it ends before any transfer was dialled for some
+    other node; those are counted.  expect, if given, is text the
+    transfer has to hold, a part of the bundle it should be."""
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    listener.bind(("127.0.0.1", port))
+    listener.listen(16)
+    listener.settimeout(1)
+
+    deadline = time.time() + seconds
+    ended = 0
+    data = None
+    peer = None
+    while data is None and time.time() < deadline:
+        try:
+            sock, _ = listener.accept()
+        except socket.timeout:  # noqa: UP041
+            continue
+        peer = PassivePeer(sock, node_id)
+        try:
+            peer.establish()
+            data = peer.receive_transfer(max(1, deadline - time.time()))
+        except Fault as fault:
+            ended += 1
+            result("ended", fault)
+        if data is None:
+            peer.close()
+
+    listener.close()
+    result("ended_sessions", ended)
+    result("transfer", "no" if data is None else "yes")
+    if data is None:
+        return 0
+    if expect is not None:
+        result("carries", "yes" if expect.encode() in data else "no")
+
+    # End the session as a working peer would, taking whatever was
+    # already on its way.
+    peer.send_sess_term()
+    taken = {}
+    stop = time.time() + 5
+    while time.time() < stop:
+        msg = peer.recv_type(timeout=1)
+        if msg is None or msg == KEEPALIVE:
+            continue
+        if msg == XFER_SEGMENT:
+            flags, transfer_id, segment = peer.read_segment()
+            taken[transfer_id] = taken.get(transfer_id, 0) + len(segment)
+            peer.send_xfer_ack(flags, transfer_id, taken[transfer_id])
+            continue
+        if msg == SESS_TERM:
+            peer.recv(2)
+        break
+    peer.close()
+    return 0
+
+
 def main(argv):
     if len(argv) < 2:
         print(__doc__)
@@ -714,6 +828,8 @@ def main(argv):
             return cmd_empty(argv[2], int(argv[3]))
         if command == "listen":
             return cmd_listen(int(argv[2]), int(argv[3]))
+        if command == "serve":
+            return cmd_serve(int(argv[2]), argv[3], int(argv[4]), *argv[5:6])
         if command == "oversize":
             return cmd_oversize(argv[2], int(argv[3]), argv[4], int(argv[5]))
         if command == "cutshort":

@@ -8,6 +8,7 @@
 
 #include "tcpv4nodeid.h"
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 #include <strings.h>
 
@@ -120,6 +121,71 @@ int tcpv4NodeIdIpn(const char *nodeId, uint64_t *allocator, uint64_t *node)
 int tcpv4NodeIdIsSet(const char *nodeId)
 {
 	return nodeId != NULL && nodeId[0] != '\0';
+}
+
+int tcpv4NodeIdOfEid(const char *eid, char *nodeId, size_t size)
+{
+	uint64_t allocator;
+	uint64_t node;
+	size_t	 nameLen;
+	int	 n;
+
+	if (nodeId == NULL || size == 0)
+	{
+		return -1;
+	}
+
+	nodeId[0] = '\0';
+	if (!tcpv4NodeIdIsSet(eid))
+	{
+		return -1;
+	}
+
+	if (tcpv4NodeIdIpn(eid, &allocator, &node))
+	{
+		if (allocator == 0)
+		{
+			n = snprintf(nodeId, size, "ipn:%llu.0",
+					(unsigned long long) node);
+		}
+		else
+		{
+			n = snprintf(nodeId, size, "ipn:%llu.%llu.0",
+					(unsigned long long) allocator,
+					(unsigned long long) node);
+		}
+	}
+	else if (strncasecmp(eid, "ipn:", 4) == 0)
+	{
+		return -1; /* Not a well-formed ipn EID. */
+	}
+	else if (strncmp(eid, "dtn:", 4) == 0)
+	{
+		if (strncmp(eid + 4, "//", 2) != 0)
+		{
+			return -1; /* dtn:none, or no node name. */
+		}
+
+		nameLen = strcspn(eid + 6, "/");
+		if (nameLen == 0 || nameLen >= size)
+		{
+			return -1;
+		}
+
+		n = snprintf(nodeId, size, "dtn://%.*s/", (int) nameLen, eid + 6);
+	}
+	else
+	{
+		n = snprintf(nodeId, size, "%s", eid);
+	}
+
+	if (n < 0 || (size_t) n >= size)
+	{
+		nodeId[0] = '\0';
+		return -1;
+	}
+
+	return 0;
 }
 
 int tcpv4NodeIdMatches(const char *a, const char *b)

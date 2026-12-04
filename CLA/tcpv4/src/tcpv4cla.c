@@ -497,12 +497,14 @@ static void txDone(void *user, Object bundle, int succeeded)
  * ION can look a bundle up only by its ID, which an anonymous bundle
  * (source dtn:none) doesn't have - zclo sends its carriers that way.
  * Such a bundle goes to the node it is destined for, which for a
- * carrier is the peer's zcl endpoint and so the neighbour; should
- * the node at the duct's address be another, its SESS_INIT won't
- * match and the session is not used.
+ * carrier is the peer's zcl endpoint and so the neighbour: the node
+ * ID of that EID, "ipn:N.0" or "dtn://name/", which is what the peer
+ * names itself in its SESS_INIT.  Should the node at the duct's
+ * address be another, its SESS_INIT won't match and the session is
+ * not used.
  *
- * Fills nodeId, which must hold SDRSTRING_BUFSZ octets; returns 0,
- * or -1 if neither yields a node.
+ * Fills nodeId, which must hold SDRSTRING_BUFSZ octets, or leaves it
+ * empty if the destination names no node.
  */
 
 static void destinationNode(Sdr sdr, Object bundleZco, char *nodeId)
@@ -510,8 +512,6 @@ static void destinationNode(Sdr sdr, Object bundleZco, char *nodeId)
 	unsigned char *buffer;
 	Bundle	       image;
 	char	      *dest = NULL;
-	uint64_t       allocator;
-	uint64_t       node;
 
 	buffer = MTAKE(BP_MAX_BLOCK_SIZE);
 	if (buffer == NULL)
@@ -526,29 +526,9 @@ static void destinationNode(Sdr sdr, Object bundleZco, char *nodeId)
 	}
 
 	MRELEASE(buffer);
-	if (dest != NULL && tcpv4NodeIdIpn(dest, &allocator, &node))
-	{
-		if (allocator == 0)
-		{
-			isprintf(nodeId, SDRSTRING_BUFSZ,
-					"ipn:" UVAST_FIELDSPEC ".0",
-					(uvast) node);
-		}
-		else
-		{
-			isprintf(nodeId, SDRSTRING_BUFSZ,
-					"ipn:" UVAST_FIELDSPEC
-					"." UVAST_FIELDSPEC ".0",
-					(uvast) allocator, (uvast) node);
-		}
-	}
-	else if (dest != NULL)
-	{
-		istrcpy(nodeId, dest, SDRSTRING_BUFSZ);
-	}
-
 	if (dest != NULL)
 	{
+		oK(tcpv4NodeIdOfEid(dest, nodeId, SDRSTRING_BUFSZ));
 		MRELEASE(dest);
 	}
 

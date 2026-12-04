@@ -14,7 +14,10 @@
  * Node IDs are EIDs, so comparing them is not quite
  * string comparison: two spellings of the same ipn
  * node ID ("ipn:5", "ipn:5.0", "ipn:0.5.0") name the
- * same node.  Everything else compares literally.
+ * same node.  Everything else compares literally, so
+ * the node ID of an EID that is no node ID - a bundle's
+ * destination, say - is the node's as its scheme spells
+ * it: "dtn://name/" for "dtn://name/in".
  *
  * This unit is deliberately free of any dependency on
  * ION or on the rest of the CLA, so that it can be
@@ -50,6 +53,18 @@ int tcpv4NodeIdMatches(const char *a, const char *b);
 
 /* Non-zero when nodeId is present and non-empty. */
 int tcpv4NodeIdIsSet(const char *nodeId);
+
+/*
+ * The node ID of the node an EID names, into nodeId, which holds size
+ * octets: for an ipn EID "ipn:N.0" ("ipn:A.N.0" with an allocator
+ * other than the default), its service being no part of the node; for
+ * a dtn EID "dtn://name/", the EID up to its node name (RFC 9171
+ * 4.2.5.1.1); any other EID as it is, there being no rule to apply.
+ * Returns 0, or -1, nodeId left empty, when the EID names no node -
+ * none at all, an ipn EID that does not parse, dtn:none, a dtn EID
+ * with no node name - or its node ID does not fit.
+ */
+int tcpv4NodeIdOfEid(const char *eid, char *nodeId, size_t size);
 
 /*
  * Non-zero when the len octets at nodeId, as they came off the wire

@@ -34,6 +34,7 @@
 #include "sdrstring.h"
 #include "sdrxn.h"
 #include "smlist.h"
+#include "tcpv4nodeid.h"
 #include "zco.h"
 
 /*
@@ -329,7 +330,7 @@ static void destinationNode(Sdr sdr, Object bundleZco, char *nodeId)
 	MRELEASE(buffer);
 	if (dest != NULL)
 	{
-		oK(quicNodeIdOfEid(dest, nodeId, QUIC_MAX_NODEID_LEN));
+		oK(tcpv4NodeIdOfEid(dest, nodeId, QUIC_MAX_NODEID_LEN));
 		MRELEASE(dest);
 	}
 
@@ -381,7 +382,7 @@ static int bundleProxNode(Object bundleZco, char *nodeId)
 			if (bundle->proxNodeEid)
 			{
 				sdr_string_read(sdr, eid, bundle->proxNodeEid);
-				oK(quicNodeIdOfEid(eid, nodeId,
+				oK(tcpv4NodeIdOfEid(eid, nodeId,
 						QUIC_MAX_NODEID_LEN));
 			}
 		}

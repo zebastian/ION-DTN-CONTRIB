@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 Sebastian Jennen
+# bprc for the test of a tcpv4 outduct that no plan cites, with zclo in front
+# of it and a peer that names itself dtn://peer-b/ behind it: bundles for
+# dtn://peer-b/ go through zcl, and zclo hands its carriers, anonymous bundles
+# for dtn://peer-b/zcl, to the tcpv4 outduct, which leads to the peer.
+# TCPDUCT and PEERDUCT substituted by dotest.
+1
+m heapmax 262144
+a scheme ipn 'ipnfw' 'ipnadminep'
+a scheme dtn 'dtn2fw' 'dtn2adminep'
+a endpoint ipn:1.1 q
+
+a protocol tcpv4 1400 100
+a induct  tcpv4 TCPDUCT 'tcpv4cla -T none'
+a outduct tcpv4 PEERDUCT ''
+
+a protocol zcl
+a outduct zcl dtn://peer-b/zcl 'zclo -w 200 -T tcpv4/PEERDUCT'
+
+a plan dtn://peer-b/
+a planduct dtn://peer-b/ zcl dtn://peer-b/zcl
+s

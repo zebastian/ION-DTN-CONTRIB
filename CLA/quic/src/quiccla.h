@@ -14,10 +14,8 @@
 
 #include <errno.h>
 #include <stdint.h>
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <strings.h>
 #include "contribnum.h"
 #include "platform.h"
 #include "tcpv4nodeid.h"
@@ -249,85 +247,10 @@ static inline int parseQuicDuctName(const char *ductName, char *host, int *port)
 }
 
 /*
- * The node ID of the node an EID names, into nodeId, which holds size
- * octets: for an ipn EID "ipn:N.0" ("ipn:A.N.0" with an allocator
- * other than the default), its service being no part of the node; for
- * a dtn EID "dtn://name/", the EID up to its node name (RFC 9171
- * 4.2.5.1.1); any other EID as it is, there being no rule to apply.
- * Returns 0, or -1, nodeId left empty, when the EID names no node -
- * none at all, an ipn EID that does not parse, dtn:none, a dtn EID
- * with no node name - or its node ID does not fit.
- */
-static inline int quicNodeIdOfEid(const char *eid, char *nodeId, size_t size)
-{
-	uint64_t allocator;
-	uint64_t node;
-	size_t	 nameLen;
-	int	 n;
-
-	if (nodeId == NULL || size == 0)
-	{
-		return -1;
-	}
-
-	nodeId[0] = '\0';
-	if (eid == NULL || eid[0] == '\0')
-	{
-		return -1;
-	}
-
-	if (tcpv4NodeIdIpn(eid, &allocator, &node))
-	{
-		if (allocator == 0)
-		{
-			n = snprintf(nodeId, size, "ipn:%llu.0",
-					(unsigned long long) node);
-		}
-		else
-		{
-			n = snprintf(nodeId, size, "ipn:%llu.%llu.0",
-					(unsigned long long) allocator,
-					(unsigned long long) node);
-		}
-	}
-	else if (strncasecmp(eid, "ipn:", 4) == 0)
-	{
-		return -1; /* Not a well-formed ipn EID. */
-	}
-	else if (strncmp(eid, "dtn:", 4) == 0)
-	{
-		if (strncmp(eid + 4, "//", 2) != 0)
-		{
-			return -1; /* dtn:none, or no node name. */
-		}
-
-		nameLen = strcspn(eid + 6, "/");
-		if (nameLen == 0 || nameLen >= size)
-		{
-			return -1;
-		}
-
-		n = snprintf(nodeId, size, "dtn://%.*s/", (int) nameLen, eid + 6);
-	}
-	else
-	{
-		n = snprintf(nodeId, size, "%s", eid);
-	}
-
-	if (n < 0 || (size_t) n >= size)
-	{
-		nodeId[0] = '\0';
-		return -1;
-	}
-
-	return 0;
-}
-
-/*
  * The node ID of the neighbour an egress plan names, into nodeId, which
  * holds size octets: a plan's neighbour EID is a node ID in whatever
  * scheme, "ipn:2.0" from ipnadmin or bpadmin, "dtn://name/" from
- * dtn2admin or bpadmin, and is reduced as quicNodeIdOfEid reduces an
+ * dtn2admin or bpadmin, and is reduced as tcpv4NodeIdOfEid reduces an
  * EID.  Returns -1, nodeId left empty, for a plan whose neighbour is no
  * one node: one of ION's wild cards, which end in '~' and stand for
  * every node whose ID they begin (lookupPlan), or an EID that names no
@@ -354,7 +277,7 @@ static inline int quicPlanNodeId(const char *neighborEid, char *nodeId,
 		return -1;
 	}
 
-	return quicNodeIdOfEid(neighborEid, nodeId, size);
+	return tcpv4NodeIdOfEid(neighborEid, nodeId, size);
 }
 
 /*
@@ -386,7 +309,7 @@ static inline int parseQuicNodeId(const char *arg, char *nodeId, size_t size)
 		return -1;
 	}
 
-	if (quicNodeIdOfEid(arg, nodeId, size) < 0)
+	if (tcpv4NodeIdOfEid(arg, nodeId, size) < 0)
 	{
 		return -1;
 	}

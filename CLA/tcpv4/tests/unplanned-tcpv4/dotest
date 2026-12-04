@@ -15,16 +15,22 @@
 #          rules, hands every one on to the tcpv4 outduct;
 #   zcl    bundles for node 1 take the zcl duct, whose zclo hands its
 #          carriers - anonymous bundles - on to the tcpv4 outduct.
+# And once to a peer that names itself with a dtn node ID, as no ION node
+# running tcpv4cla does (protocol-tcpv4's peer.py, passive):
+#   zcldtn bundles for dtn://peer-b/ take the zcl duct, and zclo's
+#          carriers, for dtn://peer-b/zcl, the tcpv4 outduct to the peer,
+#          which tcpv4cla has to dial as node dtn://peer-b/: the node of
+#          the carriers' destination, as the peer's SESS_INIT names it.
 # A case whose daemons aren't there is skipped; the test is skipped if
-# both are.
+# all are.
 #
 # Needs tcpv4cla, and quotaclo and quotaadmin or zclo and zcli (installed,
-# or built in this tree), and ION's bp test tools.  Plaintext, so no
-# certificate.
+# or built in this tree), and ION's bp test tools; the dtn case needs
+# python3 too.  Plaintext, so no certificate.
 #
 # Tunables (env overridable):
 #   TCPV4_PORT   TCP port of the tcpv4 duct; the zcl case takes the next
-#                one   (default 4758)
+#                one, the zcldtn case the two after (default 4758)
 #
 
 # Tear ION down on every exit path, a skip or a failure included.
@@ -32,6 +38,7 @@ trap 'killm f >/dev/null 2>&1' EXIT
 
 TCP_PORT="${TCPV4_PORT:-4758}"
 CONFIGDIR="./config"
+PEER="../protocol-tcpv4/peer.py"
 
 # Prefer the daemons built in this tree.
 for dir in ../.. ../../../quota ../../../zcl; do
@@ -175,6 +182,85 @@ run_case()
     ./cleanup
 }
 
+# run_dtn_case port peerport: one node with config/zcldtn.bprc, the tcpv4
+# induct on 127.0.0.1:<port>, the outduct to the peer, which names itself
+# dtn://peer-b/, on 127.0.0.1:<peerport>.
+run_dtn_case()
+{
+    _rd_peerduct="127.0.0.1:$2"
+
+    echo
+    echo "=== Case zcldtn: zcl in front of the tcpv4 outduct to a dtn node ==="
+    ./cleanup 2>/dev/null
+    sleep 1
+
+    sed -e "s|TCPDUCT|127.0.0.1:$1|g" -e "s|PEERDUCT|${_rd_peerduct}|g" \
+        "${CONFIGDIR}/zcldtn.bprc" > "${CONFIGDIR}/zcldtn_runtime.bprc"
+    sed -e "s|TESTDIR|$(pwd)|g" \
+        "${CONFIGDIR}/unplanned.ionconfig" \
+        > "${CONFIGDIR}/unplanned_runtime.ionconfig"
+
+    # The peer takes the first transfer of a session it is dialled for,
+    # or gives up after 20 s.
+    python3 "$PEER" serve "$2" dtn://peer-b/ 20 //peer-b/zcl \
+        > peer.out 2> peer.err & PP=$!
+
+    ionadmin "${CONFIGDIR}/unplanned.ionrc" >/dev/null
+    sleep 1
+    bpadmin "${CONFIGDIR}/zcldtn_runtime.bprc" >/dev/null
+
+    _rd_i=0
+    while [ "$_rd_i" -lt 50 ]; do
+        _rd_i=$((_rd_i + 1))
+        grep -q "tcpv4cla is running" ion.log 2>/dev/null && break
+        sleep 0.1
+    done
+
+    if ! pgrep -x tcpv4cla >/dev/null; then
+        fail "zcldtn: tcpv4cla did not start."
+        tail -30 ion.log 2>/dev/null
+        kill $PP 2>/dev/null; wait $PP 2>/dev/null
+        ./cleanup
+        return
+    fi
+
+    echo "Phase 1: a file for dtn://peer-b/in..."
+    head -c 4000 /dev/urandom | base64 | head -c 4000 > sendfile
+    bpsendfile ipn:1.1 dtn://peer-b/in sendfile
+    wait $PP
+    sed 's/^/    peer: /' peer.out peer.err
+
+    if grep -q "^RESULT: transfer=yes$" peer.out; then
+        echo "  PASS: a carrier reached the peer named dtn://peer-b/."
+    else
+        fail "zcldtn: no carrier reached the peer named dtn://peer-b/."
+    fi
+
+    if grep -q "^RESULT: carries=yes$" peer.out; then
+        echo "  PASS: it was a bundle for dtn://peer-b/zcl."
+    else
+        fail "zcldtn: the transfer was no bundle for dtn://peer-b/zcl."
+    fi
+
+    # tcpv4cla dialled the peer for the node of the carriers'
+    # destination, dtn://peer-b/, which the peer's SESS_INIT names.
+    if grep "session established with '127.0.0.1' (node 'dtn://peer-b/'" \
+            ion.log | grep -q "bidirectional"; then
+        echo "  PASS: session opened to ${_rd_peerduct} for dtn://peer-b/."
+    else
+        fail "zcldtn: no bidirectional session for node dtn://peer-b/."
+    fi
+
+    if grep "tcpv4cla dialled" ion.log | grep -q "but the peer there is"; then
+        fail "zcldtn: tcpv4cla dialled the peer as another node:"
+        grep "tcpv4cla dialled" ion.log | head -3
+    else
+        echo "  PASS: tcpv4cla dialled the peer as no other node."
+    fi
+
+    ./cleanup
+}
+
 if ! have tcpv4cla bpsendfile bprecvfile bpdriver bpcounter; then
     echo "SKIP: tcpv4cla or the bp test tools not found."
     exit 2
@@ -193,6 +279,13 @@ if have zclo zcli; then
     cases=$((cases + 1))
 else
     echo "Case zcl skipped: zclo or zcli not found."
+fi
+
+if have zclo python3 && [ -f "$PEER" ]; then
+    run_dtn_case $((TCP_PORT + 2)) $((TCP_PORT + 3))
+    cases=$((cases + 1))
+else
+    echo "Case zcldtn skipped: zclo, python3 or ${PEER} not found."
 fi
 
 if [ "$cases" -eq 0 ]; then

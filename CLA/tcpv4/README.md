@@ -29,7 +29,8 @@ ION records with the bundle and the shaper or tunnel leaves as it is. That node
 ID comes from the local configuration, as a plan's does, and is matched against
 the peer's `SESS_INIT` in the same way. ION can look a bundle up only by its ID,
 which an anonymous bundle (source `dtn:none`) lacks; zclo's carriers are such
-bundles, and one goes to the node it is destined for, the peer's zcl endpoint.
+bundles, and one goes to the node it is destined for, the node of the peer's
+zcl endpoint: `ipn:20.0` for `ipn:20.7`, `dtn://peer/` for `dtn://peer/zcl`.
 If that is not the node at the duct's address, its `SESS_INIT` doesn't match
 and the session is not used:
 
