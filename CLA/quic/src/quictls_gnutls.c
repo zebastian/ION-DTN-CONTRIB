@@ -533,18 +533,18 @@ int quicTlsPeerAuthenticated(QuicTlsConn *conn)
  */
 #define QUIC_OID_BUNDLE_EID "1.3.6.1.5.5.7.8.11"
 
-int quicTlsMatchNodeId(QuicTlsConn *conn, const char *nodeId)
-{
-	gnutls_x509_crt_t crt;
-	unsigned int	  seq;
-	int		  found = 0;
-	int		  matched = 0;
+/*
+ * Check nodeId against the NODE-IDs of crt (RFC 9174 4.4.4.3):
+ * subjectAltName otherNames of form id-on-bundleEID whose value is a
+ * node ID (RFC 9174 4.4.1).  Returns QUIC_NODEID_SUCCESS, _FAILURE or
+ * _ABSENT.
+ */
 
-	if (!quicTlsPeerAuthenticated(conn) || !tcpv4NodeIdIsSet(nodeId) ||
-			peerCert(conn, &crt) < 0)
-	{
-		return QUIC_NODEID_ERROR;
-	}
+static int certMatchNodeId(gnutls_x509_crt_t crt, const char *nodeId)
+{
+	unsigned int seq;
+	int	     found = 0;
+	int	     matched = 0;
 
 	for (seq = 0; !matched; seq++)
 	{
@@ -595,11 +595,60 @@ int quicTlsMatchNodeId(QuicTlsConn *conn, const char *nodeId)
 		matched = tcpv4NodeIdMatches(uri, nodeId);
 	}
 
-	gnutls_x509_crt_deinit(crt);
 	if (matched)
 	{
 		return QUIC_NODEID_SUCCESS;
 	}
 
 	return found ? QUIC_NODEID_FAILURE : QUIC_NODEID_ABSENT;
+}
+
+int quicTlsMatchNodeId(QuicTlsConn *conn, const char *nodeId)
+{
+	gnutls_x509_crt_t crt;
+	int		  rc;
+
+	if (!quicTlsPeerAuthenticated(conn) || !tcpv4NodeIdIsSet(nodeId) ||
+			peerCert(conn, &crt) < 0)
+	{
+		return QUIC_NODEID_ERROR;
+	}
+
+	rc = certMatchNodeId(crt, nodeId);
+	gnutls_x509_crt_deinit(crt);
+	return rc;
+}
+
+int quicTlsCredsMatchNodeId(QuicTlsCreds *creds, const char *nodeId)
+{
+	gnutls_datum_t	  der;
+	gnutls_x509_crt_t crt;
+	int		  rc;
+
+	/*
+	 * The end-entity certificate of the credentials' key pair, the
+	 * one the handshake presents.  The datum is the credentials'
+	 * own, not to be freed.
+	 */
+
+	if (creds == NULL || !tcpv4NodeIdIsSet(nodeId))
+	{
+		return QUIC_NODEID_ERROR;
+	}
+
+	if (gnutls_certificate_get_crt_raw(creds->cred, 0, 0, &der) < 0 ||
+			gnutls_x509_crt_init(&crt) < 0)
+	{
+		return QUIC_NODEID_ERROR;
+	}
+
+	if (gnutls_x509_crt_import(crt, &der, GNUTLS_X509_FMT_DER) < 0)
+	{
+		gnutls_x509_crt_deinit(crt);
+		return QUIC_NODEID_ERROR;
+	}
+
+	rc = certMatchNodeId(crt, nodeId);
+	gnutls_x509_crt_deinit(crt);
+	return rc;
 }

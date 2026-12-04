@@ -140,9 +140,10 @@ the peer names.
 The node ID this node names itself by in SESS_INIT, in any scheme: for
 instance "dtn://name/" for a node that its peers route to by "dtn" plans.
 Its certificate should name the same node ID as a NODE-ID, or a peer that
-requires node ID authentication will not route to it.  The default is
-"ipn:I<N>.0", I<N> being ION's own node number.  It has to be a node ID, not
-an endpoint: "dtn://name/in" and "dtn://name" are refused.
+requires node ID authentication will not route to it; B<quiccla> checks
+that at start-up and writes a warning to the log when it does not.  The
+default is "ipn:I<N>.0", I<N> being ION's own node number.  It has to be a
+node ID, not an endpoint: "dtn://name/in" and "dtn://name" are refused.
 
 =item B<-B> B<require>|B<prefer>|B<none>
 

@@ -3382,6 +3382,56 @@ static void perConnBringup(QuicConn *qc)
 	}
 }
 
+/*
+ * Warn when this node's certificate does not name the node ID the node
+ * names itself by (-N, or ipn:N.0), as peers will find at each
+ * session: one that checks node IDs refuses a certificate naming other
+ * nodes, and one under -E require, the default, a certificate naming
+ * none.  Only a warning, since a peer under -E none takes the node at
+ * its word.
+ */
+
+static void noteOwnNodeId(QuicSession *s)
+{
+	char memo[QUIC_MAX_NODEID_LEN + 160];
+
+	if (!tcpv4NodeIdIsSet(s->cfg.nodeId))
+	{
+		return;
+	}
+
+	switch (quicTlsCredsMatchNodeId(s->serverCreds, s->cfg.nodeId))
+	{
+	case QUIC_NODEID_SUCCESS:
+		return;
+
+	case QUIC_NODEID_FAILURE:
+		isprintf(memo, sizeof(memo),
+				"[?] quiccla: node ID %s is not one this node's"
+				" certificate (-c) names; peers that check node"
+				" IDs will refuse it.",
+				s->cfg.nodeId);
+		break;
+
+	case QUIC_NODEID_ABSENT:
+		isprintf(memo, sizeof(memo),
+				"[?] quiccla: this node's certificate (-c) names"
+				" no node ID; peers under -E require will refuse"
+				" node ID %s.",
+				s->cfg.nodeId);
+		break;
+
+	default:
+		isprintf(memo, sizeof(memo),
+				"[?] quiccla: can't read this node's certificate"
+				" (-c) to check that it names node ID %s.",
+				s->cfg.nodeId);
+		break;
+	}
+
+	writeMemo(memo);
+}
+
 QuicSession *quicEngineStart(const QuicClaConfig *cfg, const QuicRxOps *rx,
 		QuicXmitCb done, void *user)
 {
@@ -3444,6 +3494,8 @@ QuicSession *quicEngineStart(const QuicClaConfig *cfg, const QuicRxOps *rx,
 	{
 		goto fail;
 	}
+
+	noteOwnNodeId(s);
 
 	isprintf(portStr, sizeof(portStr), "%d", cfg->port);
 	memset(&hints, 0, sizeof(hints));

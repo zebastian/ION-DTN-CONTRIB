@@ -331,7 +331,11 @@ peers route to by `dtn` plans runs `quiccla -N dtn://peer-b/ ...`, and its
 certificate names `dtn://peer-b/` as its NODE-ID. ION has no `dtn` node ID
 of a node's own to take one from (its `dtn` admin endpoint is named after
 the host). `-N` takes a node ID, not an endpoint: `dtn://peer-b/in` and
-`dtn://peer-b` are refused.
+`dtn://peer-b` are refused. At start-up `quiccla` checks its node ID against
+the NODE-IDs of its own certificate (`-c`), as its peers will, and warns in
+`ion.log` when the certificate names other nodes, which peers that check node
+IDs refuse, or none, which peers under `-E require` refuse. It runs on
+regardless, since peers under `-E none` still take it at its word.
 
 The daemon drains the `quic` outducts that no plan cites as well. A shaper
 or tunnel CLA hands its bundles on to such a duct (`quotaclo <target>`,
@@ -525,7 +529,10 @@ bench/bench-quic-impaired    throughput over a delayed, lossy link, per
   inbound only at node 1 (node 2's bundle gets through, node 1's does not),
   and `-E none` routes on the claim (both get through); a certificate naming
   node 3 is refused, by node 1 when node 2 presents it and by node 2, under
-  `-E prefer`, when node 1 does.
+  `-E prefer`, when node 1 does. A node whose certificate names no node, or
+  another node, warns as it starts, and so does node 1 named `dtn://node1/`
+  by `-N` with a certificate naming `ipn:1.0`, but not with one naming
+  `dtn://node1/`.
 - `tests/dtnnode-quic` — two nodes: node 2 names itself `dtn://node2/`
   (`-N`, and its certificate's NODE-ID), and node 1 reaches it only by a
   `dtn` plan, under the default `-E require`. A plan made with `bpadmin`,

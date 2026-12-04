@@ -93,6 +93,13 @@ int quicTlsPeerAuthenticated(QuicTlsConn *conn);
  */
 int quicTlsMatchNodeId(QuicTlsConn *conn, const char *nodeId);
 
+/*
+ * Check nodeId against the NODE-IDs of this node's own certificate,
+ * the one creds present, as a peer will check it.  Returns one of
+ * QUIC_NODEID_*, QUIC_NODEID_ERROR when creds hold no certificate.
+ */
+int quicTlsCredsMatchNodeId(QuicTlsCreds *creds, const char *nodeId);
+
 #ifdef __cplusplus
 }
 #endif
