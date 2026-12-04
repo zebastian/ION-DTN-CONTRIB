@@ -20,8 +20,11 @@ trap 'killm f >/dev/null 2>&1' EXIT
 QUIC_PORT="${QUIC_PORT:-4666}"
 QUICDUCT="127.0.0.1:${QUIC_PORT}"
 CONFIGDIR="./config"
-CERT="$(pwd)/server.pem"
-KEY="$(pwd)/server.key"
+# The induct's command is an SDR string of at most 255 characters, which a
+# deep checkout's absolute paths would overrun; the CLA runs here, so the
+# plain names do.
+CERT="server.pem"
+KEY="server.key"
 PCAP="$(pwd)/quic.pcapng"
 SSLKEYLOGFILE="$(pwd)/quic.keys"
 export SSLKEYLOGFILE

@@ -36,8 +36,11 @@ ION_INDUCT="127.0.0.1:${ION_PORT}"
 UNIBO_OUTDUCT="127.0.0.1:${UNIBO_PORT}"
 
 CONFIGDIR="./config"
-CERT="$(pwd)/server.pem"
-KEY="$(pwd)/server.key"
+# The induct's command is an SDR string of at most 255 characters, which a
+# deep checkout's absolute paths would overrun; the CLA runs here, so the
+# plain names do.
+CERT="server.pem"
+KEY="server.key"
 # Keep the Unibo-BP work dir short: its admin/CLA Unix sockets live under
 # $UNIBODIR/.unibo-bp/, and a long test path would overflow the ~107-char
 # sun_path limit, so the admin tool could not reach the node.
