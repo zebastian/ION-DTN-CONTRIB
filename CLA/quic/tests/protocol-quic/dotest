@@ -25,6 +25,10 @@
 #      "Unknown", which ends the connection; a rejection received is
 #      logged, and ends the session only for a message it cannot do
 #      without.
+#   5  ending: -I ends an idle session with SESS_TERM "Idle timeout"; a
+#      session is closed once both SESS_TERMs are out, and a connection
+#      that failed is closed with a CONNECTION_CLOSE, so that the peer
+#      need not wait out its idle timeout.
 #
 
 # Tear ION down on every exit path, a skip or a failure included.
@@ -358,12 +362,71 @@ phase4()
     stop_node
 }
 
+# --- Phase 5: ending a session ------------------------------------------
+# A session whose SESS_TERMs have both gone out is over, and a failed
+# connection is no use to either end: both are closed at once with a
+# CONNECTION_CLOSE ("CLOSED peer"), not left for the peer to find idle
+# ("CLOSED idle") once its QUIC idle timeout has run out.  The peer
+# sends keepalives every second, which hold the QUIC connection up
+# but are no transfer: -I 2 must still end the session.
+phase5()
+{
+    echo
+    echo "Phase 5: ending a session..."
+    start_node "-t 10 -I 2" || { stop_node; exit 1; }
+    peer_run -K 1 127.0.0.1 "$QUIC_PORT" init wait:SESS_INIT:10 \
+        seg:SE:0:32:32 wait:XFER_ACK:5 wait:SESS_TERM:6 wait:CLOSED:4
+    if peer_saw "RX SESS_TERM flags=0 reason=1"; then
+        pass "-I ended an idle session with SESS_TERM Idle timeout."
+    else
+        fail "-I did not end an idle session."
+    fi
+    if peer_saw "CLOSED peer"; then
+        pass "the connection was closed after both SESS_TERMs."
+    else
+        fail "the connection lingered after both SESS_TERMs."
+    fi
+    stop_node
+
+    start_node "-t 10" || { stop_node; exit 1; }
+    peer_run 127.0.0.1 "$QUIC_PORT" init wait:SESS_INIT:10 \
+        term:0 wait:SESS_TERM:5 wait:CLOSED:4
+    if peer_saw "RX SESS_TERM flags=1" && peer_saw "CLOSED peer"; then
+        pass "a session the peer ended was closed after the reply."
+    else
+        fail "a session the peer ended lingered after the reply."
+    fi
+    stop_node
+
+    # The peer never acknowledges the bundle, so quiccla gives the
+    # session up after twice the 3 s idle timeout.
+    start_node "-t 3" || { stop_node; exit 1; }
+    peer_run -K 1 -r - 127.0.0.1 "$QUIC_PORT" init wait:SESS_INIT:10 \
+        wait:XFER_END:10 wait:CLOSED:15 &
+    PEER_JOB=$!
+    sleep 2
+    "$BPSENDRELIABLE" ipn:1.1 ipn:2.1 "never acknowledged" 300
+    wait "$PEER_JOB"
+    if grep -q "not acknowledged in time" ion.log; then
+        pass "the session failed for want of an acknowledgment."
+    else
+        fail "the session did not fail."
+    fi
+    if peer_saw "CLOSED peer"; then
+        pass "the failed connection was closed with CONNECTION_CLOSE."
+    else
+        fail "the failed connection was let go of without a word."
+    fi
+    stop_node
+}
+
 # PHASES, when set, names the phases to run, e.g. PHASES="1 3".
 want() { case " ${PHASES:-$1} " in *" $1 "*) return 0 ;; esac; return 1; }
 want 1 && phase1
 want 2 && phase2
 want 3 && phase3
 want 4 && phase4
+want 5 && phase5
 
 echo
 echo "Cleaning up..."

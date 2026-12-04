@@ -101,6 +101,9 @@ typedef struct
 
 	/* -G: the congestion controller, a QUIC_CC_ value. */
 	int ccAlgo;
+
+	/* -I: end a session that carried no transfer this long; 0: never. */
+	int sessIdleSec;
 } QuicClaConfig;
 
 /*
@@ -304,6 +307,14 @@ static inline int parseQuicArgs(int argc, char *argv[], QuicClaConfig *cfg)
 			if (cfg->idleSec < 1)
 			{
 				cfg->idleSec = QUIC_DEFAULT_IDLE_SEC;
+			}
+		}
+		else if (strcmp(argv[i], "-I") == 0 && i + 1 < argc)
+		{
+			cfg->sessIdleSec = atoi(argv[++i]);
+			if (cfg->sessIdleSec < 0)
+			{
+				cfg->sessIdleSec = 0;
 			}
 		}
 		else if (strcmp(argv[i], "-W") == 0 && i + 1 < argc)

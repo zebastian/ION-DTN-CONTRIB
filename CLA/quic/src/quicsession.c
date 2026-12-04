@@ -126,7 +126,10 @@ typedef struct QuicConn
 	 */
 	int	      closing;
 	ngtcp2_tstamp closeBy;
-	int	      rejects; /* MSG_REJECTs sent. */
+	int	      rejects;	 /* MSG_REJECTs sent. */
+	int	      closeSent; /* our CONNECTION_CLOSE sent. */
+	int	      silent;	 /* idled out: no CONNECTION_CLOSE. */
+	ngtcp2_tstamp lastXfer;	 /* last XFER_SEGMENT either way (-I). */
 
 	/*
 	 * The transmission window: a ring of slots, each a bundle
@@ -589,6 +592,7 @@ static int handleSessInit(QuicConn *qc, const QuicSessInit *peer)
 	qc->sessState = QSS_ESTABLISHED;
 	pthread_cond_broadcast(&s->cond);
 	pthread_mutex_unlock(&s->mutex);
+	qc->lastXfer = quicNow();
 	return 0;
 }
 
@@ -730,7 +734,36 @@ static void handleMsgReject(QuicConn *qc, const QuicMsgReject *rej)
 
 static void sessionTick(QuicConn *qc)
 {
+	QuicSession  *s = qc->owner;
 	ngtcp2_tstamp now = quicNow();
+	int	      busy;
+
+	/*
+	 * -I: a session that has carried no transfer either way for that
+	 * long is ended with SESS_TERM "Idle timeout"; its keepalives
+	 * alone would hold it up for as long as both nodes run.
+	 */
+
+	pthread_mutex_lock(&s->mutex);
+	busy = qc->txHead < qc->txTail;
+	pthread_mutex_unlock(&s->mutex);
+	if (busy || qc->xferActive)
+	{
+		qc->lastXfer = now;
+	}
+
+	if (s->cfg.sessIdleSec > 0 && qc->sessState == QSS_ESTABLISHED &&
+			!qc->termSent &&
+			now - qc->lastXfer >= (ngtcp2_tstamp) s->cfg.sessIdleSec *
+							NGTCP2_SECONDS)
+	{
+		writeMemo("[i] quic: ending an idle session.");
+		pthread_mutex_lock(&s->mutex);
+		qc->sessState = QSS_ENDING; /* No more bundles. */
+		pthread_cond_broadcast(&s->cond);
+		pthread_mutex_unlock(&s->mutex);
+		oK(sendSessTerm(qc, QMSG_TERM_IDLE_TIMEOUT, 0));
+	}
 
 	if (qc->sessState == QSS_ESTABLISHED && qc->keepalive > 0 &&
 			now - qc->lastTx >= (ngtcp2_tstamp) qc->keepalive *
@@ -804,6 +837,18 @@ static int sessParseSig(QuicConn *qc)
 			{
 				oK(sendSessTerm(qc, QMSG_TERM_UNKNOWN, 1));
 			}
+
+			/*
+			 * Both SESS_TERMs are out: close the connection
+			 * once the peer has ours, rather than leave it to
+			 * the QUIC idle timeout.
+			 */
+
+			qc->closing = 1;
+			qc->closeBy = quicNow() +
+					3 * ngtcp2_conn_get_pto(qc->conn);
+			qc->sigRxLen = 0;
+			return 0;
 		}
 		else if (type == QMSG_MSG_REJECT)
 		{
@@ -2804,7 +2849,26 @@ static void closeConn(QuicConn *qc)
 		}
 	}
 
+	qc->closeSent = 1;
 	qc->failed = 1;
+}
+
+/*
+ * A connection that failed is closed with a CONNECTION_CLOSE before it
+ * is let go of, unless QUIC has closed it already - the peer closed it,
+ * it idled out, or its handshake never completed - so that the peer
+ * does not keep it up with keepalives, unanswered, until its own idle
+ * timeout.
+ */
+
+static void closeFailed(QuicConn *qc)
+{
+	if (!qc->closeSent && !qc->silent && qc->handshakeDone &&
+			!ngtcp2_conn_is_in_closing_period(qc->conn) &&
+			!ngtcp2_conn_is_in_draining_period(qc->conn))
+	{
+		closeConn(qc);
+	}
 }
 
 /*
@@ -2934,8 +2998,11 @@ static void *engineIo(void *parm)
 			next = nextConn(s, qc);
 			if (!qc->failed)
 			{
-				if (ngtcp2_conn_handle_expiry(qc->conn, now) != 0)
+				int rv = ngtcp2_conn_handle_expiry(qc->conn, now);
+
+				if (rv != 0)
 				{
+					qc->silent = rv == NGTCP2_ERR_IDLE_CLOSE;
 					qc->failed = 1;
 				}
 				else
@@ -2956,6 +3023,7 @@ static void *engineIo(void *parm)
 
 			if (qc->failed && !qc->sendBusy)
 			{
+				closeFailed(qc);
 				engineWakeWaiters(s);
 				removeConn(s, qc);
 			}

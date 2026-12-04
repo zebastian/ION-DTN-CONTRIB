@@ -462,8 +462,11 @@ int main(int argc, char *argv[])
 	if (ductName == NULL)
 	{
 		PUTS("Usage: quiccla -c cert -k key [-C cafile] [-n] [-u] "
-		     "[-A alpn] [-t idlesec] [-W count[:bytes]] "
-		     "[-G reno|cubic|bbr] <host[:port]>");
+		     "[-A alpn] [-t idlesec] [-I sessidlesec] "
+		     "[-W count[:bytes]] [-G reno|cubic|bbr] <host[:port]>");
+		PUTS("  -I ends a session that has carried no transfer "
+		     "for that long with SESS_TERM \"Idle timeout\" "
+		     "(default 0, never).");
 		PUTS("  -W bounds the transfers awaiting acknowledgment on "
 		     "one session, by count and by octets of their frames "
 		     "held in working memory (default 64:262144); a link "

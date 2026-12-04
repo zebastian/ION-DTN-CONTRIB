@@ -84,7 +84,16 @@ operating-system default.
 
 =item B<-t> I<idlesec>
 
-QUIC idle timeout in seconds (default 30).
+QUIC idle timeout in seconds (default 30).  Keepalives hold a session
+up past it.
+
+=item B<-I> I<sessidlesec>
+
+End a session that has carried no transfer either way for I<sessidlesec>
+seconds with a C<SESS_TERM> "Idle timeout" (default 0: never).  Keepalives
+do not count as transfers.  A session over which no plan routes any more
+is thus let go of, rather than kept up by its keepalives for as long as
+both nodes run.
 
 =item B<-W> I<count>[:I<bytes>]
 

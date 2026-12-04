@@ -67,7 +67,13 @@ whether `quiccla` accepted it or opened it.
   service, which has no refusal, it is dropped. Either is logged
   (`got an empty transfer`).
 - **Keepalive / termination:** an idle session emits `KEEPALIVE` at the
-  negotiated interval; shutdown performs a `SESS_TERM` exchange.
+  negotiated interval; shutdown performs a `SESS_TERM` exchange. With `-I`, a
+  session that has carried no transfer for that long is ended with
+  `SESS_TERM` "Idle timeout" (keepalives would otherwise hold it up for as
+  long as both nodes run). Once both `SESS_TERM`s are out the connection is
+  closed with a `CONNECTION_CLOSE` as soon as the peer has ours, and so is a
+  connection that failed (one whose bundles went unacknowledged, say), unless
+  QUIC has closed it already: the peer need not wait out its idle timeout.
 - **Outages:** dials to a node back off as RFC 9174 4.1 has TCPCLv4 do: each
   failed dial doubles the wait before the next, randomized and at most 60 s,
   and only an established session resets it. A bundle that finds no session
@@ -126,7 +132,8 @@ a outduct quic 'peer.example:4560' ''
 ```
 
 Flags (on the `quiccla` induct command): `-c`/`-k` cert/key, `-C` CA file,
-`-n` no-verify, `-A` ALPN, `-t` idle timeout (s), `-u` unreliable (datagram)
+`-n` no-verify, `-A` ALPN, `-t` idle timeout (s), `-I` idle-session timeout
+(s, default 0: never), `-u` unreliable (datagram)
 service, `-r`/`-w` UDP socket receive/send buffer sizes in bytes
 (`SO_RCVBUF`/`SO_SNDBUF`; 0 = OS default), `-W count[:bytes]` transmission
 window (default `64:262144`), `-G reno|cubic|bbr` congestion control
@@ -223,7 +230,8 @@ bench/bench-quic             throughput benchmark
   "Completed" is not (sent with `tests/bpsendreliable`, as ION re-forwards
   only a bundle sent from an endpoint); `MSG_REJECT` both ways, with the
   connection closed after an unknown type on stream 0 or signalling on a
-  data stream.
+  data stream; `-I` ending an idle session with "Idle timeout", and a
+  `CONNECTION_CLOSE` after both `SESS_TERM`s and on a failed connection.
 - `tests/dissect-quic` — captures a loopback session, decrypts it with the
   `SSLKEYLOGFILE` key log, and checks that the `quiccl-wireshark` dissector
   decodes the QUICCL messages. SKIPs without `tshark`, capture privilege, or
