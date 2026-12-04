@@ -35,6 +35,9 @@
 #   Each session's counts are checked in the log as it ends (1, 3, 4).
 #   6  -L: a session past the limit is refused with SESS_TERM "Busy", and
 #      no address may hold more than 4 sessions in negotiation.
+#   8  reception in fixed memory: a bundle larger than the acquisition
+#      window arrives whole, one past the Transfer MRU is refused, and a
+#      node without the memory for a session turns it down.
 #
 
 # Tear ION down on every exit path, a skip or a failure included.
@@ -556,6 +559,73 @@ phase7()
     stop_node
 }
 
+# --- Phase 8: reception in fixed memory ----------------------------------
+# A transfer is gathered into an acquisition window and handed to BP a
+# window at a time, so a bundle may be larger than any buffer the
+# session has: here 1 MiB, in four segments, through a 64 KiB window.
+# -M sets the Transfer MRU, which SESS_INIT advertises; a transfer past
+# it is refused as "No Resources" at its START, its other segments are
+# passed over, and the session goes on.  A node that cannot have a
+# session's window turns the session down with SESS_TERM "Resource
+# exhaustion" in place of its SESS_INIT.
+phase8()
+{
+    echo
+    echo "Phase 8: reception in fixed memory..."
+    start_node "-t 10 -M 2000000:65536" || { stop_node; exit 1; }
+    peer_run 127.0.0.1 "$QUIC_PORT" init wait:SESS_INIT:10 \
+        seg:S:0:262144:1048576 seg:-:0:262144:1048576 \
+        seg:-:0:262144:1048576 seg:E:0:262144:1048576 \
+        wait:XFER_ACK:5 sleep:2000 \
+        seg:S:1:1000:3000000 wait:XFER_REFUSE:5 seg:E:1:1000:3000000 \
+        seg:SE:2:32:32 sleep:1000 term:0 wait:SESS_TERM:5
+    if grep -q "Transfer MRU 2000000, acquisition window 65536 bytes" \
+        ion.log && peer_saw "RX SESS_INIT .* xfermru=2000000 "; then
+        pass "-M set the Transfer MRU, which SESS_INIT advertised."
+    else
+        fail "-M did not set the advertised Transfer MRU."
+    fi
+    if peer_saw "RX XFER_ACK stream=[0-9]* txid=0 flags=E len=1048576"; then
+        pass "a 1 MiB bundle came whole through a 64 KiB window."
+    else
+        fail "a 1 MiB bundle was not received through a 64 KiB window."
+    fi
+    if peer_saw "RX XFER_REFUSE stream=[0-9]* txid=1 reason=2" &&
+        grep -q "transfer of 3000000 octets, past the Transfer MRU" ion.log
+    then
+        pass "a transfer past the MRU was refused as No Resources."
+    else
+        fail "a transfer past the MRU was not refused as No Resources."
+    fi
+    if peer_saw "RX XFER_ACK stream=[0-9]* txid=2 flags=SE len=32"; then
+        pass "the session went on after the refusal."
+    else
+        fail "the session did not go on after the refusal."
+    fi
+    if log_saw "received 2 (1048608 octets); refusals sent 1,"; then
+        pass "the session counted both bundles and the refusal."
+    else
+        fail "the session's counts of received bundles are wrong."
+    fi
+    stop_node
+
+    start_node "-t 10 -M 0:1073741824" || { stop_node; exit 1; }
+    peer_run 127.0.0.1 "$QUIC_PORT" init wait:SESS_TERM:5 wait:CLOSED:4
+    if peer_saw "RX SESS_TERM flags=0 reason=5" &&
+        ! peer_saw "RX SESS_INIT"; then
+        pass "a session without memory was turned down, Resource exhaustion."
+    else
+        fail "a session without memory was not turned down."
+    fi
+    if grep -q "no memory for a session's" ion.log; then
+        pass "the shortage was reported in the log."
+    else
+        fail "the shortage was not reported in the log."
+    fi
+    daemon_alive
+    stop_node
+}
+
 # PHASES, when set, names the phases to run, e.g. PHASES="1 3".
 want() { case " ${PHASES:-$1} " in *" $1 "*) return 0 ;; esac; return 1; }
 want 1 && phase1
@@ -565,6 +635,7 @@ want 4 && phase4
 want 5 && phase5
 want 6 && phase6
 want 7 && phase7
+want 8 && phase8
 
 echo
 echo "Cleaning up..."

@@ -8,7 +8,8 @@ B<quiccla> B<-c> I<cert> B<-k> I<key> [B<-C> I<cafile>] [B<-R> I<crlfile>]
 [B<-n>] [B<-E> B<require>|B<prefer>|B<none>]
 [B<-B> B<require>|B<prefer>|B<none>] [B<-u>]
 [B<-A> I<alpn>] [B<-r> I<bytes>] [B<-w> I<bytes>] [B<-t> I<idlesec>]
-[B<-W> I<count>[:I<bytes>]] [B<-G> B<reno>|B<cubic>|B<bbr>]
+[B<-W> I<count>[:I<bytes>]] [B<-M> I<mru>[:I<window>]]
+[B<-G> B<reno>|B<cubic>|B<bbr>]
 I<host>[:I<port>]
 
 =head1 DESCRIPTION
@@ -172,6 +173,17 @@ fast or long link size I<bytes> to its bandwidth-delay product.  The frames
 are held in ION working memory.  A node gives a peer's data streams
 flow-control credit from its own window, so a window past the default needs
 B<-W> at both ends.
+
+=item B<-M> I<mru>[:I<window>]
+
+The largest bundle accepted, advertised as the Transfer MRU in SESS_INIT
+(default: what ION will accept, the node's inbound ZCO budget; 0: no limit),
+and the acquisition window (default 262144 octets).  A session gathers the
+bundle it is receiving into the window and hands it to ION a window at a
+time, so a bundle may be larger than the window.  The window is taken from
+ION working memory as the session is set up; a node that cannot have it
+turns the session down with a SESS_TERM "Resource exhaustion".  A transfer
+past the MRU is refused with XFER_REFUSE "No Resources".
 
 =item B<-G> B<reno>|B<cubic>|B<bbr>
 

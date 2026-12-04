@@ -64,6 +64,37 @@ typedef struct DgNode
 #define QUIC_RESP_BUFSZ 64
 
 /*
+ * The peer's data streams are parsed apart, each through a buffer for
+ * the message header being read: an XFER_SEGMENT's, extension items
+ * included, must fit it.  A peer opens at most 8 bidirectional streams
+ * (initial_max_streams_bidi), its data streams and perhaps stream 0.
+ */
+#define QUIC_RX_STREAMS 8
+#define QUIC_HDR_BUFSZ	256
+
+#define QRX_IDLE	0 /* between transfers. */
+#define QRX_RECEIVING	1 /* the session's transfer is on this stream. */
+#define QRX_DISCARDING	2 /* a transfer refused: its data is passed over. */
+
+/*
+ * One of the peer's data streams as its octets are parsed: the header
+ * of the next message, or the data of the XFER_SEGMENT just read, which
+ * go into the session's acquisition window or, for a transfer refused,
+ * are passed over.
+ */
+typedef struct
+{
+	int64_t	      id;      /* -1: unused. */
+	int	      mode;    /* QRX_... */
+	uint64_t      xferId;  /* the transfer under way on it. */
+	uint64_t      segLeft; /* data octets of the segment still to come. */
+	uint8_t	      segFlags;
+	uint16_t      segId;
+	int	      hdrLen;
+	unsigned char hdr[QUIC_HDR_BUFSZ];
+} QuicRxStream;
+
+/*
  * One transfer in a session's transmission window, from the moment a
  * sender queues it until its outcome is reported.  ngtcp2 retransmits
  * from the frame, so the frame is held until QUIC has acknowledged all
@@ -204,19 +235,27 @@ typedef struct QuicConn
 	uint64_t dataAcked[4];
 	uint64_t peerAckedTxId;
 
-	/* Raw inbound data-stream bytes (XFER_* messages). */
-	unsigned char *rxBuf;
-	int	       rxCap;
-	int	       rxLen;
+	/* The peer's data streams, being parsed. */
+	QuicRxStream rxs[QUIC_RX_STREAMS];
 
-	/* Reassembly of the current inbound transfer. */
-	unsigned char *xfer;
-	int	       xferCap;
-	int	       xferLen;
+	/*
+	 * The transfer being received, from one of those streams.  Its
+	 * octets are gathered into acqBuf, a window of cfg.acqWindow
+	 * octets, and handed to the bundle agent each time the window
+	 * fills and at the transfer's END, so a bundle of any size is
+	 * received in fixed memory.  The window and the reception
+	 * contexts are taken with the session (sessTakeMemory), before
+	 * the peer may send it a transfer.  One transfer is received at
+	 * a time; one begun on another stream meanwhile is refused.
+	 */
+	unsigned char *acqBuf;
+	int	       acqLen;	   /* octets in acqBuf. */
+	int64_t	       xferStream; /* the transfer's stream; -1: none. */
+	uint64_t       xferId;
 	uint64_t       xferBundleLen;
-	int	       xferActive;
-	int	       xferRefused; /* the current transfer was refused. */
-	uint64_t       xferId;	    /* the current transfer's ID. */
+	uint64_t       xferLen;	   /* octets of it received. */
+	void	      *rxCtx;	   /* reception context: the streams... */
+	void	      *dgCtx;	   /* ...and the datagrams. */
 
 	/*
 	 * The receiver's answers on the peer's data stream: an
@@ -306,7 +345,7 @@ struct QuicSession
 	QuicDial     *dials;	 /* Per node, under the mutex. */
 	int	      releasing; /* Senders must give up; mutex. */
 	unsigned int  randState; /* Backoff randomization (4.1). */
-	QuicBundleCb  cb;
+	QuicRxOps     rx;
 	QuicXmitCb    done;
 	void	     *cbUser;
 	ngtcp2_tstamp lastRefusalNote; /* -L memos, at most one a second. */
@@ -474,17 +513,15 @@ static int sendSessInit(QuicConn *qc)
 
 	init.keepalive = (uint16_t) (s->cfg.idleSec > 1 ? s->cfg.idleSec / 2 : 1);
 	/*
-	 * Never advertise an MRU larger than the receive path enforces
-	 * (QUICCLA_BUFSZ), so a peer is not told it may send more than we
-	 * will accept.
+	 * A segment is streamed into the acquisition window however long
+	 * it is, so the Segment MRU bounds nothing here: it is -S, or
+	 * QUICCLA_BUFSZ, which keeps a bundle's acknowledgments coming.
+	 * The Transfer MRU is what the session will accept (-M).
 	 */
-	init.segmentMru = s->cfg.segmentMru > 0 &&
-					(uint64_t) s->cfg.segmentMru <
-							QUICCLA_BUFSZ ?
-			(uint64_t) s->cfg.segmentMru :
-			QUICCLA_BUFSZ;
+	init.segmentMru = s->cfg.segmentMru > 0 ? (uint64_t) s->cfg.segmentMru :
+						  QUICCLA_BUFSZ;
 	init.datagramMru = 0;
-	init.transferMru = QUICCLA_BUFSZ;
+	init.transferMru = s->cfg.transferMru;
 	isprintf(nodeId, sizeof(nodeId), "ipn:" UVAST_FIELDSPEC ".0",
 			getOwnFqnn());
 	init.nodeId = (const uint8_t *) nodeId;
@@ -610,21 +647,59 @@ static const char *authenticatePeer(QuicConn *qc, const char *claimed)
 static int sendSessTerm(QuicConn *qc, uint8_t reason, int reply);
 
 /*
- * End a session at SESS_INIT with "Init failure", its reason logged
- * already.  It carries no bundle either way (recvStreamDataCb), and a
- * dial it was counts as failed.
+ * Take the memory a session receives in: its acquisition window and
+ * its two reception contexts, fixed for its life.  Called as this node
+ * sends its SESS_INIT, before the peer may send it a transfer, so that
+ * a node short of memory turns the session down rather than failing it
+ * part way through a transfer.  Returns 0, or -1 when the memory cannot
+ * be had (freeConn releases what was).
  */
 
-static int refuseSession(QuicConn *qc)
+static int sessTakeMemory(QuicConn *qc)
 {
 	QuicSession *s = qc->owner;
+	char	     memo[160];
+
+	qc->acqBuf = MTAKE(s->cfg.acqWindow);
+	qc->rxCtx = s->rx.open(s->rx.user);
+	qc->dgCtx = s->rx.open(s->rx.user);
+	if (qc->acqBuf != NULL && qc->rxCtx != NULL && qc->dgCtx != NULL)
+	{
+		return 0;
+	}
+
+	isprintf(memo, sizeof(memo),
+			"[?] quic: no memory for a session's %d-byte"
+			" acquisition window; turning the session down.",
+			s->cfg.acqWindow);
+	writeMemo(memo);
+	return -1;
+}
+
+/*
+ * Turn a session down with SESS_TERM, in place of or after this
+ * node's SESS_INIT (draft 4.10): "Init failure" for a peer that is
+ * not who it may be, "Resource exhaustion" or "Busy" for a node
+ * that cannot take it.  It carries no bundle (recvStreamDataCb), a
+ * dial it was counts as failed, and the connection is closed once the
+ * peer has the SESS_TERM.  Returns sendSessTerm's result.
+ */
+
+static int refuseSession(QuicConn *qc, uint8_t reason)
+{
+	QuicSession *s = qc->owner;
+	int	     result;
 
 	pthread_mutex_lock(&s->mutex);
 	qc->refused = 1;
 	qc->sessState = QSS_ENDING;
 	pthread_cond_broadcast(&s->cond);
 	pthread_mutex_unlock(&s->mutex);
-	return sendSessTerm(qc, QMSG_TERM_INIT_FAILURE, 0);
+	result = sendSessTerm(qc, reason, 0);
+	qc->closing = 1;
+	qc->closeBy = quicNow() + 3 * ngtcp2_conn_get_pto(qc->conn);
+	qc->sigRxLen = 0;
+	return result;
 }
 
 /*
@@ -703,7 +778,7 @@ static int handleSessInit(QuicConn *qc, const QuicSessInit *peer)
 		writeMemoNote("[?] quic: ending a session whose SESS_INIT holds"
 			      " a malformed node ID;",
 				name);
-		return refuseSession(qc);
+		return refuseSession(qc, QMSG_TERM_INIT_FAILURE);
 	}
 
 	why = authenticatePeer(qc, claimed);
@@ -714,7 +789,7 @@ static int handleSessInit(QuicConn *qc, const QuicSessInit *peer)
 				" session.",
 				name, claimed, why);
 		writeMemo(memo);
-		return refuseSession(qc);
+		return refuseSession(qc, QMSG_TERM_INIT_FAILURE);
 	}
 
 	/*
@@ -731,16 +806,23 @@ static int handleSessInit(QuicConn *qc, const QuicSessInit *peer)
 	if (qc->clientRole && qc->peerNode != qc->dialNode)
 	{
 		noteWrongNode(qc);
-		return refuseSession(qc);
+		return refuseSession(qc, QMSG_TERM_INIT_FAILURE);
 	}
 
 	/*
 	 * The passive entity (the peer that accepted the connection)
-	 * replies with its own SESS_INIT.
+	 * replies with its own SESS_INIT, once it has the memory to
+	 * receive in.
 	 */
 
 	if (!qc->clientRole && !qc->sessInitSent)
 	{
+		if (sessTakeMemory(qc) < 0)
+		{
+			refuseSession(qc, QMSG_TERM_RESOURCES);
+			return 0;
+		}
+
 		if (sendSessInit(qc) < 0)
 		{
 			return -1;
@@ -896,11 +978,7 @@ static void refuseBusy(QuicConn *qc)
 			"sessions open (-L %d).",
 			host, qc->owner->cfg.maxSessions);
 	writeMemo(memo);
-	oK(sendSessTerm(qc, QMSG_TERM_BUSY, 0));
-	qc->sessState = QSS_ENDING;
-	qc->closing = 1;
-	qc->closeBy = quicNow() + 3 * ngtcp2_conn_get_pto(qc->conn);
-	qc->sigRxLen = 0;
+	refuseSession(qc, QMSG_TERM_BUSY);
 }
 
 /*
@@ -959,7 +1037,7 @@ static void sessionTick(QuicConn *qc)
 	pthread_mutex_lock(&s->mutex);
 	busy = qc->txHead < qc->txTail;
 	pthread_mutex_unlock(&s->mutex);
-	if (busy || qc->xferActive)
+	if (busy || qc->xferStream >= 0)
 	{
 		qc->lastXfer = now;
 	}
@@ -1028,6 +1106,10 @@ static int sessParseSig(QuicConn *qc)
 			else if (n < 0 || handleSessInit(qc, &init) < 0)
 			{
 				return -1;
+			}
+			else if (qc->closing)
+			{
+				return 0; /* Turned down: nothing more is read. */
 			}
 		}
 		else if (type == QMSG_KEEPALIVE)
@@ -1190,133 +1272,285 @@ static int sessRecvSig(QuicConn *qc, const uint8_t *data, size_t datalen)
 	return sessParseSig(qc);
 }
 
-static int refuseXfer(QuicConn *qc, uint8_t reason, uint64_t txid);
+static int refuseXfer(QuicConn *qc, int64_t stream, uint8_t reason,
+		uint64_t txid);
 
 /*
- * Append one received XFER_SEGMENT's data to the reassembly buffer,
- * delivering the whole bundle on the END segment.
- *
- * A transfer that declares no data is no bundle, and handed to BP it
- * would fail bpContinueAcq's assertion, which by default aborts the
- * daemon: any host that can reach the induct could end every session
- * on the node.  So it is refused as "Not Acceptable" at its START, and
- * the rest of its segments are passed over.
+ * The parse state of the peer's data stream id, taken on its first
+ * octets.  Returns NULL when the peer has more streams than it may.
  */
 
-static int xferReassemble(QuicConn *qc, const QuicXferSegment *seg,
-		const uint8_t *segData)
+static QuicRxStream *rxStreamFor(QuicConn *qc, int64_t id)
+{
+	QuicRxStream *unused = NULL;
+	int	      i;
+
+	for (i = 0; i < QUIC_RX_STREAMS; i++)
+	{
+		if (qc->rxs[i].id == id)
+		{
+			return &qc->rxs[i];
+		}
+
+		if (unused == NULL && qc->rxs[i].id < 0)
+		{
+			unused = &qc->rxs[i];
+		}
+	}
+
+	if (unused != NULL)
+	{
+		memset(unused, 0, sizeof(*unused));
+		unused->id = id;
+		unused->mode = QRX_IDLE;
+	}
+
+	return unused;
+}
+
+/*
+ * Hand what the acquisition window holds to the bundle agent, and with
+ * last the end of the bundle.  Returns 0, or -1 when the bundle agent
+ * cannot take it, which ends the session.
+ */
+
+static int rxFlush(QuicConn *qc, int last)
 {
 	QuicSession *s = qc->owner;
 
+	if (qc->acqLen > 0 && s->rx.append(qc->rxCtx, qc->acqBuf, qc->acqLen) < 0)
+	{
+		return -1;
+	}
+
+	qc->acqLen = 0;
+	return last ? s->rx.end(qc->rxCtx) : 0;
+}
+
+/* Take len octets of the transfer into the window, a window at a time. */
+
+static int rxTake(QuicConn *qc, const uint8_t *data, size_t len)
+{
+	int window = qc->owner->cfg.acqWindow;
+
+	while (len > 0)
+	{
+		size_t n = (size_t) (window - qc->acqLen);
+
+		if (n > len)
+		{
+			n = len;
+		}
+
+		memcpy(qc->acqBuf + qc->acqLen, data, n);
+		qc->acqLen += (int) n;
+		qc->xferLen += n;
+		data += n;
+		len -= n;
+		if (qc->acqLen == window && rxFlush(qc, 0) < 0)
+		{
+			return -1;
+		}
+	}
+
+	return 0;
+}
+
+/*
+ * Abandon the transfer being received, cut short: the bundle agent
+ * lets go of what it took of it.
+ */
+
+static void rxAbandon(QuicConn *qc)
+{
+	if (qc->xferStream >= 0)
+	{
+		qc->owner->rx.cancel(qc->rxCtx);
+		qc->acqLen = 0;
+		qc->xferStream = -1;
+	}
+}
+
+/*
+ * Refuse the transfer that starts on stream rs, and pass over its data.
+ * Returns 0, or -1 when the refusal cannot be queued.
+ */
+
+static int rxRefuse(QuicConn *qc, QuicRxStream *rs, uint8_t reason,
+		const char *why)
+{
+	char memo[160];
+
+	if (why != NULL)
+	{
+		isprintf(memo, sizeof(memo), "[?] quic: %s; refusing it.", why);
+		writeMemo(memo);
+	}
+
+	rs->mode = QRX_DISCARDING;
+	return refuseXfer(qc, rs->id, reason, rs->xferId);
+}
+
+/*
+ * Act on the header of an XFER_SEGMENT that came on stream rs; its data
+ * follows.  A transfer starts receiving at its START unless it is to be
+ * refused:
+ *
+ * - one that declares no data is no bundle, and handed to BP it would
+ *   fail bpContinueAcq's assertion, which by default aborts the daemon:
+ *   any host that can reach the induct could end every session on the
+ *   node.  It is refused as "Not Acceptable";
+ * - one longer than the Transfer MRU this node advertised (draft 4.4)
+ *   is refused as "No Resources", before any of it is acquired;
+ * - one begun while another stream's transfer is being received, which
+ *   a peer that keeps its transfers on one stream at a time never does,
+ *   is refused as "No Resources": a session has one acquisition window.
+ *
+ * Returns 0, -1 for a segment that no transfer can have, which ends the
+ * session, or -2 when the stream is not to be read any more.
+ */
+
+static int rxSegmentStart(QuicConn *qc, QuicRxStream *rs,
+		const QuicXferSegment *seg)
+{
+	QuicSession *s = qc->owner;
+	int	     rc = 0;
+	char	     why[96];
+
 	if (seg->flags & QMSG_FLAG_START)
 	{
-		qc->xferLen = 0;
-		qc->xferBundleLen = seg->bundleLength;
-		qc->xferActive = 1;
-		qc->xferRefused = 0;
-		qc->xferId = seg->transferId;
+		if (rs->mode == QRX_RECEIVING)
+		{
+			rxAbandon(qc); /* Cut short by the next one. */
+		}
+
+		rs->xferId = seg->transferId;
+		if (qc->acqBuf == NULL)
+		{
+			/* Before this node's SESS_INIT: no session yet. */
+
+			rejectMsg(qc, rs->id, QMSG_XFER_SEGMENT,
+					QMSG_REJECT_UNEXPECTED, 1);
+			return -2;
+		}
+
 		if (seg->bundleLength == 0)
 		{
-			writeMemo("[?] quic: got an empty transfer; refusing it.");
-			qc->xferRefused = 1;
-			if (refuseXfer(qc, QMSG_REFUSE_NOT_ACCEPTABLE,
-					    seg->transferId) < 0)
-			{
-				return -1;
-			}
+			rc = rxRefuse(qc, rs, QMSG_REFUSE_NOT_ACCEPTABLE,
+					"got an empty transfer");
+		}
+		else if (seg->bundleLength > s->cfg.transferMru)
+		{
+			isprintf(why, sizeof(why),
+					"got a transfer of %llu octets, past the "
+					"Transfer MRU",
+					(unsigned long long) seg->bundleLength);
+			rc = rxRefuse(qc, rs, QMSG_REFUSE_NO_RESOURCES, why);
+		}
+		else if (qc->xferStream >= 0)
+		{
+			rc = rxRefuse(qc, rs, QMSG_REFUSE_NO_RESOURCES,
+					"got a transfer while receiving one on "
+					"another stream");
+		}
+		else
+		{
+			rs->mode = QRX_RECEIVING;
+			qc->xferStream = rs->id;
+			qc->xferId = seg->transferId;
+			qc->xferBundleLen = seg->bundleLength;
+			qc->xferLen = 0;
+			qc->acqLen = 0;
+		}
+
+		if (rc < 0)
+		{
+			return -1;
 		}
 	}
-
-	if (!qc->xferActive)
+	else if (rs->mode == QRX_IDLE || seg->transferId != rs->xferId)
 	{
-		return -1; /* Segment without a START. */
+		return -1; /* No START, or another transfer before its END. */
 	}
 
-	if (qc->xferRefused)
-	{
-		if (seg->transferId != qc->xferId)
-		{
-			return -1; /* Another transfer before its END. */
-		}
+	/*
+	 * A transfer whose segments sum beyond the bundle length its START
+	 * declared is no bundle either.
+	 */
 
-		if (seg->flags & QMSG_FLAG_END)
+	if (rs->mode == QRX_RECEIVING &&
+			seg->segmentLength > qc->xferBundleLen - qc->xferLen)
+	{
+		return -1;
+	}
+
+	rs->segLeft = seg->segmentLength;
+	rs->segFlags = seg->flags;
+	rs->segId = seg->segmentId;
+	return 0;
+}
+
+/*
+ * All of a segment's data is in: queue a cumulative acknowledgment of
+ * it and, at the END segment, hand the bundle to the bundle agent.
+ * Returns 0, or -1 to end the session.
+ */
+
+static int rxSegmentDone(QuicConn *qc, QuicRxStream *rs)
+{
+	if (rs->mode != QRX_RECEIVING)
+	{
+		if (rs->segFlags & QMSG_FLAG_END)
 		{
-			qc->xferActive = 0;
+			rs->mode = QRX_IDLE;
 		}
 
 		return 0;
 	}
 
-	/*
-	 * Reject a transfer whose segments sum beyond the bundle length
-	 * its START declared, rather than growing without bound.
-	 */
-	if (seg->segmentLength > qc->xferBundleLen ||
-			(uint64_t) qc->xferLen >
-					qc->xferBundleLen - seg->segmentLength)
+	if (rs->segFlags & QMSG_FLAG_END)
 	{
-		return -1;
-	}
-
-	if (qc->xferLen + (int) seg->segmentLength > qc->xferCap)
-	{
-		int newCap = qc->xferCap ? qc->xferCap : QUICCLA_BUFSZ;
-		unsigned char *nb;
-
-		while (newCap < qc->xferLen + (int) seg->segmentLength)
+		if (qc->xferLen != qc->xferBundleLen || rxFlush(qc, 1) < 0)
 		{
-			newCap *= 2;
-		}
-
-		nb = MTAKE(newCap);
-		if (nb == NULL)
-		{
-			return -1;
-		}
-
-		if (qc->xferLen > 0)
-		{
-			memcpy(nb, qc->xfer, qc->xferLen);
-		}
-
-		if (qc->xfer)
-		{
-			MRELEASE(qc->xfer);
-		}
-
-		qc->xfer = nb;
-		qc->xferCap = newCap;
-	}
-
-	memcpy(qc->xfer + qc->xferLen, segData, seg->segmentLength);
-	qc->xferLen += (int) seg->segmentLength;
-
-	/* Queue a cumulative acknowledgement for this segment. */
-
-	qc->ackTransferId = seg->transferId;
-	qc->ackSegId = seg->segmentId;
-	qc->ackFlags = seg->flags;
-	qc->ackCumLen = (uint64_t) qc->xferLen;
-	qc->ackPending = 1;
-
-	if (seg->flags & QMSG_FLAG_END)
-	{
-		qc->xferActive = 0;
-		if ((uint64_t) qc->xferLen != qc->xferBundleLen)
-		{
-			return -1; /* Length mismatch. */
-		}
-
-		if (s->cb && s->cb(s->cbUser, qc->xfer, qc->xferLen) < 0)
-		{
-			return -1;
+			return -1; /* Length mismatch, or BP failed. */
 		}
 
 		qc->stats.received++;
 		qc->stats.octetsReceived += (unsigned long long) qc->xferLen;
+		qc->xferStream = -1;
+		rs->mode = QRX_IDLE;
 	}
 
+	qc->ackStreamId = rs->id;
+	qc->ackTransferId = rs->xferId;
+	qc->ackSegId = rs->segId;
+	qc->ackFlags = rs->segFlags;
+	qc->ackCumLen = qc->xferLen;
+	qc->ackPending = 1;
 	return 0;
+}
+
+/*
+ * The peer's data stream rs has ended (FIN or reset): a transfer of its
+ * that had not reached its END never will.
+ */
+
+static void rxStreamEnded(QuicConn *qc, int64_t id)
+{
+	int i;
+
+	for (i = 0; i < QUIC_RX_STREAMS; i++)
+	{
+		if (qc->rxs[i].id == id)
+		{
+			if (qc->rxs[i].mode == QRX_RECEIVING)
+			{
+				rxAbandon(qc);
+			}
+
+			qc->rxs[i].id = -1;
+		}
+	}
 }
 
 /*
@@ -1380,73 +1614,31 @@ static void noteRefusal(QuicConn *qc, const QuicXferRefuse *ref)
 }
 
 /*
- * Parse the XFER_* messages in buf, *len octets read from a data
- * stream: reassemble and deliver bundles (XFER_SEGMENT), and settle the
- * transfers of the transmission window that an XFER_ACK or XFER_REFUSE
- * reports on.  What was parsed is taken out of buf.  own says the
- * stream is one of this node's, which carries its transfers one way
- * and the peer's answers to them the other: never a transfer of the
- * peer's.
+ * Parse one message other than an XFER_SEGMENT at p, avail octets read
+ * from a data stream: settle the transfers of the transmission window
+ * that an XFER_ACK or XFER_REFUSE reports on, and heed a MSG_REJECT.
+ * Signalling or a message of an unknown type is rejected, and as the
+ * stream's transfers can no longer be told apart from it, nothing more
+ * is read.  Returns the octets the message took, 0 when more are
+ * needed, -1 for a malformed message, which ends the session, or -2
+ * when nothing more is to be read.
  */
 
-static int parseDataStream(QuicConn *qc, unsigned char *buf, int *len,
-		int64_t stream, int own)
+static int parseAnswer(QuicConn *qc, const uint8_t *p, int avail, int64_t stream)
 {
-	int off = 0;
+	int	       type = quicMsgType(p, avail);
+	int	       hdr;
+	QuicXferAck    ack;
+	QuicXferRefuse ref;
+	QuicMsgReject  rej;
+	uint64_t       through;
 
-	while (off < *len)
+	switch (type)
 	{
-		const uint8_t *p = buf + off;
-		int	       avail = *len - off;
-		int	       type = quicMsgType(p, avail);
-		int	       hdr;
-
-		if (type == QMSG_XFER_SEGMENT && !own)
+	case QMSG_XFER_ACK:
+		hdr = quicMsgDecodeXferAck(p, avail, &ack);
+		if (hdr > 0)
 		{
-			QuicXferSegment seg;
-
-			hdr = quicMsgDecodeXferSegmentHdr(p, avail, &seg);
-			if (hdr == 0)
-			{
-				break; /* Need more octets. */
-			}
-
-			if (hdr < 0 || seg.segmentLength > QUICCLA_BUFSZ ||
-					seg.bundleLength > QUICCLA_BUFSZ)
-			{
-				return -1;
-			}
-
-			if ((uint64_t) (avail - hdr) < seg.segmentLength)
-			{
-				break; /* Segment data not all here yet. */
-			}
-
-			if (xferReassemble(qc, &seg, p + hdr) < 0)
-			{
-				return -1;
-			}
-
-			off += hdr + (int) seg.segmentLength;
-		}
-		else if (type == QMSG_XFER_ACK)
-		{
-			QuicXferAck ack;
-			uint64_t    through;
-
-			hdr = quicMsgDecodeXferAck(p, avail, &ack);
-			if (hdr == 0)
-			{
-				break;
-			}
-
-			if (hdr < 0)
-			{
-				return -1;
-			}
-
-			off += hdr;
-
 			/*
 			 * The peer has a bundle whole once it acknowledges
 			 * the END segment, and every earlier one as soon as
@@ -1461,22 +1653,13 @@ static int parseDataStream(QuicConn *qc, unsigned char *buf, int *len,
 
 			txSettle(qc, through, 0, 0);
 		}
-		else if (type == QMSG_XFER_REFUSE)
+
+		return hdr;
+
+	case QMSG_XFER_REFUSE:
+		hdr = quicMsgDecodeXferRefuse(p, avail, &ref);
+		if (hdr > 0)
 		{
-			QuicXferRefuse ref;
-
-			hdr = quicMsgDecodeXferRefuse(p, avail, &ref);
-			if (hdr == 0)
-			{
-				break;
-			}
-
-			if (hdr < 0)
-			{
-				return -1;
-			}
-
-			off += hdr;
 			noteRefusal(qc, &ref);
 
 			/*
@@ -1491,70 +1674,53 @@ static int parseDataStream(QuicConn *qc, unsigned char *buf, int *len,
 					ref.reason != QMSG_REFUSE_COMPLETED,
 					ref.transferId);
 		}
-		else if (type == QMSG_MSG_REJECT)
+
+		return hdr;
+
+	case QMSG_MSG_REJECT:
+		/* Sent back on the stream of what it rejects. */
+
+		hdr = quicMsgDecodeMsgReject(p, avail, &rej);
+		if (hdr > 0)
 		{
-			/* Sent back on the stream of what it rejects. */
-
-			QuicMsgReject rej;
-
-			hdr = quicMsgDecodeMsgReject(p, avail, &rej);
-			if (hdr == 0)
-			{
-				break;
-			}
-
-			if (hdr < 0)
-			{
-				return -1;
-			}
-
-			off += hdr;
 			handleMsgReject(qc, &rej);
 		}
-		else
-		{
-			/*
-			 * Signalling on a data stream, or a message of a
-			 * type unknown: the stream's transfers can no
-			 * longer be told apart from it.
-			 */
 
-			rejectMsg(qc, stream, (uint8_t) type,
-					type >= QMSG_SESS_INIT && type <= QMSG_MSG_REJECT ?
-							QMSG_REJECT_UNEXPECTED :
-							QMSG_REJECT_UNKNOWN,
-					1);
-			*len = 0;
-			return 0;
-		}
+		return hdr;
+
+	case -1:
+		return 0;
+
+	default:
+		rejectMsg(qc, stream, (uint8_t) type,
+				type >= QMSG_SESS_INIT && type <= QMSG_MSG_REJECT ?
+						QMSG_REJECT_UNEXPECTED :
+						QMSG_REJECT_UNKNOWN,
+				1);
+		return -2;
 	}
-
-	if (off > 0)
-	{
-		memmove(buf, buf + off, *len - off);
-		*len -= off;
-	}
-
-	return 0;
 }
 
 /*
  * Read the peer's answers on one of this node's data streams, apart
  * from its transfers on its own streams: QUIC delivers each stream in
  * order but the streams in any order, so in one buffer an XFER_ACK could
- * land in the middle of one of the peer's XFER_SEGMENTs.
+ * land in the middle of one of the peer's XFER_SEGMENTs.  A transfer of
+ * the peer's on this node's stream is rejected as "Unexpected".
  */
 
 static int recvResponses(QuicConn *qc, int64_t stream, const uint8_t *data,
 		size_t datalen)
 {
+	int off;
+	int n;
+
 	while (datalen > 0 && !qc->closing)
 	{
-		size_t n = (size_t) (QUIC_RESP_BUFSZ - qc->respLen);
-
-		if (n > datalen)
+		n = QUIC_RESP_BUFSZ - qc->respLen;
+		if ((size_t) n > datalen)
 		{
-			n = datalen;
+			n = (int) datalen;
 		}
 
 		if (n == 0)
@@ -1562,14 +1728,143 @@ static int recvResponses(QuicConn *qc, int64_t stream, const uint8_t *data,
 			return -1; /* Cannot happen: every answer fits. */
 		}
 
-		memcpy(qc->respBuf + qc->respLen, data, n);
-		qc->respLen += (int) n;
+		memcpy(qc->respBuf + qc->respLen, data, (size_t) n);
+		qc->respLen += n;
 		data += n;
-		datalen -= n;
-		if (parseDataStream(qc, qc->respBuf, &qc->respLen, stream, 1) < 0)
+		datalen -= (size_t) n;
+		for (off = 0; off < qc->respLen; off += n)
 		{
-			return -1;
+			n = parseAnswer(qc, qc->respBuf + off,
+					qc->respLen - off, stream);
+			if (n == 0)
+			{
+				break; /* Need more octets. */
+			}
+
+			if (n < 0)
+			{
+				qc->respLen = 0;
+				return n == -1 ? -1 : 0;
+			}
 		}
+
+		memmove(qc->respBuf, qc->respBuf + off,
+				(size_t) (qc->respLen - off));
+		qc->respLen -= off;
+	}
+
+	return 0;
+}
+
+/*
+ * Parse the message whose header is being read on the peer's data
+ * stream rs.  Returns as parseAnswer does.
+ */
+
+static int rxStreamMsg(QuicConn *qc, QuicRxStream *rs)
+{
+	QuicXferSegment seg;
+	int		hdr;
+	int		rc;
+
+	if (quicMsgType(rs->hdr, rs->hdrLen) != QMSG_XFER_SEGMENT)
+	{
+		return parseAnswer(qc, rs->hdr, rs->hdrLen, rs->id);
+	}
+
+	hdr = quicMsgDecodeXferSegmentHdr(rs->hdr, rs->hdrLen, &seg);
+	if (hdr <= 0)
+	{
+		return hdr;
+	}
+
+	rc = rxSegmentStart(qc, rs, &seg);
+	if (rc == 0 && rs->segLeft == 0)
+	{
+		rc = rxSegmentDone(qc, rs);
+	}
+
+	return rc < 0 ? rc : hdr;
+}
+
+/*
+ * Read the octets that came on one of the peer's data streams: message
+ * headers through the stream's header buffer, and the data of each
+ * XFER_SEGMENT straight into the session's acquisition window.
+ * Returns 0, or -1 to end the session.
+ */
+
+static int recvTransfers(QuicConn *qc, int64_t stream, const uint8_t *data,
+		size_t len)
+{
+	QuicRxStream *rs = rxStreamFor(qc, stream);
+	size_t	      take;
+	int	      old;
+	int	      used;
+
+	if (rs == NULL)
+	{
+		return -1; /* More streams than the peer may open. */
+	}
+
+	while (len > 0 && !qc->closing)
+	{
+		if (rs->segLeft > 0)
+		{
+			take = len < rs->segLeft ? len : (size_t) rs->segLeft;
+			if (rs->mode == QRX_RECEIVING &&
+					rxTake(qc, data, take) < 0)
+			{
+				return -1;
+			}
+
+			rs->segLeft -= take;
+			data += take;
+			len -= take;
+			if (rs->segLeft == 0 && rxSegmentDone(qc, rs) < 0)
+			{
+				return -1;
+			}
+
+			continue;
+		}
+
+		old = rs->hdrLen;
+		take = (size_t) (QUIC_HDR_BUFSZ - old);
+		if (take > len)
+		{
+			take = len;
+		}
+
+		memcpy(rs->hdr + old, data, take);
+		rs->hdrLen += (int) take;
+		used = rxStreamMsg(qc, rs);
+		if (used < 0)
+		{
+			return used == -1 ? -1 : 0;
+		}
+
+		if (used == 0)
+		{
+			if (rs->hdrLen == QUIC_HDR_BUFSZ)
+			{
+				/* A header this long has items we cannot hold. */
+
+				rejectMsg(qc, stream, rs->hdr[0],
+						QMSG_REJECT_UNSUPPORTED, 1);
+				return 0;
+			}
+
+			data += take;
+			len -= take;
+			continue;
+		}
+
+		/* The message ends within what was just copied. */
+
+		data += (size_t) (used - old);
+		len -= (size_t) (used - old);
+		rs->hdrLen = 0;
 	}
 
 	return 0;
@@ -1582,7 +1877,6 @@ static int recvStreamDataCb(ngtcp2_conn *conn, uint32_t flags,
 	QuicConn *qc = user_data;
 
 	(void) conn;
-	(void) flags;
 	(void) offset;
 	(void) stream_user_data;
 
@@ -1608,7 +1902,8 @@ static int recvStreamDataCb(ngtcp2_conn *conn, uint32_t flags,
 			return NGTCP2_ERR_CALLBACK_FAILURE;
 		}
 	}
-	else if (datalen > 0)
+	else if (stream_id != QUICCL_SIG_STREAM &&
+			(stream_id & 1) != (qc->clientRole ? 0 : 1))
 	{
 		/*
 		 * Bundles come only over a session whose SESS_INITs have
@@ -1624,49 +1919,38 @@ static int recvStreamDataCb(ngtcp2_conn *conn, uint32_t flags,
 			return NGTCP2_ERR_CALLBACK_FAILURE;
 		}
 
-		/*
-		 * One of the peer's data streams carries its bundles;
-		 * track the current transfer's stream so XFER_ACKs go
-		 * back on it.  Transfers do not interleave - a sender
-		 * keeps its whole window on one stream - so a single
-		 * reassembly buffer suffices across the priority streams.
-		 */
+		/* One of the peer's data streams carries its transfers. */
 
-		qc->ackStreamId = stream_id;
-
-		if (qc->rxLen + (int) datalen > qc->rxCap)
-		{
-			int	       newCap = qc->rxCap * 2;
-			unsigned char *nb;
-
-			while (newCap < qc->rxLen + (int) datalen)
-			{
-				newCap *= 2;
-			}
-
-			nb = MTAKE(newCap);
-			if (nb == NULL)
-			{
-				return NGTCP2_ERR_CALLBACK_FAILURE;
-			}
-
-			memcpy(nb, qc->rxBuf, qc->rxLen);
-			MRELEASE(qc->rxBuf);
-			qc->rxBuf = nb;
-			qc->rxCap = newCap;
-		}
-
-		memcpy(qc->rxBuf + qc->rxLen, data, datalen);
-		qc->rxLen += (int) datalen;
-
-		if (parseDataStream(qc, qc->rxBuf, &qc->rxLen, stream_id, 0) < 0)
+		if (datalen > 0 && recvTransfers(qc, stream_id, data, datalen) < 0)
 		{
 			return NGTCP2_ERR_CALLBACK_FAILURE;
+		}
+
+		if (flags & NGTCP2_STREAM_DATA_FLAG_FIN)
+		{
+			rxStreamEnded(qc, stream_id);
 		}
 	}
 
 	ngtcp2_conn_extend_max_offset(conn, datalen);
 	ngtcp2_conn_extend_max_stream_offset(conn, stream_id, datalen);
+	return 0;
+}
+
+/*
+ * The peer reset one of its data streams: a transfer on it is cut
+ * short.
+ */
+
+static int streamResetCb(ngtcp2_conn *conn, int64_t stream_id,
+		uint64_t final_size, uint64_t app_error_code, void *user_data,
+		void *stream_user_data)
+{
+	(void) conn;
+	(void) final_size;
+	(void) app_error_code;
+	(void) stream_user_data;
+	rxStreamEnded(user_data, stream_id);
 	return 0;
 }
 
@@ -1816,9 +2100,14 @@ unreliable service; dropping it.");
 	if (qc->dgRxCount == qc->dgRxTotal) /* Every segment now present. */
 	{
 		qc->dgRxActive = 0;
-		if (s->cb &&
-				s->cb(s->cbUser, qc->dgRxBuf,
-						(int) qc->dgRxBundleLen) < 0)
+		if (qc->dgCtx == NULL)
+		{
+			return 0; /* Before the session: dropped. */
+		}
+
+		if (s->rx.append(qc->dgCtx, qc->dgRxBuf,
+				    (int) qc->dgRxBundleLen) < 0 ||
+				s->rx.end(qc->dgCtx) < 0)
 		{
 			return -1;
 		}
@@ -1930,6 +2219,7 @@ static void setCallbacks(ngtcp2_callbacks *cb, int isServer)
 	cb->handshake_completed = handshakeDoneCb;
 	cb->recv_stream_data = recvStreamDataCb;
 	cb->acked_stream_data_offset = ackedOffsetCb;
+	cb->stream_reset = streamResetCb;
 	cb->recv_datagram = recvDatagramCb;
 	cb->rand = randCb;
 	cb->get_new_connection_id = getNewCidCb;
@@ -2069,7 +2359,7 @@ static void prepareAck(QuicConn *qc)
  * Returns 0, or -1 when the refusal cannot be queued.
  */
 
-static int refuseXfer(QuicConn *qc, uint8_t reason, uint64_t txid)
+static int refuseXfer(QuicConn *qc, int64_t stream, uint8_t reason, uint64_t txid)
 {
 	QuicXferRefuse ref;
 	unsigned char *at;
@@ -2077,8 +2367,7 @@ static int refuseXfer(QuicConn *qc, uint8_t reason, uint64_t txid)
 
 	prepareAck(qc);
 	if (qc->ackPending ||
-			(at = revRoom(qc, qc->ackStreamId,
-					 QMSG_XFER_REFUSE_MAX)) == NULL)
+			(at = revRoom(qc, stream, QMSG_XFER_REFUSE_MAX)) == NULL)
 	{
 		writeMemo("[?] quic: no room to refuse a transfer; ending the \
 session.");
@@ -2494,14 +2783,19 @@ static void freeConn(QuicConn *qc)
 		quicTlsConnFree(qc->tls);
 	}
 
-	if (qc->rxBuf)
+	if (qc->rxCtx)
 	{
-		MRELEASE(qc->rxBuf);
+		qc->owner->rx.close(qc->rxCtx); /* Cancels a bundle begun. */
 	}
 
-	if (qc->xfer)
+	if (qc->dgCtx)
 	{
-		MRELEASE(qc->xfer);
+		qc->owner->rx.close(qc->dgCtx);
+	}
+
+	if (qc->acqBuf)
+	{
+		MRELEASE(qc->acqBuf);
 	}
 
 	if (qc->sigTx)
@@ -2572,14 +2866,16 @@ static void freeConn(QuicConn *qc)
 }
 
 /*
- * Take a new connection's memory: the connection itself, its receive
- * buffer and its transmission window's cfg.txWindow slots, each fixed
- * for its life.  Returns NULL when working memory is short.
+ * Take a new connection's memory: the connection itself and its
+ * transmission window's cfg.txWindow slots, each fixed for its life;
+ * what it receives in is taken with the session (sessTakeMemory).
+ * Returns NULL when working memory is short.
  */
 
 static QuicConn *newConn(QuicSession *s)
 {
 	QuicConn *qc = MTAKE(sizeof(QuicConn));
+	int	  i;
 
 	if (qc == NULL)
 	{
@@ -2592,10 +2888,14 @@ static QuicConn *newConn(QuicSession *s)
 	qc->ackStreamId = -1;
 	qc->dataStreams[0] = qc->dataStreams[1] = qc->dataStreams[2] =
 			qc->dataStreams[3] = -1;
-	qc->rxCap = QUICCLA_BUFSZ;
-	qc->rxBuf = MTAKE(qc->rxCap);
+	qc->xferStream = -1;
+	for (i = 0; i < QUIC_RX_STREAMS; i++)
+	{
+		qc->rxs[i].id = -1;
+	}
+
 	qc->tx = MTAKE(sizeof(QuicTxSlot) * (size_t) s->cfg.txWindow);
-	if (qc->rxBuf == NULL || qc->tx == NULL)
+	if (qc->tx == NULL)
 	{
 		freeConn(qc);
 		return NULL;
@@ -2671,12 +2971,24 @@ static void perConnBringup(QuicConn *qc)
 	QuicSession *s = qc->owner;
 	int	     i;
 
-	if (qc->clientRole && qc->handshakeDone && !qc->sessInitSent)
+	if (qc->clientRole && qc->handshakeDone && !qc->sessInitSent &&
+			qc->sessState == QSS_CONNECTING)
 	{
 		int64_t sid;
 
-		if (ngtcp2_conn_open_bidi_stream(qc->conn, &sid, qc) != 0 ||
-				sendSessInit(qc) < 0)
+		if (ngtcp2_conn_open_bidi_stream(qc->conn, &sid, qc) != 0)
+		{
+			qc->failed = 1;
+			return;
+		}
+
+		if (sessTakeMemory(qc) < 0)
+		{
+			refuseSession(qc, QMSG_TERM_RESOURCES);
+			return;
+		}
+
+		if (sendSessInit(qc) < 0)
 		{
 			qc->failed = 1;
 			return;
@@ -2700,7 +3012,7 @@ static void perConnBringup(QuicConn *qc)
 	}
 }
 
-QuicSession *quicEngineStart(const QuicClaConfig *cfg, QuicBundleCb cb,
+QuicSession *quicEngineStart(const QuicClaConfig *cfg, const QuicRxOps *rx,
 		QuicXmitCb done, void *user)
 {
 	QuicSession	*s;
@@ -2730,7 +3042,17 @@ QuicSession *quicEngineStart(const QuicClaConfig *cfg, QuicBundleCb cb,
 		s->cfg.txWindowBytes = QUIC_TX_WINDOW_BYTES;
 	}
 
-	s->cb = cb;
+	if (s->cfg.transferMru == 0)
+	{
+		s->cfg.transferMru = UINT64_MAX;
+	}
+
+	if (s->cfg.acqWindow < QUIC_ACQ_WINDOW_MIN)
+	{
+		s->cfg.acqWindow = QUIC_ACQ_WINDOW;
+	}
+
+	s->rx = *rx;
 	s->done = done;
 	s->cbUser = user;
 	s->fd = -1;

@@ -13,6 +13,8 @@
 #define QUICCLA_H
 
 #include <errno.h>
+#include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include "contribnum.h"
@@ -80,6 +82,15 @@ extern "C" {
  * found no session (seconds).
  */
 #define QUIC_RETRY_MAX_SEC    5
+
+/*
+ * Reception: a session receives a bundle into a window of this many
+ * octets and hands it to ION's acquisition a window at a time, so a
+ * bundle of any size is received in fixed memory; -M sets the window.
+ */
+#define QUIC_ACQ_WINDOW	      (256 * 1024)
+#define QUIC_ACQ_WINDOW_MIN   4096
+#define QUIC_ACQ_WINDOW_MAX   (1 << 30)
 
 #define QUIC_MAX_HOST_LEN     256
 #define QUIC_MAX_PATH_LEN     1024
@@ -152,6 +163,13 @@ typedef struct
 
 	/* -B: id-kp-bundleSecurity in the peer's EKU, a QUIC_POL_ value. */
 	int ekuPolicy;
+
+	/*
+	 * -M: the largest bundle accepted (0: ION's reception budget), and
+	 * the octets of one acquired at a time.
+	 */
+	uint64_t transferMru;
+	int	 acqWindow;
 } QuicClaConfig;
 
 /*
@@ -262,6 +280,51 @@ static inline int parseQuicTxWindow(const char *arg, QuicClaConfig *cfg)
 }
 
 /*
+ * Parse -M's "mru[:window]": the largest bundle accepted, 0 for no
+ * limit, and the acquisition window.  Omitting ":window" leaves the
+ * window at its default.  Returns 0, or -1.
+ */
+static inline int parseQuicMru(const char *arg, QuicClaConfig *cfg)
+{
+	char		  *end;
+	unsigned long long mru;
+	long		   window = cfg->acqWindow;
+
+	if (*arg < '0' || *arg > '9')
+	{
+		return -1;
+	}
+
+	errno = 0;
+	mru = strtoull(arg, &end, 10);
+	if (errno != 0)
+	{
+		return -1;
+	}
+
+	if (*end == ':')
+	{
+		arg = end + 1;
+		errno = 0;
+		window = strtol(arg, &end, 10);
+		if (errno != 0 || end == arg || window < QUIC_ACQ_WINDOW_MIN ||
+				window > QUIC_ACQ_WINDOW_MAX)
+		{
+			return -1;
+		}
+	}
+
+	if (*end != '\0')
+	{
+		return -1;
+	}
+
+	cfg->transferMru = mru == 0 ? UINT64_MAX : (uint64_t) mru;
+	cfg->acqWindow = (int) window;
+	return 0;
+}
+
+/*
  * The name -G gives a congestion controller, a QUIC_CC_ value.
  */
 static inline const char *quicCcName(int ccAlgo)
@@ -347,13 +410,16 @@ static inline int parseQuicPolicy(const char *arg, int *policy)
  *                  none
  *   -B <policy>    id-kp-bundleSecurity: require, prefer (default), none
  *   -u             use the unreliable (QUIC datagram) service
- *   -S <bytes>     advertised Segment MRU (default = max bundle size)
+ *   -S <bytes>     advertised Segment MRU (default 262144)
  *   -r <bytes>     UDP socket receive buffer (SO_RCVBUF; 0 = OS default)
  *   -w <bytes>     UDP socket send buffer (SO_SNDBUF; 0 = OS default)
  *   -t <seconds>   idle timeout (default 30)
  *   -W <count>[:<bytes>]  transfers, and octets of their frames, that
  *                  may await acknowledgment on one session at once
  *                  (default 64:262144)
+ *   -M <mru>[:<window>]  largest bundle accepted (0: no limit; default
+ *                  ION's reception budget), and the octets of one
+ *                  acquired at a time (default 262144)
  *
  * Scans the options in argv[1..argc-2]; ION appends the duct name as
  * the final argument (the host), which the caller consumes.
@@ -372,6 +438,7 @@ static inline int parseQuicArgs(int argc, char *argv[], QuicClaConfig *cfg)
 	cfg->txWindowBytes = QUIC_TX_WINDOW_BYTES;
 	cfg->ccAlgo = QUIC_CC_CUBIC;
 	cfg->ekuPolicy = QUIC_POL_PREFER;
+	cfg->acqWindow = QUIC_ACQ_WINDOW;
 	istrcpy(cfg->alpn, QUIC_ALPN, QUIC_MAX_ALPN_LEN);
 
 	for (i = 1; i < argc - 1; i++)
@@ -465,6 +532,15 @@ static inline int parseQuicArgs(int argc, char *argv[], QuicClaConfig *cfg)
 			if (parseQuicTxWindow(argv[++i], cfg) < 0)
 			{
 				putErrmsg("quiccla: bad -W window.", argv[i]);
+				return -1;
+			}
+		}
+		else if (strcmp(argv[i], "-M") == 0 && i + 1 < argc)
+		{
+			if (parseQuicMru(argv[++i], cfg) < 0)
+			{
+				putErrmsg("quiccla: bad -M mru[:window].",
+						argv[i]);
 				return -1;
 			}
 		}

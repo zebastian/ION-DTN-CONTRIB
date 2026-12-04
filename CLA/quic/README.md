@@ -58,6 +58,19 @@ whether `quiccla` accepted it or opened it.
   answers on this node's data streams are read apart from the peer's own
   transfers on its streams: QUIC orders each stream but not the streams
   between them, so in one buffer an answer could split a segment.
+- **Reception in fixed memory:** a session gathers the transfer it is
+  receiving into an acquisition window (256 KiB, `-M`) and hands it to ION
+  a window at a time, so a bundle may be larger than any buffer the session
+  has. The window is taken as the session is set up, as this node sends its
+  `SESS_INIT`; a node that can't have it turns the session down with
+  `SESS_TERM` "Resource exhaustion". `SESS_INIT` advertises the real
+  Transfer MRU: by default what ION will accept, the node's inbound ZCO
+  budget, logged at start-up. A transfer past it is refused with
+  `XFER_REFUSE` "No Resources" at its START segment, before any of it is
+  acquired, and its other segments are passed over. A session receives one
+  transfer at a time: a peer that keeps its transfers on one stream at a
+  time, as `quiccla` does, never notices, while a transfer begun on another
+  stream while one is under way is refused "No Resources" too.
 - **Pacing:** packets leave at the congestion controller's rate (ngtcp2's
   pacing: BBR sets a rate of its own; CUBIC and Reno set none, so it is the
   window per round trip times 1.25), at most one send quantum (64 KiB for
@@ -122,7 +135,8 @@ whether `quiccla` accepted it or opened it.
 | KEEPALIVE, SESS_TERM | implemented |
 | Session limit, SESS_TERM "Busy" | implemented (`-L`, plus a per-address cap on sessions in negotiation) |
 | MSG_REJECT (Table 8 codes, sent and received) | implemented |
-| Reliable XFER_SEGMENT / XFER_ACK / XFER_REFUSE | implemented (REFUSE sent for an empty transfer) |
+| Reliable XFER_SEGMENT / XFER_ACK / XFER_REFUSE | implemented (REFUSE sent for an empty transfer, one past the Transfer MRU, or one begun on a second stream) |
+| Transfer MRU (SESS_INIT) | advertised and enforced (`-M`; default the node's inbound ZCO budget) |
 | Four-stream priority mapping (4/8/12/16) | implemented (by ECOS ordinal) |
 | Unreliable service (QUIC DATAGRAM) | implemented (`-u`) |
 | Notified service (datagram + per-segment ACK) | **not implemented** |
@@ -290,8 +304,9 @@ authentication (default `require`; `-n` implies `none`),
 never), `-L` session limit (default 64), `-u` unreliable (datagram)
 service, `-r`/`-w` UDP socket receive/send buffer sizes in bytes
 (`SO_RCVBUF`/`SO_SNDBUF`; 0 = OS default), `-W count[:bytes]` transmission
-window (default `64:262144`), `-G reno|cubic|bbr` congestion control
-(default `cubic`).
+window (default `64:262144`), `-M mru[:window]` the largest bundle accepted
+(default ION's reception budget, `0` no limit) and the acquisition window
+(default 262144), `-G reno|cubic|bbr` congestion control (default `cubic`).
 
 `-W` bounds how many transfers, and how many octets of their frames, may
 await acknowledgement on one session at once. A session carries about one
@@ -304,7 +319,9 @@ them as no less than 256 KiB), so give both ends the same `-W`. The memory
 this takes, per session:
 
 - ION working memory: the frames, at most the `-W` octets (or one largest
-  bundle, if that is more), plus 48 bytes per transfer slot.
+  bundle, if that is more), plus 48 bytes per transfer slot; and the `-M`
+  acquisition window with two of ION's acquisition areas, taken as the
+  session is set up.
 - Heap, in ngtcp2: whatever arrives out of order, at most the connection's
   credit, four times the `-W` octets, held only until the gap is filled.
 
@@ -406,7 +423,10 @@ bench/bench-quic-impaired    throughput over a delayed, lossy link, per
   `-L 1` refusing a second session with "Busy", and five peers from one
   address getting four sessions in negotiation. Phases 1, 3 and 4 also
   check each session's counts as it ends. Phase 7 has the peer acknowledge
-  a bundle while one of its own segments is half sent.
+  a bundle while one of its own segments is half sent. Phase 8 sends a
+  1 MiB bundle through a 64 KiB acquisition window, a transfer past the
+  `-M` Transfer MRU (refused "No Resources"), and dials a node that has no
+  memory for the window (`SESS_TERM` "Resource exhaustion").
 - `tests/nodeid-quic` — two nodes: node 2 opens a session to node 1 and
   sends it a bundle, and node 1, whose plan for node 2 names an address
   where nothing answers, can answer only over that session. With

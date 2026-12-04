@@ -37,15 +37,24 @@
 #include "zco.h"
 
 /*
- * Receive-side state: the acquisition work area and attendant into which
- * every inbound bundle (on any connection) is injected.
+ * Receive-side state: the induct whose acquisition areas every inbound
+ * bundle (on any connection) is acquired into, and the attendant that
+ * lets an acquisition wait for reception space.
  */
 
 typedef struct
 {
-	AcqWorkArea *work;
+	VInduct	    *vduct;
 	ReqAttendant attendant;
 } ReceiverParms;
+
+/* One reception context of a session: an acquisition area of its own. */
+
+typedef struct
+{
+	AcqWorkArea *work;
+	int	     begun; /* bpBeginAcq called for the bundle. */
+} RxContext;
 
 /*
  * One egress neighbour: a node reachable via a quic outduct.  A sender
@@ -83,28 +92,122 @@ static void interruptThread(int signum)
 }
 
 /*
- * Inject one reassembled bundle into ION.  bpContinueAcq is given the
- * attendant so that, when ZCO reception space is exhausted, it blocks
- * until space frees rather than dropping the bundle; that stalls the
- * engine's I/O thread and so backpressures the QUIC sender.  Runs on
- * the engine I/O thread.  Returns 0 on success, -1 to fail the
- * connection.
+ * Reception into ION.  Each session has acquisition areas of its own,
+ * taken when it is established, and a bundle is handed to one a window
+ * at a time.  bpContinueAcq is given the attendant so that, when ZCO
+ * reception space is exhausted, it blocks until space frees rather than
+ * dropping the bundle; that stalls the engine's I/O thread and so
+ * backpressures the QUIC sender.
  */
 
-static int acquireBundle(void *user, unsigned char *bundle, int len)
+static void *rxOpen(void *user)
 {
 	ReceiverParms *rx = user;
+	RxContext     *ctx = MTAKE(sizeof(RxContext));
 
-	if (bpBeginAcq(rx->work, 0, NULL) < 0 ||
-			bpContinueAcq(rx->work, (char *) bundle, len,
-					&rx->attendant, 0) < 0 ||
-			bpEndAcq(rx->work) < 0)
+	if (ctx == NULL)
 	{
-		putErrmsg("quiccla: can't acquire bundle.", NULL);
+		return NULL;
+	}
+
+	ctx->begun = 0;
+	ctx->work = bpGetAcqArea(rx->vduct);
+	if (ctx->work == NULL)
+	{
+		MRELEASE(ctx);
+		return NULL;
+	}
+
+	return ctx;
+}
+
+static int rxAppend(void *c, const unsigned char *data, int len)
+{
+	RxContext *ctx = c;
+
+	if (!ctx->begun)
+	{
+		if (bpBeginAcq(ctx->work, 0, NULL) < 0)
+		{
+			putErrmsg("quiccla: can't begin acquisition.", NULL);
+			return -1;
+		}
+
+		ctx->begun = 1;
+	}
+
+	if (bpContinueAcq(ctx->work, (char *) (uintptr_t) data, len,
+			    &Rx.attendant, 0) < 0)
+	{
+		putErrmsg("quiccla: can't acquire bundle.", itoa(len));
 		return -1;
 	}
 
 	return 0;
+}
+
+static int rxEnd(void *c)
+{
+	RxContext *ctx = c;
+
+	ctx->begun = 0;
+	if (bpEndAcq(ctx->work) < 0)
+	{
+		putErrmsg("quiccla: can't end acquisition.", NULL);
+		return -1;
+	}
+
+	return 0;
+}
+
+static void rxCancel(void *c)
+{
+	RxContext *ctx = c;
+
+	if (ctx->begun)
+	{
+		oK(bpCancelAcq(ctx->work));
+		ctx->begun = 0;
+	}
+}
+
+static void rxClose(void *c)
+{
+	RxContext *ctx = c;
+
+	rxCancel(ctx);
+	bpReleaseAcqArea(ctx->work);
+	MRELEASE(ctx);
+}
+
+/*
+ * Fill in the Transfer MRU the operator left to us - what ION will
+ * accept, the node's reception ZCO budget, as tcpv4cla does - and say
+ * what it and the window came to: an operator reading the log should
+ * not have to work out what this induct tells its peers.
+ */
+
+static void resolveTransferMru(QuicClaConfig *cfg)
+{
+	Sdr    sdr = getIonsdr();
+	double budget;
+	char   txt[160];
+
+	if (cfg->transferMru == 0)
+	{
+		CHKVOID(sdr_begin_xn(sdr)); /* Just to lock memory. */
+		budget = zco_get_max_heap_occupancy(sdr, ZcoInbound) +
+				zco_get_max_file_occupancy(sdr, ZcoInbound) +
+				zco_get_max_bulk_occupancy(sdr, ZcoInbound);
+		sdr_exit_xn(sdr);
+		cfg->transferMru = budget > 0.0 ? (uint64_t) budget : UINT64_MAX;
+	}
+
+	isprintf(txt, sizeof(txt),
+			"[i] quiccla: Transfer MRU " UVAST_FIELDSPEC
+			", acquisition window %d bytes.",
+			(uvast) cfg->transferMru, cfg->acqWindow);
+	writeMemo(txt);
 }
 
 /*
@@ -613,6 +716,7 @@ int main(int argc, char *argv[])
 	VInduct	     *vduct;
 	PsmAddress    vductElt;
 	QuicClaConfig cfg;
+	QuicRxOps     rxOps;
 	char	      hostName[QUIC_MAX_HOST_LEN];
 	QuicNeighbor *nb;
 
@@ -621,11 +725,14 @@ int main(int argc, char *argv[])
 		PUTS("Usage: quiccla -c cert -k key [-C cafile] [-R crlfile] "
 		     "[-n] [-E require|prefer|none] [-B require|prefer|none] "
 		     "[-u] [-A alpn] [-t idlesec] [-I sessidlesec] "
-		     "[-L sessions] [-W count[:bytes]] "
+		     "[-L sessions] [-W count[:bytes]] [-M mru[:window]] "
 		     "[-G reno|cubic|bbr] <host[:port]>");
 		PUTS("  -E: whether a peer's certificate must name the node "
 		     "it claims to be before bundles are routed to it "
 		     "(default require; -n implies none).");
+		PUTS("  -M sets the largest bundle accepted (default ION's "
+		     "reception budget, 0 no limit) and the octets of one "
+		     "received at a time (default 262144).");
 		PUTS("  -L bounds the sessions open at once (default 64); "
 		     "one past it is refused with SESS_TERM \"Busy\".");
 		PUTS("  -I ends a session that has carried no transfer "
@@ -681,31 +788,31 @@ int main(int argc, char *argv[])
 	}
 
 	/*
-	 * Set up the shared acquisition area and attendant into which
-	 * every inbound bundle is injected.
+	 * Set up the attendant that lets an acquisition wait for
+	 * reception space; each session takes acquisition areas of its
+	 * own from the induct.
 	 */
 
 	memset((char *) &Rx, 0, sizeof(Rx));
-	Rx.work = bpGetAcqArea(vduct);
-	if (Rx.work == NULL)
-	{
-		putErrmsg("quiccla can't get acquisition work area.", NULL);
-		return -1;
-	}
-
+	Rx.vduct = vduct;
 	if (ionStartAttendant(&Rx.attendant) < 0)
 	{
 		putErrmsg("quiccla can't initialize blocking acquisition.", NULL);
-		bpReleaseAcqArea(Rx.work);
 		return -1;
 	}
 
-	Engine = quicEngineStart(&cfg, acquireBundle, xmitDone, &Rx);
+	resolveTransferMru(&cfg);
+	rxOps.open = rxOpen;
+	rxOps.append = rxAppend;
+	rxOps.end = rxEnd;
+	rxOps.cancel = rxCancel;
+	rxOps.close = rxClose;
+	rxOps.user = &Rx;
+	Engine = quicEngineStart(&cfg, &rxOps, xmitDone, NULL);
 	if (Engine == NULL)
 	{
 		putErrmsg("quiccla: can't start QUIC engine.", NULL);
 		ionStopAttendant(&Rx.attendant);
-		bpReleaseAcqArea(Rx.work);
 		return -1;
 	}
 
@@ -778,7 +885,6 @@ int main(int argc, char *argv[])
 	ionPauseAttendant(&Rx.attendant); /* Unblock a stalled acquisition. */
 	quicEngineStop(Engine);
 	ionStopAttendant(&Rx.attendant);
-	bpReleaseAcqArea(Rx.work);
 
 	while (Neighbors != NULL)
 	{

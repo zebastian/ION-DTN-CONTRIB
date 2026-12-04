@@ -27,10 +27,23 @@ extern "C" {
 typedef struct QuicSession QuicSession;
 
 /*
- * Delivers one reassembled bundle received on any connection.  Return 0
- * on success, -1 to tear the connection down.
+ * Reception into the bundle agent.  A session takes two reception
+ * contexts from open when it is established, one for the transfers on
+ * its streams and one for those in datagrams, and gives them back to
+ * close as it ends, so its reception memory is fixed.  A bundle arrives
+ * as one or more append calls, a window at a time, and then end; cancel
+ * abandons one cut short.  append and end return 0, or -1 to end the
+ * session.  open returns NULL when there is no memory.
  */
-typedef int (*QuicBundleCb)(void *user, unsigned char *bundle, int len);
+typedef struct
+{
+	void *(*open)(void *user);
+	int (*append)(void *ctx, const unsigned char *data, int len);
+	int (*end)(void *ctx);
+	void (*cancel)(void *ctx);
+	void (*close)(void *ctx);
+	void *user;
+} QuicRxOps;
 
 /*
  * Reports the outcome of one bundle handed to quicEngineSendTo:
@@ -46,10 +59,10 @@ typedef void (*QuicXmitCb)(void *user, Object bundle, int succeeded);
  * TLS credentials, and spawn the internal I/O thread.  The engine accepts
  * inbound connections and can initiate outbound ones on that socket;
  * every connection carries bundles both ways.  Each received bundle is
- * delivered via cb, and the outcome of each sent one via done; both get
- * user.  Returns NULL on failure.
+ * handed to rx, and the outcome of each sent one to done, with user.
+ * Returns NULL on failure.
  */
-QuicSession *quicEngineStart(const QuicClaConfig *cfg, QuicBundleCb cb,
+QuicSession *quicEngineStart(const QuicClaConfig *cfg, const QuicRxOps *rx,
 		QuicXmitCb done, void *user);
 
 /*
