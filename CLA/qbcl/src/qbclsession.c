@@ -139,6 +139,62 @@ struct QbclSession
 	void	    *cbUser;
 };
 
+/* Shared state */
+
+/*
+ * One I/O thread drives every connection, while sender threads claim
+ * connections, publish the ones they dial and wait on them.  So every
+ * read and write of the connection list, and of the fields a sender
+ * reads (failed, handshakeDone, peerNode, sendBusy and the send
+ * state), is made under s->mutex - by the I/O thread too, when it
+ * writes them; it alone writes most of them, so its own reads need no
+ * lock.  The work a walk does on a connection is not made under the
+ * lock: it can block for as long as BP takes to acquire a bundle, and
+ * writeConn takes the lock itself.  That is safe because only the I/O
+ * thread removes a connection, so a walk cannot lose the entry it
+ * stands on to anyone but itself; it can miss one prepended after it
+ * started, which the next pass picks up.
+ */
+
+static QbclConn *firstConn(QbclSession *s)
+{
+	QbclConn *qc;
+
+	pthread_mutex_lock(&s->mutex);
+	qc = s->conns;
+	pthread_mutex_unlock(&s->mutex);
+	return qc;
+}
+
+static QbclConn *nextConn(QbclSession *s, QbclConn *qc)
+{
+	QbclConn *next;
+
+	pthread_mutex_lock(&s->mutex);
+	next = qc->next;
+	pthread_mutex_unlock(&s->mutex);
+	return next;
+}
+
+/* Fail a connection from outside the lock. */
+
+static void failConn(QbclConn *qc)
+{
+	pthread_mutex_lock(&qc->owner->mutex);
+	qc->failed = 1;
+	pthread_mutex_unlock(&qc->owner->mutex);
+}
+
+static int engineRunning(QbclSession *s)
+{
+	int running;
+
+	pthread_mutex_lock(&s->mutex);
+	running = s->running;
+	pthread_mutex_unlock(&s->mutex);
+	return running;
+}
+
 /* Time helpers */
 
 static ngtcp2_tstamp qbclNow(void)
@@ -316,7 +372,9 @@ static int handshakeDoneCb(ngtcp2_conn *conn, void *user_data)
 
 	if (qbclTlsPeerNodeId(qc->tls, qc->peerEid, sizeof(qc->peerEid)) == 0)
 	{
+		pthread_mutex_lock(&s->mutex);
 		qc->peerNode = qbclNodeFromEid(qc->peerEid);
+		pthread_mutex_unlock(&s->mutex);
 		isprintf(memoBuf, sizeof(memoBuf), "[i] qbcl: peer is '%s'.",
 				qc->peerEid);
 		writeMemo(memoBuf);
@@ -331,11 +389,13 @@ not the node the plan routes there.",
 				qc->peerHost, qc->peerPort,
 				qc->peerEid[0] ? qc->peerEid : "(no Node ID)");
 		writeMemo(memoBuf);
-		qc->failed = 1;
+		failConn(qc);
 		return 0;
 	}
 
+	pthread_mutex_lock(&s->mutex);
 	qc->handshakeDone = 1;
+	pthread_mutex_unlock(&s->mutex);
 	return 0;
 }
 
@@ -627,7 +687,7 @@ static int writeConn(QbclConn *qc)
 		{
 			if (rc < 0)
 			{
-				qc->failed = 1;
+				failConn(qc);
 			}
 
 			return rc < 0 ? -1 : 0;
@@ -655,7 +715,7 @@ static int writeConn(QbclConn *qc)
 			writeMemoNote("[?] qbcl: writev_stream failed",
 					(char *) (uintptr_t) ngtcp2_strerror((int)
 									nwrite));
-			qc->failed = 1;
+			failConn(qc);
 			return -1;
 		}
 
@@ -683,7 +743,7 @@ static int writeConn(QbclConn *qc)
 			rc = qbclTxBatchFlush(&batch);
 			if (rc < 0)
 			{
-				qc->failed = 1;
+				failConn(qc);
 			}
 
 			return rc < 0 ? -1 : 0;
@@ -694,7 +754,7 @@ static int writeConn(QbclConn *qc)
 		{
 			if (rc < 0)
 			{
-				qc->failed = 1;
+				failConn(qc);
 			}
 
 			return rc < 0 ? -1 : 0;
@@ -770,7 +830,7 @@ static int feedConn(QbclConn *qc, const uint8_t *pkt, size_t pktlen)
 				ngtcp2_strerror(rc), (int) ccerr.type,
 				(unsigned long long) ccerr.error_code);
 		writeMemoNote("[?] qbcl: read_pkt failed", note);
-		qc->failed = 1;
+		failConn(qc);
 		return -1;
 	}
 
@@ -936,7 +996,9 @@ QbclSession *qbclEngineStart(const QbclConfig *cfg, QbclBundleCb cb, void *user)
 	oK(fcntl(s->fd, F_SETFL, O_NONBLOCK));
 	oK(fcntl(s->wakePipe[0], F_SETFL, O_NONBLOCK));
 	oK(fcntl(s->wakePipe[1], F_SETFL, O_NONBLOCK));
+	pthread_mutex_lock(&s->mutex);
 	s->running = 1;
+	pthread_mutex_unlock(&s->mutex);
 
 	if (pthread_begin(&s->ioThread, NULL, engineIo, s))
 	{
@@ -1138,7 +1200,7 @@ static void engineServiceConns(QbclSession *s)
 {
 	QbclConn *qc;
 
-	for (qc = s->conns; qc != NULL; qc = qc->next)
+	for (qc = firstConn(s); qc != NULL; qc = nextConn(s, qc))
 	{
 		if (qc->failed)
 		{
@@ -1161,7 +1223,7 @@ static void *engineIo(void *parm)
 	QbclConn    *qc;
 	QbclConn    *next;
 
-	while (s->running)
+	while (engineRunning(s))
 	{
 		struct pollfd		pfds[2];
 		uint8_t			buf[QBCL_RX_BUFSZ];
@@ -1186,7 +1248,7 @@ static void *engineIo(void *parm)
 		/* Wake at the soonest connection expiry (capped at 1s). */
 
 		now = qbclNow();
-		for (qc = s->conns; qc != NULL; qc = qc->next)
+		for (qc = firstConn(s); qc != NULL; qc = nextConn(s, qc))
 		{
 			ngtcp2_tstamp expiry;
 
@@ -1250,14 +1312,16 @@ static void *engineIo(void *parm)
 		}
 
 		now = qbclNow();
-		for (qc = s->conns; qc != NULL; qc = next)
+		for (qc = firstConn(s); qc != NULL; qc = next)
 		{
-			next = qc->next;
+			int reap;
+
+			next = nextConn(s, qc);
 			if (!qc->failed)
 			{
 				if (ngtcp2_conn_handle_expiry(qc->conn, now) != 0)
 				{
-					qc->failed = 1;
+					failConn(qc);
 				}
 				else
 				{
@@ -1271,7 +1335,10 @@ static void *engineIo(void *parm)
 			 * or connect thread still holds (sendBusy).
 			 */
 
-			if (qc->failed && !qc->sendBusy)
+			pthread_mutex_lock(&s->mutex);
+			reap = (qc->failed && !qc->sendBusy);
+			pthread_mutex_unlock(&s->mutex);
+			if (reap)
 			{
 				if (qc->protoError)
 				{
@@ -1292,7 +1359,7 @@ static void *engineIo(void *parm)
 	 * waiters.
 	 */
 
-	for (qc = s->conns; qc != NULL; qc = qc->next)
+	for (qc = firstConn(s); qc != NULL; qc = nextConn(s, qc))
 	{
 		if (!qc->failed && qc->handshakeDone)
 		{
@@ -1478,9 +1545,11 @@ void qbclEngineStop(QbclSession *s)
 	 * threads before calling this.
 	 */
 
-	if (s->running)
+	if (engineRunning(s))
 	{
+		pthread_mutex_lock(&s->mutex);
 		s->running = 0;
+		pthread_mutex_unlock(&s->mutex);
 		wakeIo(s);
 		pthread_join(s->ioThread, NULL);
 	}
@@ -1515,7 +1584,7 @@ static QbclConn *findConn(QbclSession *s, const uint8_t *dcid, size_t dcidlen)
 {
 	QbclConn *qc;
 
-	for (qc = s->conns; qc != NULL; qc = qc->next)
+	for (qc = firstConn(s); qc != NULL; qc = nextConn(s, qc))
 	{
 		if (qc->scid.datalen == dcidlen &&
 				memcmp(qc->scid.data, dcid, dcidlen) == 0)
@@ -1587,8 +1656,10 @@ static QbclConn *acceptConn(QbclSession *s, const uint8_t *pkt, size_t pktlen,
 
 	ngtcp2_conn_set_tls_native_handle(qc->conn, qbclTlsNativeHandle(qc->tls));
 
+	pthread_mutex_lock(&s->mutex);
 	qc->next = s->conns;
 	s->conns = qc;
+	pthread_mutex_unlock(&s->mutex);
 	return qc;
 }
 
@@ -1596,6 +1667,7 @@ static void removeConn(QbclSession *s, QbclConn *dead)
 {
 	QbclConn **pp;
 
+	pthread_mutex_lock(&s->mutex);
 	for (pp = &s->conns; *pp != NULL; pp = &(*pp)->next)
 	{
 		if (*pp == dead)
@@ -1605,6 +1677,7 @@ static void removeConn(QbclSession *s, QbclConn *dead)
 		}
 	}
 
+	pthread_mutex_unlock(&s->mutex);
 	freeConn(dead);
 }
 
