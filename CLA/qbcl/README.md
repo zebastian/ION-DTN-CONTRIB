@@ -176,8 +176,10 @@ node's, a dtn EID to `dtn://name/`.  A certificate's node ID is kept as
 it spells it, but one that is not a URI, such as one with a NUL in it,
 which would shorten it into another node's ID, names no node.  The log
 names an ipn node by its number, as before, and any other by its node ID.
-The comparison is the TCPCLv4 CLA's own (`CLA/tcpv4/src/tcpv4nodeid.c`),
-compiled here rather than copied.
+The comparison, and the reduction of an EID to its node's node ID, are
+the TCPCLv4 CLA's own (`CLA/tcpv4/src/tcpv4nodeid.c`), compiled here
+rather than copied, so tcpv4cla, quiccla and qbcla reduce EIDs in one
+place.
 
 This node goes by `ipn:N.0`, N being ION's node number, unless `-N` names
 another node ID, such as `dtn://node2/` for a node that dtn plans route
@@ -425,7 +427,7 @@ ION's congestion reaches it as QUIC backpressure on that stream.
 | `src/qbcltls_gnutls.c` | the GnuTLS backend behind `qbcltls.h`, and the certificate's Node ID |
 | `src/qbcludp.c` | UDP GSO/GRO batching (shared design with `CLA/quic`) |
 | `src/qbclparse.c` | dependency-free parsing of duct names, node IDs and the DER around them |
-| `../tcpv4/src/tcpv4nodeid.c` | node ID comparison, the TCPCLv4 CLA's, compiled here |
+| `../tcpv4/src/tcpv4nodeid.c` | node ID comparison and the node ID of an EID, the TCPCLv4 CLA's, compiled here |
 | `tests/qbclpeer.c` | a QUIC peer for the tests: holds sessions open, or stops handshakes half way |
 
 ## Benchmarking

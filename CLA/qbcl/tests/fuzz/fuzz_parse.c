@@ -71,16 +71,6 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t len)
 	{
 		char nodeId[QBCL_MAX_NODEID_LEN];
 
-		if (qbclNodeIdOfEid(text, nodeId, sizeof(nodeId)) == 0)
-		{
-			assert(nodeId[0] != '\0' &&
-					strlen(nodeId) < sizeof(nodeId));
-		}
-		else
-		{
-			assert(nodeId[0] == '\0');
-		}
-
 		if (qbclParseNodeId(text, nodeId, sizeof(nodeId)) == 0)
 		{
 			/* A node ID, as peers compare them: its own node's. */

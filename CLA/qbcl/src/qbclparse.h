@@ -10,8 +10,9 @@
  * This unit is deliberately free of any dependency on
  * ION, on a TLS library, or on the rest of the CLA, so
  * that it can be unit tested and fuzzed on its own.  It
- * compares node IDs with the TCPCLv4 CLA's node ID unit
- * (tcpv4nodeid.c), which is as free of them.
+ * compares node IDs, and reduces an EID to its node's, with
+ * the TCPCLv4 CLA's node ID unit (tcpv4nodeid.c), which is
+ * as free of them.
  */
 
 #ifndef QBCLPARSE_H
@@ -47,22 +48,10 @@ int qbclParseDuctName(const char *ductName, char *host, size_t hostCap,
 #define QBCL_MAX_NODEID_LEN 128
 
 /*
- * The node ID of the node an EID names, into nodeId, which holds size
- * octets: for an ipn EID "ipn:N.0" ("ipn:A.N.0" with an allocator other
- * than the default), its service being no part of the node; for a dtn
- * EID "dtn://name/", the EID up to its node name (RFC 9171 4.2.5.1.1);
- * any other EID as it is, there being no rule to apply.  Returns 0, or
- * -1, nodeId left empty, when the EID names no node - none at all, an
- * ipn EID that does not parse, dtn:none, a dtn EID with no node name -
- * or its node ID does not fit.
- */
-int qbclNodeIdOfEid(const char *eid, char *nodeId, size_t size);
-
-/*
  * The node ID of the neighbour an egress plan names, into nodeId, which
  * holds size octets: a plan's neighbour EID is a node ID in whatever
  * scheme, "ipn:2.0" from ipnadmin or bpadmin, "dtn://name/" from
- * dtn2admin or bpadmin, and is reduced as qbclNodeIdOfEid reduces an
+ * dtn2admin or bpadmin, and is reduced as tcpv4NodeIdOfEid reduces an
  * EID.  Returns -1, nodeId left empty, for a plan whose neighbour is no
  * one node: one of ION's wild cards, which end in '~' and stand for
  * every node whose ID they begin, or an EID that names no node.

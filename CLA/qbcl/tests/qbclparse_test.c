@@ -77,95 +77,6 @@ static void test_duct_name(void)
 	assert(port == 7);
 }
 
-/*
- * The node ID of the node eid names, as qbclNodeIdOfEid gives it into a
- * buffer of size octets; NULL when it gives none, in which case the
- * buffer must have been left empty.
- */
-static const char *nodeOf(const char *eid, size_t size)
-{
-	static char nodeId[QBCL_MAX_NODEID_LEN];
-
-	assert(size <= sizeof(nodeId));
-	memset(nodeId, 'x', sizeof(nodeId));
-	if (qbclNodeIdOfEid(eid, nodeId, size) < 0)
-	{
-		assert(size == 0 || nodeId[0] == '\0');
-		return NULL;
-	}
-
-	assert(strlen(nodeId) < size);
-	return nodeId;
-}
-
-static int nodeIsIn(const char *eid, size_t size, const char *expected)
-{
-	const char *got = nodeOf(eid, size);
-
-	return got != NULL && strcmp(got, expected) == 0;
-}
-
-static int nodeIs(const char *eid, const char *expected)
-{
-	return nodeIsIn(eid, QBCL_MAX_NODEID_LEN, expected);
-}
-
-static void test_node_of_eid(void)
-{
-	char longEid[QBCL_MAX_NODEID_LEN + 16];
-
-	/* An ipn EID's node, whatever its service and spelling. */
-	assert(nodeIs("ipn:5.0", "ipn:5.0"));
-	assert(nodeIs("ipn:5.7", "ipn:5.0"));
-	assert(nodeIs("ipn:5", "ipn:5.0"));
-	assert(nodeIs("ipn:0.5.3", "ipn:5.0"));
-	assert(nodeIs("IPN:5.1", "ipn:5.0"));
-	assert(nodeIs("ipn:977000.5.0", "ipn:977000.5.0"));
-	assert(nodeIs("ipn:18446744073709551615.0", "ipn:18446744073709551615.0"));
-
-	/* A dtn EID's node name, and nothing after it. */
-	assert(nodeIs("dtn://node2/", "dtn://node2/"));
-	assert(nodeIs("dtn://node2/in", "dtn://node2/"));
-	assert(nodeIs("dtn://node2/~mc/x", "dtn://node2/"));
-	assert(nodeIs("dtn://node2", "dtn://node2/"));
-
-	/* Other schemes have no rule to apply, so are taken whole. */
-	assert(nodeIs("imc:3.1", "imc:3.1"));
-	assert(nodeIs("x-scheme:anything", "x-scheme:anything"));
-
-	/*
-	 * No node: nothing at all, a malformed ipn EID, dtn:none, a dtn
-	 * EID with no node name.
-	 */
-	assert(nodeOf(NULL, QBCL_MAX_NODEID_LEN) == NULL);
-	assert(nodeOf("", QBCL_MAX_NODEID_LEN) == NULL);
-	assert(nodeOf("ipn:", QBCL_MAX_NODEID_LEN) == NULL);
-	assert(nodeOf("ipn:5.x", QBCL_MAX_NODEID_LEN) == NULL);
-	assert(nodeOf("ipn:-1.0", QBCL_MAX_NODEID_LEN) == NULL);
-	assert(nodeOf("ipn: 1.0", QBCL_MAX_NODEID_LEN) == NULL);
-	assert(nodeOf("ipn:1.2.3.4", QBCL_MAX_NODEID_LEN) == NULL);
-	assert(nodeOf("ipn:18446744073709551616.0", QBCL_MAX_NODEID_LEN) == NULL);
-	assert(nodeOf("dtn:none", QBCL_MAX_NODEID_LEN) == NULL);
-	assert(nodeOf("dtn:", QBCL_MAX_NODEID_LEN) == NULL);
-	assert(nodeOf("dtn://", QBCL_MAX_NODEID_LEN) == NULL);
-	assert(nodeOf("dtn:///in", QBCL_MAX_NODEID_LEN) == NULL);
-
-	/* The node ID has to fit, with its NUL. */
-	assert(nodeOf("ipn:5.0", 0) == NULL);
-	assert(nodeOf("ipn:5.0", 7) == NULL);
-	assert(nodeIsIn("ipn:5.1", 8, "ipn:5.0"));
-	assert(nodeOf("dtn://node2/in", 12) == NULL);
-	assert(nodeIsIn("dtn://node2/in", 13, "dtn://node2/"));
-	assert(nodeOf("imc:3.1", 7) == NULL);
-	assert(nodeIsIn("imc:3.1", 8, "imc:3.1"));
-	memset(longEid, 'a', sizeof(longEid));
-	memcpy(longEid, "dtn://", 6);
-	longEid[sizeof(longEid) - 1] = '\0';
-	assert(nodeOf(longEid, QBCL_MAX_NODEID_LEN) == NULL);
-	memcpy(longEid, "x-scheme:", 9);
-	assert(nodeOf(longEid, QBCL_MAX_NODEID_LEN) == NULL);
-}
-
 /* The neighbour of an egress plan, as qbclPlanNodeId gives it. */
 static int planIs(const char *neighborEid, const char *expected)
 {
@@ -198,11 +109,16 @@ static void test_plan_node_id(void)
 	/* A '~' that does not end the EID is no wild card. */
 	assert(planIs("dtn://node2/~mc", "dtn://node2/"));
 
-	/* Nor is a plan for no node. */
+	/*
+	 * Nor is a plan for no node, which an ipn EID with a sign or a
+	 * blank in it does not name either.
+	 */
 	assert(planIs(NULL, NULL));
 	assert(planIs("", NULL));
 	assert(planIs("dtn:none", NULL));
 	assert(planIs("ipn:x", NULL));
+	assert(planIs("ipn:-1.0", NULL));
+	assert(planIs("ipn: 1.0", NULL));
 }
 
 /*
@@ -441,7 +357,6 @@ static void test_ia5_string(void)
 int main(void)
 {
 	test_duct_name();
-	test_node_of_eid();
 	test_plan_node_id();
 	test_own_node_id();
 	test_cert_node_id();
