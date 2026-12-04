@@ -72,6 +72,14 @@ whether `quiccla` accepted it or opened it.
   transfer at a time: a peer that keeps its transfers on one stream at a
   time, as `quiccla` does, never notices, while a transfer begun on another
   stream while one is under way is refused "No Resources" too.
+- **Delivery thread:** the I/O thread never waits for ION. A full window
+  goes to a delivery thread, which hands it to ION's acquisition and waits,
+  if need be, for reception space; meanwhile the stream's octets wait in a
+  backlog of twice the window, the credit the peer has on the stream, and
+  the credit is given back only as they are parsed into the window. ION's
+  congestion so reaches the peer as QUIC back-pressure on that stream
+  alone, while the session's signalling, its other streams and every other
+  session go on. A transfer's END is acknowledged once ION has the bundle.
 - **Pacing:** packets leave at the congestion controller's rate (ngtcp2's
   pacing: BBR sets a rate of its own; CUBIC and Reno set none, so it is the
   window per round trip times 1.25), at most one send quantum (64 KiB for
@@ -315,13 +323,15 @@ window per round trip, so the default 256 KiB holds a 50 ms link to about
 30 Mbit/s; for a fast link, size the octets to its bandwidth-delay product
 (1 Gbit/s at 50 ms is about 6 MiB). QUIC flow control bounds the window
 from the receiving end: a node gives each data stream of a peer twice its
-own `-W` octets as credit, and the connection four times them (counting
-them as no less than 256 KiB), so give both ends the same `-W`. The memory
-this takes, per session:
+own `-M` acquisition window as credit, and the connection four times its
+`-W` octets (counting them as no less than 256 KiB), so give the receiver
+an `-M` window of half the sender's `-W` octets. The memory this takes, per
+session:
 
-- ION working memory: the `-W` octets of the transmission ring and the
-  `-M` acquisition window with two of ION's acquisition areas, taken as
-  the session is set up, plus 32 bytes per transfer slot.
+- ION working memory: the `-W` octets of the transmission ring, and the
+  `-M` acquisition window, its backlog of twice the window and two of ION's
+  acquisition areas, taken as the session is set up, plus 32 bytes per
+  transfer slot: about 1 MiB at the defaults.
 - Heap, in ngtcp2: whatever arrives out of order, at most the connection's
   credit, four times the `-W` octets, held only until the gap is filled.
 
@@ -361,6 +371,7 @@ tests/interop-unibo-bp/      ION <-> Unibo-BP cross-project interop (.optional)
 tests/wrongnode-quic/        two nodes: a plan whose address reaches another
                              node (.optional)
 tests/protocol-quic/         error paths against a synthetic peer (.optional)
+tests/deliver-quic/          two nodes: ION's reception full (.optional)
 tests/quicpeer.c             that peer: a scripted QUICCL client (not
                              installed)
 tests/bpsendreliable.c       sends one bundle ION re-forwards on failure
@@ -403,6 +414,10 @@ bench/bench-quic-impaired    throughput over a delayed, lossy link, per
   (ION opens the connection), phase 2 with Unibo-BP as the active peer; each
   phase carries a bundle both ways over that one connection. SKIPs unless the
   `unibo-bp*` tools are on `PATH` (or `UNIBO_BP_BIN_DIR`).
+- `tests/deliver-quic` — two nodes: node 3 has 1 MB of inbound heap and
+  file space and node 1 sends it a 3 MB bundle, so node 3's acquisition
+  waits for space that never frees. A bundle node 3 then sends node 1 must
+  arrive within 10 s, and node 3 must still stop.
 - `tests/wrongnode-quic` — two nodes: node 1's plan routes node 2 to an
   address where node 3 answers, while node 1 sends a bundle a second for 28 s.
   Each session node 1 opens must be ended at once, its log must name the

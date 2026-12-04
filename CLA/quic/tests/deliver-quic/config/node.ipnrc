@@ -1,0 +1,2 @@
+# Each node routes the other to its induct.
+a plan PEER quic/127.0.0.1:PORTP

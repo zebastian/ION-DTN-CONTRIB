@@ -76,6 +76,12 @@ typedef struct DgNode
 #define QRX_RECEIVING	1 /* the session's transfer is on this stream. */
 #define QRX_DISCARDING	2 /* a transfer refused: its data is passed over. */
 
+/* Whose the acquisition window is (acqState, under the session mutex). */
+#define QACQ_IDLE	0 /* the I/O thread's, to fill. */
+#define QACQ_QUEUED	1 /* handed to the delivery thread... */
+#define QACQ_DELIVERING 2 /* ...which is handing it to ION... */
+#define QACQ_DONE	3 /* ...and is done with it. */
+
 /*
  * One of the peer's data streams as its octets are parsed: the header
  * of the next message, or the data of the XFER_SEGMENT just read, which
@@ -90,6 +96,8 @@ typedef struct
 	uint64_t      segLeft; /* data octets of the segment still to come. */
 	uint8_t	      segFlags;
 	uint16_t      segId;
+	int	      donePending; /* segment's end waits for the window. */
+	int	      finPending;  /* FIN waits for the octets before it. */
 	int	      hdrLen;
 	unsigned char hdr[QUIC_HDR_BUFSZ];
 } QuicRxStream;
@@ -243,21 +251,41 @@ typedef struct QuicConn
 	/*
 	 * The transfer being received, from one of those streams.  Its
 	 * octets are gathered into acqBuf, a window of cfg.acqWindow
-	 * octets, and handed to the bundle agent each time the window
-	 * fills and at the transfer's END, so a bundle of any size is
-	 * received in fixed memory.  The window and the reception
-	 * contexts are taken with the session (sessTakeMemory), before
-	 * the peer may send it a transfer.  One transfer is received at
-	 * a time; one begun on another stream meanwhile is refused.
+	 * octets, and handed to the delivery thread, which hands them to
+	 * the bundle agent, each time the window fills and at the
+	 * transfer's END, so a bundle of any size is received in fixed
+	 * memory.  Meanwhile the stream's octets wait in the backlog, of
+	 * twice the window: the credit the peer has on a stream (see
+	 * defaultTransportParams).  The window, the backlog and the
+	 * reception contexts are taken with the session (sessTakeMemory),
+	 * before the peer may send it a transfer.  One transfer is
+	 * received at a time; one begun on another stream meanwhile is
+	 * refused.
 	 */
-	unsigned char *acqBuf;
-	int	       acqLen;	   /* octets in acqBuf. */
-	int64_t	       xferStream; /* the transfer's stream; -1: none. */
-	uint64_t       xferId;
-	uint64_t       xferBundleLen;
-	uint64_t       xferLen;	   /* octets of it received. */
-	void	      *rxCtx;	   /* reception context: the streams... */
-	void	      *dgCtx;	   /* ...and the datagrams. */
+	unsigned char	*acqBuf;
+	int		 acqLen;	/* octets in acqBuf. */
+	int64_t		 xferStream;	/* the transfer's stream; -1: none. */
+	uint64_t	 xferId;
+	uint64_t	 xferBundleLen;
+	uint64_t	 xferLen;	/* octets of it received. */
+	void		*rxCtx;		/* reception context: the streams... */
+	void		*dgCtx;		/* ...and the datagrams. */
+	unsigned char	*backlog;
+	int		 backlogLen;
+	int64_t		 backlogStream; /* whose octets wait there. */
+	int		 acqBusy;	/* the delivery thread has acqBuf. */
+	int		 cancelDue;	/* a cancel waits for acqBuf. */
+	int		 acqState;	/* QACQ_..., under the mutex. */
+	int		 jobLen;	/* acqBuf's octets for ION, */
+	int		 jobEnd;	/* the bundle's end, */
+	int		 jobCancel;	/* or a transfer cut short. */
+	int		 jobRc;		/* how ION took it. */
+	struct QuicConn *deliverNext;	/* the delivery queue. */
+	int64_t		 endStream;	/* END to acknowledge once */
+	uint64_t	 endTxId;	/* ION has the bundle. */
+	uint16_t	 endSegId;
+	uint8_t		 endFlags;
+	uint64_t	 endLen;
 
 	/*
 	 * The receiver's answers on the peer's data stream: an
@@ -342,6 +370,19 @@ struct QuicSession
 	pthread_cond_t	cond;
 	int		running;
 	int		wakePipe[2];
+
+	/*
+	 * The delivery thread hands the sessions' acquisition windows to
+	 * ION, so that the I/O thread never waits for ION: a queue of
+	 * connections whose window is QACQ_QUEUED, under the mutex.
+	 */
+
+	pthread_t      deliverThread;
+	pthread_cond_t deliverCond;
+	QuicConn      *deliverHead;
+	QuicConn      *deliverTail;
+	int	       deliverStop;
+	int	       deliverStarted;
 
 	QuicConn     *conns;
 	QuicDial     *dials;	 /* Per node, under the mutex. */
@@ -664,10 +705,11 @@ static int sessTakeMemory(QuicConn *qc)
 
 	qc->txRing = MTAKE(s->cfg.txWindowBytes);
 	qc->acqBuf = MTAKE(s->cfg.acqWindow);
+	qc->backlog = MTAKE(2 * (size_t) s->cfg.acqWindow);
 	qc->rxCtx = s->rx.open(s->rx.user);
 	qc->dgCtx = s->rx.open(s->rx.user);
-	if (qc->txRing != NULL && qc->acqBuf != NULL && qc->rxCtx != NULL &&
-			qc->dgCtx != NULL)
+	if (qc->txRing != NULL && qc->acqBuf != NULL && qc->backlog != NULL &&
+			qc->rxCtx != NULL && qc->dgCtx != NULL)
 	{
 		return 0;
 	}
@@ -1314,65 +1356,84 @@ static QuicRxStream *rxStreamFor(QuicConn *qc, int64_t id)
 }
 
 /*
- * Hand what the acquisition window holds to the bundle agent, and with
- * last the end of the bundle.  Returns 0, or -1 when the bundle agent
- * cannot take it, which ends the session.
+ * Hand the acquisition window to the delivery thread: its first len
+ * octets for ION, with end the end of the bundle, and with cancel,
+ * first, the end of a transfer cut short.  The window is the delivery
+ * thread's until rxCollect takes it back.
  */
 
-static int rxFlush(QuicConn *qc, int last)
+static void rxSubmit(QuicConn *qc, int len, int end, int cancel)
 {
 	QuicSession *s = qc->owner;
 
-	if (qc->acqLen > 0 && s->rx.append(qc->rxCtx, qc->acqBuf, qc->acqLen) < 0)
+	pthread_mutex_lock(&s->mutex);
+	qc->jobLen = len;
+	qc->jobEnd = end;
+	qc->jobCancel = cancel;
+	qc->acqState = QACQ_QUEUED;
+	qc->deliverNext = NULL;
+	if (s->deliverTail != NULL)
 	{
-		return -1;
+		s->deliverTail->deliverNext = qc;
+	}
+	else
+	{
+		s->deliverHead = qc;
 	}
 
+	s->deliverTail = qc;
+	pthread_cond_broadcast(&s->deliverCond);
+	pthread_mutex_unlock(&s->mutex);
+	qc->acqBusy = 1;
 	qc->acqLen = 0;
-	return last ? s->rx.end(qc->rxCtx) : 0;
 }
 
-/* Take len octets of the transfer into the window, a window at a time. */
+/*
+ * Take up to len octets of the transfer into the window, and hand the
+ * window over once it is full.  Returns the octets taken.
+ */
 
-static int rxTake(QuicConn *qc, const uint8_t *data, size_t len)
+static size_t rxTake(QuicConn *qc, const uint8_t *data, size_t len)
 {
-	int window = qc->owner->cfg.acqWindow;
+	int    window = qc->owner->cfg.acqWindow;
+	size_t n = (size_t) (window - qc->acqLen);
 
-	while (len > 0)
+	if (n > len)
 	{
-		size_t n = (size_t) (window - qc->acqLen);
-
-		if (n > len)
-		{
-			n = len;
-		}
-
-		memcpy(qc->acqBuf + qc->acqLen, data, n);
-		qc->acqLen += (int) n;
-		qc->xferLen += n;
-		data += n;
-		len -= n;
-		if (qc->acqLen == window && rxFlush(qc, 0) < 0)
-		{
-			return -1;
-		}
+		n = len;
 	}
 
-	return 0;
+	memcpy(qc->acqBuf + qc->acqLen, data, n);
+	qc->acqLen += (int) n;
+	qc->xferLen += n;
+	if (qc->acqLen == window)
+	{
+		rxSubmit(qc, qc->acqLen, 0, 0);
+	}
+
+	return n;
 }
 
 /*
  * Abandon the transfer being received, cut short: the bundle agent
- * lets go of what it took of it.
+ * lets go of what it took of it, once the window is back if it is
+ * being delivered.
  */
 
 static void rxAbandon(QuicConn *qc)
 {
 	if (qc->xferStream >= 0)
 	{
-		qc->owner->rx.cancel(qc->rxCtx);
-		qc->acqLen = 0;
 		qc->xferStream = -1;
+		qc->acqLen = 0;
+		if (qc->acqBusy)
+		{
+			qc->cancelDue = 1;
+		}
+		else
+		{
+			rxSubmit(qc, 0, 0, 1);
+		}
 	}
 }
 
@@ -1407,9 +1468,10 @@ static int rxRefuse(QuicConn *qc, QuicRxStream *rs, uint8_t reason,
  *   node.  It is refused as "Not Acceptable";
  * - one longer than the Transfer MRU this node advertised (draft 4.4)
  *   is refused as "No Resources", before any of it is acquired;
- * - one begun while another stream's transfer is being received, which
- *   a peer that keeps its transfers on one stream at a time never does,
- *   is refused as "No Resources": a session has one acquisition window.
+ * - one begun while another stream's transfer is being received, or
+ *   waits for the window, which a peer that keeps its transfers on one
+ *   stream at a time never does, is refused as "No Resources": a
+ *   session has one acquisition window.
  *
  * Returns 0, -1 for a segment that no transfer can have, which ends the
  * session, or -2 when the stream is not to be read any more.
@@ -1452,7 +1514,9 @@ static int rxSegmentStart(QuicConn *qc, QuicRxStream *rs,
 					(unsigned long long) seg->bundleLength);
 			rc = rxRefuse(qc, rs, QMSG_REFUSE_NO_RESOURCES, why);
 		}
-		else if (qc->xferStream >= 0)
+		else if (qc->xferStream >= 0 ||
+				(qc->backlogLen > 0 &&
+						qc->backlogStream != rs->id))
 		{
 			rc = rxRefuse(qc, rs, QMSG_REFUSE_NO_RESOURCES,
 					"got a transfer while receiving one on "
@@ -1465,7 +1529,6 @@ static int rxSegmentStart(QuicConn *qc, QuicRxStream *rs,
 			qc->xferId = seg->transferId;
 			qc->xferBundleLen = seg->bundleLength;
 			qc->xferLen = 0;
-			qc->acqLen = 0;
 		}
 
 		if (rc < 0)
@@ -1497,8 +1560,11 @@ static int rxSegmentStart(QuicConn *qc, QuicRxStream *rs,
 
 /*
  * All of a segment's data is in: queue a cumulative acknowledgment of
- * it and, at the END segment, hand the bundle to the bundle agent.
- * Returns 0, or -1 to end the session.
+ * it or, at the END segment, hand the rest of the bundle to the
+ * delivery thread; the END is acknowledged once ION has the bundle.
+ * While the window is being delivered this waits (donePending), so
+ * that nothing of a later transfer is acknowledged before it.  Returns
+ * 0, or -1 to end the session.
  */
 
 static int rxSegmentDone(QuicConn *qc, QuicRxStream *rs)
@@ -1513,17 +1579,28 @@ static int rxSegmentDone(QuicConn *qc, QuicRxStream *rs)
 		return 0;
 	}
 
+	rs->donePending = qc->acqBusy;
+	if (rs->donePending)
+	{
+		return 0;
+	}
+
 	if (rs->segFlags & QMSG_FLAG_END)
 	{
-		if (qc->xferLen != qc->xferBundleLen || rxFlush(qc, 1) < 0)
+		if (qc->xferLen != qc->xferBundleLen)
 		{
-			return -1; /* Length mismatch, or BP failed. */
+			return -1;
 		}
 
-		qc->stats.received++;
-		qc->stats.octetsReceived += (unsigned long long) qc->xferLen;
+		qc->endStream = rs->id;
+		qc->endTxId = rs->xferId;
+		qc->endSegId = rs->segId;
+		qc->endFlags = rs->segFlags;
+		qc->endLen = qc->xferLen;
+		rxSubmit(qc, qc->acqLen, 1, 0);
 		qc->xferStream = -1;
 		rs->mode = QRX_IDLE;
+		return 0;
 	}
 
 	qc->ackStreamId = rs->id;
@@ -1536,8 +1613,8 @@ static int rxSegmentDone(QuicConn *qc, QuicRxStream *rs)
 }
 
 /*
- * The peer's data stream rs has ended (FIN or reset): a transfer of its
- * that had not reached its END never will.
+ * The peer's data stream id has ended, its octets all read, or been
+ * reset: a transfer of its that had not reached its END never will.
  */
 
 static void rxStreamEnded(QuicConn *qc, int64_t id)
@@ -1555,6 +1632,12 @@ static void rxStreamEnded(QuicConn *qc, int64_t id)
 
 			qc->rxs[i].id = -1;
 		}
+	}
+
+	if (qc->backlogStream == id)
+	{
+		qc->backlogLen = 0;
+		qc->backlogStream = -1;
 	}
 }
 
@@ -1800,39 +1883,54 @@ static int rxStreamMsg(QuicConn *qc, QuicRxStream *rs)
 }
 
 /*
- * Read the octets that came on one of the peer's data streams: message
+ * Parse the octets that came on the peer's data stream rs: message
  * headers through the stream's header buffer, and the data of each
- * XFER_SEGMENT straight into the session's acquisition window.
- * Returns 0, or -1 to end the session.
+ * XFER_SEGMENT straight into the session's acquisition window.  While
+ * the delivery thread has the window, the transfer being received
+ * waits: parsing stops at its next octet that needs the window.
+ * Returns the octets parsed, or -1 to end the session.
  */
 
-static int recvTransfers(QuicConn *qc, int64_t stream, const uint8_t *data,
+static long rxParse(QuicConn *qc, QuicRxStream *rs, const uint8_t *data,
 		size_t len)
 {
-	QuicRxStream *rs = rxStreamFor(qc, stream);
-	size_t	      take;
-	int	      old;
-	int	      used;
+	size_t take;
+	size_t done = 0;
+	int    old;
+	int    used;
 
-	if (rs == NULL)
+	while ((len > done || rs->donePending) && !qc->closing)
 	{
-		return -1; /* More streams than the peer may open. */
-	}
-
-	while (len > 0 && !qc->closing)
-	{
-		if (rs->segLeft > 0)
+		if (rs->mode == QRX_RECEIVING && qc->acqBusy)
 		{
-			take = len < rs->segLeft ? len : (size_t) rs->segLeft;
-			if (rs->mode == QRX_RECEIVING &&
-					rxTake(qc, data, take) < 0)
+			break; /* Waits for the window. */
+		}
+
+		if (rs->donePending)
+		{
+			if (rxSegmentDone(qc, rs) < 0)
 			{
 				return -1;
 			}
 
+			continue;
+		}
+
+		if (rs->segLeft > 0)
+		{
+			take = len - done;
+			if (take > rs->segLeft)
+			{
+				take = (size_t) rs->segLeft;
+			}
+
+			if (rs->mode == QRX_RECEIVING)
+			{
+				take = rxTake(qc, data + done, take);
+			}
+
 			rs->segLeft -= take;
-			data += take;
-			len -= take;
+			done += take;
 			if (rs->segLeft == 0 && rxSegmentDone(qc, rs) < 0)
 			{
 				return -1;
@@ -1843,17 +1941,22 @@ static int recvTransfers(QuicConn *qc, int64_t stream, const uint8_t *data,
 
 		old = rs->hdrLen;
 		take = (size_t) (QUIC_HDR_BUFSZ - old);
-		if (take > len)
+		if (take > len - done)
 		{
-			take = len;
+			take = len - done;
 		}
 
-		memcpy(rs->hdr + old, data, take);
+		memcpy(rs->hdr + old, data + done, take);
 		rs->hdrLen += (int) take;
 		used = rxStreamMsg(qc, rs);
-		if (used < 0)
+		if (used == -1)
 		{
-			return used == -1 ? -1 : 0;
+			return -1;
+		}
+
+		if (used == -2)
+		{
+			return (long) len; /* Nothing more is read. */
 		}
 
 		if (used == 0)
@@ -1862,23 +1965,206 @@ static int recvTransfers(QuicConn *qc, int64_t stream, const uint8_t *data,
 			{
 				/* A header this long has items we cannot hold. */
 
-				rejectMsg(qc, stream, rs->hdr[0],
+				rejectMsg(qc, rs->id, rs->hdr[0],
 						QMSG_REJECT_UNSUPPORTED, 1);
-				return 0;
+				return (long) len;
 			}
 
-			data += take;
-			len -= take;
+			done += take;
 			continue;
 		}
 
 		/* The message ends within what was just copied. */
 
-		data += (size_t) (used - old);
-		len -= (size_t) (used - old);
+		done += (size_t) (used - old);
 		rs->hdrLen = 0;
 	}
 
+	return (long) done;
+}
+
+/*
+ * Give the peer back flow-control credit for n octets of stream id
+ * that were parsed.
+ */
+
+static void rxCredit(QuicConn *qc, int64_t id, size_t n)
+{
+	if (n > 0)
+	{
+		ngtcp2_conn_extend_max_offset(qc->conn, n);
+		ngtcp2_conn_extend_max_stream_offset(qc->conn, id, n);
+	}
+}
+
+/*
+ * Go on with what waited for the window, once it is back: a segment's
+ * end, the octets kept in the backlog, and the stream's FIN behind
+ * them.  Returns 0, or -1 to end the session.
+ */
+
+static int rxResume(QuicConn *qc)
+{
+	int64_t id = qc->backlogLen > 0 ? qc->backlogStream : qc->xferStream;
+	QuicRxStream *rs;
+	long	      n;
+	int	      i;
+
+	if (id < 0 || qc->acqBusy)
+	{
+		return 0;
+	}
+
+	for (rs = NULL, i = 0; i < QUIC_RX_STREAMS; i++)
+	{
+		if (qc->rxs[i].id == id)
+		{
+			rs = &qc->rxs[i];
+		}
+	}
+
+	if (rs == NULL)
+	{
+		return 0;
+	}
+
+	n = rxParse(qc, rs, qc->backlog, (size_t) qc->backlogLen);
+	if (n < 0)
+	{
+		return -1;
+	}
+
+	if (n > 0)
+	{
+		qc->backlogLen -= (int) n;
+		memmove(qc->backlog, qc->backlog + n, (size_t) qc->backlogLen);
+		rxCredit(qc, id, (size_t) n);
+	}
+
+	if (rs->finPending && qc->backlogLen == 0 && !rs->donePending &&
+			!(rs->mode == QRX_RECEIVING && qc->acqBusy))
+	{
+		rxStreamEnded(qc, id);
+	}
+
+	return 0;
+}
+
+/*
+ * Take the window back from the delivery thread once it is done with
+ * it, acknowledge the bundle it ended, and go on with what waited.
+ * Returns 0, or -1 when ION could not take the bundle, which ends the
+ * session.  Runs on the I/O thread.
+ */
+
+static int rxCollect(QuicConn *qc)
+{
+	QuicSession *s = qc->owner;
+	int	     done;
+
+	if (!qc->acqBusy)
+	{
+		return 0;
+	}
+
+	pthread_mutex_lock(&s->mutex);
+	done = qc->acqState == QACQ_DONE;
+	if (done)
+	{
+		qc->acqState = QACQ_IDLE;
+	}
+
+	pthread_mutex_unlock(&s->mutex);
+	if (!done)
+	{
+		return 0;
+	}
+
+	qc->acqBusy = 0;
+	if (qc->jobRc < 0)
+	{
+		writeMemo("[?] quic: ION could not take a bundle received; "
+			  "ending the session.");
+		return -1;
+	}
+
+	if (qc->jobEnd)
+	{
+		qc->stats.received++;
+		qc->stats.octetsReceived += (unsigned long long) qc->endLen;
+		qc->ackStreamId = qc->endStream;
+		qc->ackTransferId = qc->endTxId;
+		qc->ackSegId = qc->endSegId;
+		qc->ackFlags = qc->endFlags;
+		qc->ackCumLen = qc->endLen;
+		qc->ackPending = 1;
+	}
+
+	if (qc->cancelDue)
+	{
+		qc->cancelDue = 0;
+		rxSubmit(qc, 0, 0, 1);
+		return 0;
+	}
+
+	return rxResume(qc);
+}
+
+/*
+ * Read the octets that came on one of the peer's data streams.  What
+ * cannot be parsed while the window is being delivered is kept in the
+ * backlog, and its credit is given back only once it is parsed, so the
+ * peer never has more octets outstanding than the backlog holds: ION's
+ * congestion reaches it as QUIC back-pressure on this stream alone.
+ * *parsed receives the octets parsed now.  Returns 0, or -1 to end the
+ * session.
+ */
+
+static int recvTransfers(QuicConn *qc, int64_t stream, const uint8_t *data,
+		size_t len, size_t *parsed)
+{
+	QuicRxStream *rs = rxStreamFor(qc, stream);
+	long	      n = 0;
+	size_t	      rest;
+
+	*parsed = 0;
+	if (rs == NULL)
+	{
+		return -1; /* More streams than the peer may open. */
+	}
+
+	if (qc->backlogLen == 0 || qc->backlogStream != stream)
+	{
+		n = rxParse(qc, rs, data, len);
+		if (n < 0)
+		{
+			return -1;
+		}
+
+		*parsed = (size_t) n;
+	}
+
+	rest = len - (size_t) n;
+	if (rest == 0 || qc->closing)
+	{
+		return 0;
+	}
+
+	/*
+	 * Only the stream receiving a transfer waits, and only it has a
+	 * backlog, and QUIC flow control keeps that within the backlog.
+	 */
+
+	if ((qc->backlogLen > 0 && qc->backlogStream != stream) ||
+			rest > (size_t) (2 * qc->owner->cfg.acqWindow -
+					       qc->backlogLen))
+	{
+		return -1;
+	}
+
+	memcpy(qc->backlog + qc->backlogLen, data + n, rest);
+	qc->backlogLen += (int) rest;
+	qc->backlogStream = stream;
 	return 0;
 }
 
@@ -1886,7 +2172,9 @@ static int recvStreamDataCb(ngtcp2_conn *conn, uint32_t flags,
 		int64_t stream_id, uint64_t offset, const uint8_t *data,
 		size_t datalen, void *user_data, void *stream_user_data)
 {
-	QuicConn *qc = user_data;
+	QuicConn     *qc = user_data;
+	QuicRxStream *rs;
+	size_t	      parsed = datalen;
 
 	(void) conn;
 	(void) offset;
@@ -1933,25 +2221,40 @@ static int recvStreamDataCb(ngtcp2_conn *conn, uint32_t flags,
 
 		/* One of the peer's data streams carries its transfers. */
 
-		if (datalen > 0 && recvTransfers(qc, stream_id, data, datalen) < 0)
+		if (datalen > 0 &&
+				recvTransfers(qc, stream_id, data, datalen,
+						&parsed) < 0)
 		{
 			return NGTCP2_ERR_CALLBACK_FAILURE;
 		}
 
-		if (flags & NGTCP2_STREAM_DATA_FLAG_FIN)
+		/*
+		 * The FIN ends the stream once all of it is parsed, and
+		 * the end of its transfer delivered.
+		 */
+
+		rs = rxStreamFor(qc, stream_id);
+		if ((flags & NGTCP2_STREAM_DATA_FLAG_FIN) && rs != NULL)
 		{
-			rxStreamEnded(qc, stream_id);
+			rs->finPending = 1;
+			if (!(qc->backlogLen > 0 &&
+					    qc->backlogStream == stream_id) &&
+					!rs->donePending &&
+					!(rs->mode == QRX_RECEIVING &&
+							qc->acqBusy))
+			{
+				rxStreamEnded(qc, stream_id);
+			}
 		}
 	}
 
-	ngtcp2_conn_extend_max_offset(conn, datalen);
-	ngtcp2_conn_extend_max_stream_offset(conn, stream_id, datalen);
+	rxCredit(qc, stream_id, parsed);
 	return 0;
 }
 
 /*
  * The peer reset one of its data streams: a transfer on it is cut
- * short.
+ * short, and what of it waits is let go.
  */
 
 static int streamResetCb(ngtcp2_conn *conn, int64_t stream_id,
@@ -2286,7 +2589,8 @@ static void defaultTransportParams(const QuicClaConfig *cfg,
 	params->initial_max_streams_bidi = 8;
 	params->initial_max_streams_uni = 0;
 	params->initial_max_stream_data_bidi_local = window * 2;
-	params->initial_max_stream_data_bidi_remote = window * 2;
+	params->initial_max_stream_data_bidi_remote =
+			2 * (uint64_t) cfg->acqWindow;
 	params->initial_max_data = window * 4;
 	params->max_idle_timeout = (ngtcp2_tstamp) cfg->idleSec * NGTCP2_SECONDS;
 
@@ -2815,6 +3119,11 @@ static void freeConn(QuicConn *qc)
 		MRELEASE(qc->txRing);
 	}
 
+	if (qc->backlog)
+	{
+		MRELEASE(qc->backlog);
+	}
+
 	if (qc->sigTx)
 	{
 		MRELEASE(qc->sigTx);
@@ -2901,6 +3210,7 @@ static QuicConn *newConn(QuicSession *s)
 	qc->dataStreams[0] = qc->dataStreams[1] = qc->dataStreams[2] =
 			qc->dataStreams[3] = -1;
 	qc->xferStream = -1;
+	qc->backlogStream = -1;
 	for (i = 0; i < QUIC_RX_STREAMS; i++)
 	{
 		qc->rxs[i].id = -1;
@@ -2930,6 +3240,8 @@ typedef struct
 } ServerRxCtx;
 
 static void *engineIo(void *parm);
+static void *engineDeliver(void *parm);
+static void  stopDelivery(QuicSession *s);
 static void  wakeIo(QuicSession *s);
 static int   serverFeedPacket(void *user, const uint8_t *pkt, size_t len);
 static void  removeConn(QuicSession *s, QuicConn *dead);
@@ -3072,6 +3384,7 @@ QuicSession *quicEngineStart(const QuicClaConfig *cfg, const QuicRxOps *rx,
 	s->randState = (unsigned int) (getpid() ^ (int) time(NULL));
 	pthread_mutex_init(&s->mutex, NULL);
 	pthread_cond_init(&s->cond, NULL);
+	pthread_cond_init(&s->deliverCond, NULL);
 
 	/*
 	 * Two credential sets: one for connections this node accepts
@@ -3120,8 +3433,14 @@ QuicSession *quicEngineStart(const QuicClaConfig *cfg, const QuicRxOps *rx,
 	oK(fcntl(s->fd, F_SETFL, O_NONBLOCK));
 	oK(fcntl(s->wakePipe[0], F_SETFL, O_NONBLOCK));
 	oK(fcntl(s->wakePipe[1], F_SETFL, O_NONBLOCK));
-	QUIC_SET(s->running, 1);
+	if (pthread_begin(&s->deliverThread, NULL, engineDeliver, s))
+	{
+		putSysErrmsg("quiccla: can't start delivery thread", NULL);
+		goto fail;
+	}
 
+	s->deliverStarted = 1;
+	QUIC_SET(s->running, 1);
 	if (pthread_begin(&s->ioThread, NULL, engineIo, s))
 	{
 		putSysErrmsg("quiccla: can't start I/O thread", NULL);
@@ -3131,6 +3450,7 @@ QuicSession *quicEngineStart(const QuicClaConfig *cfg, const QuicRxOps *rx,
 	return s;
 
 fail:
+	stopDelivery(s);
 	if (res)
 	{
 		freeaddrinfo(res);
@@ -3151,6 +3471,7 @@ fail:
 	quicTlsCredsFree(s->clientCreds);
 	pthread_mutex_destroy(&s->mutex);
 	pthread_cond_destroy(&s->cond);
+	pthread_cond_destroy(&s->deliverCond);
 	MRELEASE(s);
 	return NULL;
 }
@@ -3451,6 +3772,12 @@ static void engineServiceConns(QuicSession *s)
 			continue;
 		}
 
+		if (rxCollect(qc) < 0)
+		{
+			qc->failed = 1;
+			continue;
+		}
+
 		perConnBringup(qc);
 		sessionTick(qc);
 		oK(writeConn(qc));
@@ -3599,6 +3926,81 @@ static void closeWhenDone(QuicConn *qc)
 	}
 }
 
+/*
+ * Whether the delivery thread has the connection's window, queued or
+ * being handed to ION.  Runs on the I/O thread.
+ */
+
+static int rxDelivering(QuicConn *qc)
+{
+	int busy;
+
+	pthread_mutex_lock(&qc->owner->mutex);
+	busy = qc->acqState == QACQ_QUEUED || qc->acqState == QACQ_DELIVERING;
+	pthread_mutex_unlock(&qc->owner->mutex);
+	return busy;
+}
+
+/*
+ * The delivery thread: hands each window queued to ION, which may wait
+ * for reception space (the attendant), and hands it back.  It ends once
+ * told to stop and the queue is empty.
+ */
+
+static void *engineDeliver(void *parm)
+{
+	QuicSession *s = parm;
+	QuicConn    *qc;
+	int	     rc;
+
+	pthread_mutex_lock(&s->mutex);
+	for (;;)
+	{
+		while (s->deliverHead == NULL && !s->deliverStop)
+		{
+			pthread_cond_wait(&s->deliverCond, &s->mutex);
+		}
+
+		qc = s->deliverHead;
+		if (qc == NULL)
+		{
+			break;
+		}
+
+		s->deliverHead = qc->deliverNext;
+		if (s->deliverHead == NULL)
+		{
+			s->deliverTail = NULL;
+		}
+
+		qc->acqState = QACQ_DELIVERING;
+		pthread_mutex_unlock(&s->mutex);
+		rc = 0;
+		if (qc->jobCancel)
+		{
+			s->rx.cancel(qc->rxCtx);
+		}
+
+		if (qc->jobLen > 0)
+		{
+			rc = s->rx.append(qc->rxCtx, qc->acqBuf, qc->jobLen);
+		}
+
+		if (rc == 0 && qc->jobEnd)
+		{
+			rc = s->rx.end(qc->rxCtx);
+		}
+
+		pthread_mutex_lock(&s->mutex);
+		qc->jobRc = rc;
+		qc->acqState = QACQ_DONE;
+		wakeIo(s);
+	}
+
+	pthread_mutex_unlock(&s->mutex);
+	return NULL;
+}
+
 static void *engineIo(void *parm)
 {
 	QuicSession  *s = parm;
@@ -3707,6 +4109,10 @@ static void *engineIo(void *parm)
 					qc->silent = rv == NGTCP2_ERR_IDLE_CLOSE;
 					qc->failed = 1;
 				}
+				else if (rxCollect(qc) < 0)
+				{
+					qc->failed = 1;
+				}
 				else
 				{
 					perConnBringup(qc);
@@ -3720,10 +4126,11 @@ static void *engineIo(void *parm)
 
 			/*
 			 * Reap failed connections, but never one a sender
-			 * or connect thread still holds (sendBusy).
+			 * or connect thread still holds (sendBusy), nor one
+			 * whose window the delivery thread has.
 			 */
 
-			if (qc->failed && !qc->sendBusy)
+			if (qc->failed && !qc->sendBusy && !rxDelivering(qc))
 			{
 				closeFailed(qc);
 				engineWakeWaiters(s);
@@ -4407,6 +4814,19 @@ void quicEngineReleaseSenders(QuicSession *s)
 	pthread_mutex_unlock(&s->mutex);
 }
 
+static void stopDelivery(QuicSession *s)
+{
+	if (s->deliverStarted)
+	{
+		pthread_mutex_lock(&s->mutex);
+		s->deliverStop = 1;
+		pthread_cond_broadcast(&s->deliverCond);
+		pthread_mutex_unlock(&s->mutex);
+		pthread_join(s->deliverThread, NULL);
+		s->deliverStarted = 0;
+	}
+}
+
 void quicEngineStop(QuicSession *s)
 {
 	QuicConn *qc;
@@ -4431,6 +4851,13 @@ void quicEngineStop(QuicSession *s)
 		wakeIo(s);
 		pthread_join(s->ioThread, NULL);
 	}
+
+	/*
+	 * The delivery thread hands ION what is queued, and ends: the
+	 * caller has paused the attendant, so ION waits for no space.
+	 */
+
+	stopDelivery(s);
 
 	for (qc = s->conns; qc != NULL; qc = next)
 	{
@@ -4459,6 +4886,7 @@ void quicEngineStop(QuicSession *s)
 	quicTlsCredsFree(s->clientCreds);
 	pthread_mutex_destroy(&s->mutex);
 	pthread_cond_destroy(&s->cond);
+	pthread_cond_destroy(&s->deliverCond);
 	MRELEASE(s);
 }
 

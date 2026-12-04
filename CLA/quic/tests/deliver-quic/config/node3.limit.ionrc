@@ -1,0 +1,3 @@
+# Node 3's inbound ZCO space: 1 MB of heap and 1 MB of file, so that a
+# 3 MB bundle exhausts it and its acquisition waits for space.
+m inbound 1 1
