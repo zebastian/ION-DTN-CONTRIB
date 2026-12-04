@@ -556,7 +556,7 @@ static int setupTls(QbclSession *s, QbclConn *qc, int isServer)
 	qc->connRef.user_data = qc;
 	qc->tls = qbclTlsConnNew(&s->cfg,
 			isServer ? s->serverCreds : s->clientCreds,
-			&qc->connRef, isServer);
+			&qc->connRef, isServer, isServer ? NULL : qc->peerHost);
 	return qc->tls == NULL ? -1 : 0;
 }
 

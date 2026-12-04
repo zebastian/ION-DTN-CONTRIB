@@ -184,3 +184,7 @@ Qubicle is rate, not delivery.
   the peer's Node ID read from its certificate, and a graceful
   CONNECTION_CLOSE on shutdown.  It needs `openssl` and the standard bp test
   tools on the PATH.
+- `tests/verify-qbcl` - the same node with peer verification on (`-C`, no
+  `-n`), its induct bound to 0.0.0.0 while the plan names 127.0.0.1: the
+  dialled peer's certificate must be checked against 127.0.0.1, the name
+  dialled, and the bundle must arrive.

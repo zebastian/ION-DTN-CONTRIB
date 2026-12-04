@@ -49,11 +49,15 @@ void	      qbclTlsCredsFree(QbclTlsCreds *creds);
 
 /*
  * Create a TLS session bound to creds and to connRef (which ngtcp2's
- * crypto layer uses to recover the ngtcp2_conn).  ALPN, SNI and peer
- * verification are taken from cfg.  Returns NULL on failure.
+ * crypto layer uses to recover the ngtcp2_conn).  ALPN and peer
+ * verification are taken from cfg.  peerHost is what the peer's
+ * certificate must name when this node opens the connection, and its
+ * SNI; NULL when it accepts the connection.  It must stay valid for
+ * the life of the connection.  Returns NULL on failure.
  */
 QbclTlsConn *qbclTlsConnNew(const QbclConfig *cfg, QbclTlsCreds *creds,
-		ngtcp2_crypto_conn_ref *connRef, int isServer);
+		ngtcp2_crypto_conn_ref *connRef, int isServer,
+		const char *peerHost);
 void	     qbclTlsConnFree(QbclTlsConn *conn);
 
 /* The native TLS handle to pass to ngtcp2_conn_set_tls_native_handle. */

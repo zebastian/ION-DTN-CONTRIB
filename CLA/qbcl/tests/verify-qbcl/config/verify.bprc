@@ -1,0 +1,11 @@
+# bprc for the Qubicle CLA verify test. INDUCT/OUTDUCT/CERT/KEY substituted
+# by dotest.  No -n: the peer's certificate is verified against -C.
+1
+a scheme ipn 'ipnfw' 'ipnadminep'
+a endpoint ipn:1.1 q
+a endpoint ipn:1.2 q
+a protocol qbcl 1400 100
+a induct  qbcl INDUCT 'qbcla -c CERT -k KEY -C CERT'
+a outduct qbcl OUTDUCT ''
+r 'ipnadmin config/verify_runtime.ipnrc'
+s

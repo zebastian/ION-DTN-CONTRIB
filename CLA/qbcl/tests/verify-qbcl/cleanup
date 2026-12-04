@@ -1,0 +1,9 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 Sebastian Jennen
+pkill -9 -f "qbcla" 2>/dev/null
+ionstop >/dev/null 2>&1
+killm f >/dev/null 2>&1
+rm -f ion.log testfile* sendfile server.pem server.key
+rm -f config/verify_runtime.bprc config/verify_runtime.ipnrc
+exit 0
