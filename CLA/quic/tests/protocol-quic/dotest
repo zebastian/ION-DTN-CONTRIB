@@ -38,6 +38,8 @@
 #   8  reception in fixed memory: a bundle larger than the acquisition
 #      window arrives whole, one past the Transfer MRU is refused, and a
 #      node without the memory for a session turns it down.
+#   9  a flood of signalling: MSG_REJECTs past stream 0's fixed send ring
+#      are dropped, and the session goes on.
 #
 
 # Tear ION down on every exit path, a skip or a failure included.
@@ -626,6 +628,48 @@ phase8()
     stop_node
 }
 
+# --- Phase 9: a flood of signalling --------------------------------------
+# Stream 0's send ring is fixed.  The peer sends 3000 XFER_REFUSEs on
+# stream 0, each drawing a MSG_REJECT, faster than it acknowledges them:
+# what does not fit the ring is dropped, and the session goes on.  The
+# peer's output is summed up rather than shown, one line a rejection.
+phase9()
+{
+    echo
+    echo "Phase 9: a flood of signalling..."
+    ref=04020000000000000063
+    step=
+    i=0
+    while [ "$i" -lt 100 ]; do
+        step=$step$ref
+        i=$((i + 1))
+    done
+    set --
+    i=0
+    while [ "$i" -lt 30 ]; do
+        set -- "$@" "sig:$step"
+        i=$((i + 1))
+    done
+    start_node "-t 10" || { stop_node; exit 1; }
+    "$QUICPEER" -c "$CERT" -k "$KEY" 127.0.0.1 "$QUIC_PORT" init \
+        wait:SESS_INIT:10 "$@" sleep:3000 seg:SE:0:32:32 wait:XFER_ACK:5 \
+        term:0 wait:SESS_TERM:5 > peer.out 2> peer.err
+    grep -v "^RX MSG_REJECT" peer.out | sed 's/^/    peer: /'
+    got=$(grep -c "^RX MSG_REJECT" peer.out)
+    if [ "$got" -lt 3000 ] && log_saw "dropping the excess"; then
+        pass "of 3000 rejections drawn, $got were sent, the rest dropped."
+    else
+        fail "all $got rejections were queued: stream 0 is not bounded."
+    fi
+    if peer_saw "RX XFER_ACK stream=[0-9]* txid=0 flags=SE len=32"; then
+        pass "the session went on after the flood."
+    else
+        fail "the session did not go on after the flood."
+    fi
+    daemon_alive
+    stop_node
+}
+
 # PHASES, when set, names the phases to run, e.g. PHASES="1 3".
 want() { case " ${PHASES:-$1} " in *" $1 "*) return 0 ;; esac; return 1; }
 want 1 && phase1
@@ -636,6 +680,7 @@ want 5 && phase5
 want 6 && phase6
 want 7 && phase7
 want 8 && phase8
+want 9 && phase9
 
 echo
 echo "Cleaning up..."

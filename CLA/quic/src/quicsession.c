@@ -54,14 +54,14 @@ typedef struct DgNode
  * Room for the receiver's answers that QUIC has yet to acknowledge: a
  * dozen XFER_ACKs, or two dozen XFER_REFUSEs.
  */
-#define QUIC_REV_BUFSZ	256
+#define QUIC_REV_BUFSZ	 256
 
 /*
  * The peer's answers on this node's own data streams - XFER_ACK (20
  * octets), XFER_REFUSE (10), MSG_REJECT (3) - are read through a buffer
  * of their own, a few messages long.
  */
-#define QUIC_RESP_BUFSZ 64
+#define QUIC_RESP_BUFSZ	 64
 
 /*
  * The peer's data streams are parsed apart, each through a buffer for
@@ -69,18 +69,30 @@ typedef struct DgNode
  * included, must fit it.  A peer opens at most 8 bidirectional streams
  * (initial_max_streams_bidi), its data streams and perhaps stream 0.
  */
-#define QUIC_RX_STREAMS 8
-#define QUIC_HDR_BUFSZ	256
+#define QUIC_RX_STREAMS	 8
 
-#define QRX_IDLE	0 /* between transfers. */
-#define QRX_RECEIVING	1 /* the session's transfer is on this stream. */
-#define QRX_DISCARDING	2 /* a transfer refused: its data is passed over. */
+/*
+ * Stream 0's buffers, fixed with the connection.  What this node sends
+ * there is small and the peer acknowledges it at once: a peer that
+ * draws more MSG_REJECTs, or keepalives, than the ring holds
+ * unacknowledged has the excess dropped, while QUIC_SIG_RESERVE octets
+ * are kept for the SESS_INIT or SESS_TERM that starts or ends the
+ * session.  A signalling message from the peer must fit QUIC_SIG_RXBUF.
+ */
+#define QUIC_SIG_TXBUF	 2048
+#define QUIC_SIG_RESERVE 32
+#define QUIC_SIG_RXBUF	 4096
+#define QUIC_HDR_BUFSZ	 256
+
+#define QRX_IDLE	 0 /* between transfers. */
+#define QRX_RECEIVING	 1 /* the session's transfer is on this stream. */
+#define QRX_DISCARDING	 2 /* a transfer refused: its data is passed over. */
 
 /* Whose the acquisition window is (acqState, under the session mutex). */
-#define QACQ_IDLE	0 /* the I/O thread's, to fill. */
-#define QACQ_QUEUED	1 /* handed to the delivery thread... */
-#define QACQ_DELIVERING 2 /* ...which is handing it to ION... */
-#define QACQ_DONE	3 /* ...and is done with it. */
+#define QACQ_IDLE	 0 /* the I/O thread's, to fill. */
+#define QACQ_QUEUED	 1 /* handed to the delivery thread... */
+#define QACQ_DELIVERING	 2 /* ...which is handing it to ION... */
+#define QACQ_DONE	 3 /* ...and is done with it. */
 
 /*
  * One of the peer's data streams as its octets are parsed: the header
@@ -168,17 +180,19 @@ typedef struct QuicConn
 	uint64_t      peerTransferMru;
 	ngtcp2_tstamp lastTx; /* last stream-data send (keepalive timer). */
 
-	/* Stream-0 signalling send channel (conn-owned bytes). */
-	unsigned char *sigTx;
-	int	       sigTxLen;
-	int	       sigTxOff;
-	int	       sigTxCap;
+	/*
+	 * Stream-0 signalling send channel: a ring, stream offset o at
+	 * o % QUIC_SIG_TXBUF, octets held until the peer has them.
+	 */
+	unsigned char sigTx[QUIC_SIG_TXBUF];
+	uint64_t      sigTxLen;	  /* octets queued, */
+	uint64_t      sigTxOff;	  /* of them in QUIC, */
+	uint64_t      sigAcked;	  /* of them the peer has; mutex. */
+	unsigned long sigDropped; /* dropped, the ring full. */
 
 	/* Stream-0 signalling receive reassembly. */
-	unsigned char *sigRx;
-	int	       sigRxLen;
-	int	       sigRxCap;
-	uint64_t       sigAcked; /* stream-0 octets the peer has. */
+	unsigned char sigRx[QUIC_SIG_RXBUF];
+	int	      sigRxLen;
 
 	/* The peer's answers on our data streams, being parsed. */
 	unsigned char respBuf[QUIC_RESP_BUFSZ];
@@ -499,59 +513,54 @@ static void connFail(QuicConn *qc)
 /* QUICCL session layer */
 
 /*
- * Append signalling bytes to the conn's stream-0 send channel.  The
- * buffer is append-only for the connection's lifetime (signalling
- * volume is tiny) so the bytes stay valid until ngtcp2 acks them.
+ * Append a signalling message to the conn's stream-0 send ring, where
+ * it stays until the peer has it.  A message that does not fit is
+ * dropped: a keepalive or MSG_REJECT the peer drew while it left the
+ * ring full.  Returns -1 only for a SESS_INIT or SESS_TERM that does
+ * not fit, which the reserve rules out.
  */
 
 static int sigQueue(QuicConn *qc, const unsigned char *bytes, int len)
 {
 	QuicSession *s = qc->owner;
-	int	     rc = 0;
+	int vital = bytes[0] == QMSG_SESS_INIT || bytes[0] == QMSG_SESS_TERM;
+	uint64_t room;
+	int	 i;
+	char	 memo[160];
 
 	pthread_mutex_lock(&s->mutex);
-	if (qc->sigTxLen + len > qc->sigTxCap)
+	room = QUIC_SIG_TXBUF - (qc->sigTxLen - qc->sigAcked);
+	if (!vital)
 	{
-		int	       newCap = qc->sigTxCap ? qc->sigTxCap : 256;
-		unsigned char *nb;
-
-		while (newCap < qc->sigTxLen + len)
-		{
-			newCap *= 2;
-		}
-
-		nb = MTAKE(newCap);
-		if (nb == NULL)
-		{
-			rc = -1;
-		}
-		else
-		{
-			if (qc->sigTxLen > 0)
-			{
-				memcpy(nb, qc->sigTx, qc->sigTxLen);
-			}
-
-			if (qc->sigTx)
-			{
-				MRELEASE(qc->sigTx);
-			}
-
-			qc->sigTx = nb;
-			qc->sigTxCap = newCap;
-		}
+		room = room > QUIC_SIG_RESERVE ? room - QUIC_SIG_RESERVE : 0;
 	}
 
-	if (rc == 0)
+	if ((uint64_t) len <= room)
 	{
-		memcpy(qc->sigTx + qc->sigTxLen, bytes, len);
-		qc->sigTxLen += len;
+		for (i = 0; i < len; i++)
+		{
+			qc->sigTx[(qc->sigTxLen + (uint64_t) i) % QUIC_SIG_TXBUF] =
+					bytes[i];
+		}
+
+		qc->sigTxLen += (uint64_t) len;
+		pthread_mutex_unlock(&s->mutex);
+		return 0;
 	}
 
 	pthread_mutex_unlock(&s->mutex);
-	return rc;
-}
+	if (qc->sigDropped++ == 0)
+	{
+		isprintf(memo, sizeof(memo),
+				"[?] quic: node " UVAST_FIELDSPEC
+				" draws more signalling than stream 0 holds"
+				" unacknowledged; dropping the excess.",
+				qc->peerNode);
+		writeMemo(memo);
+	}
 
+	return vital ? -1 : 0;
+}
 /* Build and queue this entity's SESS_INIT on stream 0. */
 
 static int sendSessInit(QuicConn *qc)
@@ -1294,46 +1303,35 @@ static int sessParseSig(QuicConn *qc)
 
 static int sessRecvSig(QuicConn *qc, const uint8_t *data, size_t datalen)
 {
-	if (qc->closing)
+	size_t n;
+
+	while (datalen > 0 && !qc->closing)
 	{
-		return 0; /* Nothing more is read. */
-	}
-
-	if (qc->sigRxLen + (int) datalen > qc->sigRxCap)
-	{
-		int	       newCap = qc->sigRxCap ? qc->sigRxCap : 256;
-		unsigned char *nb;
-
-		while (newCap < qc->sigRxLen + (int) datalen)
+		n = (size_t) (QUIC_SIG_RXBUF - qc->sigRxLen);
+		if (n == 0)
 		{
-			newCap *= 2;
-		}
-
-		nb = MTAKE(newCap);
-		if (nb == NULL)
-		{
+			writeMemo("[?] quic: a signalling message longer than "
+				  "quiccla reads; closing the connection.");
 			return -1;
 		}
 
-		if (qc->sigRxLen > 0)
+		if (n > datalen)
 		{
-			memcpy(nb, qc->sigRx, qc->sigRxLen);
+			n = datalen;
 		}
 
-		if (qc->sigRx)
+		memcpy(qc->sigRx + qc->sigRxLen, data, n);
+		qc->sigRxLen += (int) n;
+		data += n;
+		datalen -= n;
+		if (sessParseSig(qc) < 0)
 		{
-			MRELEASE(qc->sigRx);
+			return -1;
 		}
-
-		qc->sigRx = nb;
-		qc->sigRxCap = newCap;
 	}
 
-	memcpy(qc->sigRx + qc->sigRxLen, data, datalen);
-	qc->sigRxLen += (int) datalen;
-	return sessParseSig(qc);
+	return 0;
 }
-
 static int refuseXfer(QuicConn *qc, int64_t stream, uint8_t reason,
 		uint64_t txid);
 
@@ -2509,7 +2507,9 @@ static int ackedOffsetCb(ngtcp2_conn *conn, int64_t stream_id, uint64_t offset,
 
 	if (stream_id == QUICCL_SIG_STREAM)
 	{
+		pthread_mutex_lock(&qc->owner->mutex);
 		qc->sigAcked = offset + datalen;
+		pthread_mutex_unlock(&qc->owner->mutex);
 	}
 	else
 	{
@@ -2771,9 +2771,15 @@ static int writeConn(QuicConn *qc)
 		pthread_mutex_lock(&s->mutex);
 		if (qc->sigTxOff < qc->sigTxLen && !(blocked & (1 << 1)))
 		{
-			curData = qc->sigTx;
-			curOff = qc->sigTxOff;
-			curLen = qc->sigTxLen;
+			/* As far as the queued octets or the ring's end. */
+
+			uint64_t pos = qc->sigTxOff % QUIC_SIG_TXBUF;
+			uint64_t n = qc->sigTxLen - qc->sigTxOff;
+
+			curData = qc->sigTx + pos;
+			curLen = (int) (n < QUIC_SIG_TXBUF - pos ?
+							n :
+							QUIC_SIG_TXBUF - pos);
 			streamId = QUICCL_SIG_STREAM;
 			chan = 1;
 		}
@@ -2858,7 +2864,7 @@ static int writeConn(QuicConn *qc)
 			pthread_mutex_lock(&s->mutex);
 			if (chan == 1)
 			{
-				qc->sigTxOff += (int) pdatalen;
+				qc->sigTxOff += (uint64_t) pdatalen;
 			}
 			else if (chan == 2)
 			{
@@ -3137,16 +3143,6 @@ static void freeConn(QuicConn *qc)
 	if (qc->backlog)
 	{
 		MRELEASE(qc->backlog);
-	}
-
-	if (qc->sigTx)
-	{
-		MRELEASE(qc->sigTx);
-	}
-
-	if (qc->sigRx)
-	{
-		MRELEASE(qc->sigRx);
 	}
 
 	if (qc->dgRxBuf)
@@ -3931,7 +3927,7 @@ static void closeWhenDone(QuicConn *qc)
 	}
 
 	pthread_mutex_lock(&qc->owner->mutex);
-	done = qc->sigAcked >= (uint64_t) qc->sigTxLen;
+	done = qc->sigAcked >= qc->sigTxLen;
 	pthread_mutex_unlock(&qc->owner->mutex);
 	done = done && qc->revOff >= qc->revLen &&
 			qc->dataAckOff >= qc->dataTxOff;

@@ -80,6 +80,11 @@ whether `quiccla` accepted it or opened it.
   congestion so reaches the peer as QUIC back-pressure on that stream
   alone, while the session's signalling, its other streams and every other
   session go on. A transfer's END is acknowledged once ION has the bundle.
+- **Signalling in fixed memory:** stream 0's send ring (2 KiB) and receive
+  buffer (4 KiB) come with the connection. A peer that draws `MSG_REJECT`s
+  or keepalives faster than it acknowledges them has the excess dropped,
+  logged once, while room is kept for the `SESS_INIT` and `SESS_TERM`; a
+  signalling message longer than 4 KiB closes the connection.
 - **Pacing:** packets leave at the congestion controller's rate (ngtcp2's
   pacing: BBR sets a rate of its own; CUBIC and Reno set none, so it is the
   window per round trip times 1.25), at most one send quantum (64 KiB for
@@ -442,7 +447,8 @@ bench/bench-quic-impaired    throughput over a delayed, lossy link, per
   a bundle while one of its own segments is half sent. Phase 8 sends a
   1 MiB bundle through a 64 KiB acquisition window, a transfer past the
   `-M` Transfer MRU (refused "No Resources"), and dials a node that has no
-  memory for the window (`SESS_TERM` "Resource exhaustion").
+  memory for the window (`SESS_TERM` "Resource exhaustion"). Phase 9 floods
+  stream 0 with 3000 messages that each draw a `MSG_REJECT`.
 - `tests/nodeid-quic` — two nodes: node 2 opens a session to node 1 and
   sends it a bundle, and node 1, whose plan for node 2 names an address
   where nothing answers, can answer only over that session. With
