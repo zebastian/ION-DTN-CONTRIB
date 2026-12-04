@@ -818,6 +818,15 @@ int main(int argc, char *argv[])
 		return -1;
 	}
 
+	/*
+	 * Have ION set up the locks of its error message pool now, while
+	 * this is the only thread.  It sets each up on first use, and two
+	 * threads whose first messages coincide can both do it, one of them
+	 * while the other holds the lock.
+	 */
+
+	writeErrmsgMemos();
+
 	if (cfg.nodeId[0] == '\0') /* No -N: ION's own ipn node ID. */
 	{
 		isprintf(cfg.nodeId, sizeof(cfg.nodeId),

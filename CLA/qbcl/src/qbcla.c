@@ -1012,6 +1012,15 @@ int main(int argc, char *argv[])
 		return -1;
 	}
 
+	/*
+	 * Have ION set up the locks of its error message pool now, while
+	 * this is the only thread.  It sets each up on first use, and two
+	 * threads whose first messages coincide can both do it, one of them
+	 * while the other holds the lock.
+	 */
+
+	writeErrmsgMemos();
+
 	findInduct("qbcl", ductName, &vduct, &vductElt);
 	if (vductElt == 0)
 	{
