@@ -1,0 +1,9 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 Sebastian Jennen
+export ION_NODE_LIST_DIR="$PWD"
+pkill -9 -x tcpv4cla 2>/dev/null
+killm f >/dev/null 2>&1
+rm -rf node1 node2 node3 ion_nodes ion.log
+rm -rf "${TMPDIR:-/tmp}/tcpv4cla-wrongnode"
+exit 0

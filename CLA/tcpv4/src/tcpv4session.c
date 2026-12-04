@@ -385,13 +385,14 @@ static void *receiverThread(void *parm)
 
 /*
  * Create a session around an already-connected socket and start its
- * receiver thread.  On success the engine owns the socket.  Called
- * with e->mutex NOT held.
+ * receiver thread.  nodeId and ductName are the node and outduct
+ * dialled, NULL for a session accepted.  On success the engine owns
+ * the socket.  Called with e->mutex NOT held.
  */
 
 static Tcpv4Conn *startConn(Tcpv4Engine *e, int sock, int activeRole,
-		const char *nodeId, const char *peerName, const char *peerAddr,
-		int busy)
+		const char *nodeId, const char *ductName, const char *peerName,
+		const char *peerAddr, int busy)
 {
 	Tcpv4Conn *conn;
 
@@ -434,6 +435,11 @@ static Tcpv4Conn *startConn(Tcpv4Engine *e, int sock, int activeRole,
 
 		istrcpy(conn->dialNodeId, nodeId, sizeof(conn->dialNodeId));
 		istrcpy(conn->routeNodeId, nodeId, sizeof(conn->routeNodeId));
+	}
+
+	if (ductName != NULL)
+	{
+		istrcpy(conn->dialDuct, ductName, sizeof(conn->dialDuct));
 	}
 
 	pthread_mutex_init(&conn->sendMutex, NULL);
@@ -673,8 +679,8 @@ static void *acceptThread(void *parm)
 
 		tcpv4TuneSocket(&e->cfg, newSock);
 
-		if (startConn(e, newSock, 0, NULL, peerName, peerHost, busy) ==
-				NULL)
+		if (startConn(e, newSock, 0, NULL, NULL, peerName, peerHost,
+				    busy) == NULL)
 		{
 			closesocket(newSock);
 		}
@@ -1206,6 +1212,7 @@ int tcpv4OpenSession(Tcpv4Engine *e, const char *nodeId, const char *ductName)
 {
 	Tcpv4Dial  *dial;
 	Tcpv4Conn  *conn;
+	const char *known;
 	Tcpv4Dialer self;
 	char	    spec[TCPV4_MAX_HOST_LEN + 16];
 	char	    host[TCPV4_MAX_HOST_LEN];
@@ -1222,6 +1229,12 @@ int tcpv4OpenSession(Tcpv4Engine *e, const char *nodeId, const char *ductName)
 	 * will still end up with two sessions, which is legal but
 	 * wasteful; this at least keeps one node from doing it to
 	 * itself.
+	 *
+	 * A session is matched as findConn matches it: while it is
+	 * negotiating, by the node it was dialled for, and once it is
+	 * established, by the node it may carry bundles to.  A session
+	 * that cannot carry this node's bundles must not stand in for
+	 * one that can.
 	 */
 
 	for (conn = e->conns; conn != NULL; conn = conn->next)
@@ -1232,8 +1245,9 @@ int tcpv4OpenSession(Tcpv4Engine *e, const char *nodeId, const char *ductName)
 			continue;
 		}
 
-		if (tcpv4NodeIdMatches(conn->dialNodeId, nodeId) ||
-				tcpv4NodeIdMatches(conn->routeNodeId, nodeId))
+		known = (conn->state == TCS_ESTABLISHED ? conn->routeNodeId :
+							  conn->dialNodeId);
+		if (tcpv4NodeIdMatches(known, nodeId))
 		{
 			pthread_mutex_unlock(&e->mutex);
 			return 0; /* One is already open or opening. */
@@ -1327,7 +1341,7 @@ int tcpv4OpenSession(Tcpv4Engine *e, const char *nodeId, const char *ductName)
 	 * host part of the duct name, not the whole spec.
 	 */
 
-	if (startConn(e, sock, 1, nodeId, host, NULL, 0) == NULL)
+	if (startConn(e, sock, 1, nodeId, ductName, host, NULL, 0) == NULL)
 	{
 		closesocket(sock);
 		return -1;
