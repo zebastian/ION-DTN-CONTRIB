@@ -4,8 +4,9 @@ quiccla - DTN QUIC convergence layer task
 
 =head1 SYNOPSIS
 
-B<quiccla> B<-c> I<cert> B<-k> I<key> [B<-C> I<cafile>] [B<-n>]
-[B<-E> B<require>|B<prefer>|B<none>] [B<-u>]
+B<quiccla> B<-c> I<cert> B<-k> I<key> [B<-C> I<cafile>] [B<-R> I<crlfile>]
+[B<-n>] [B<-E> B<require>|B<prefer>|B<none>]
+[B<-B> B<require>|B<prefer>|B<none>] [B<-u>]
 [B<-A> I<alpn>] [B<-r> I<bytes>] [B<-w> I<bytes>] [B<-t> I<idlesec>]
 [B<-W> I<count>[:I<bytes>]] [B<-G> B<reno>|B<cubic>|B<bbr>]
 I<host>[:I<port>]
@@ -42,6 +43,16 @@ only when its certificate authenticated that node, or under B<-E none>;
 otherwise it is inbound only.  Each session that comes up is logged with its
 peer, node and whether the node ID was authenticated.
 
+A peer's certificate must also meet the certificate profile of RFC 9174
+4.4.2, as 4.4.4.1 has it applied: its Extended Key Usage, if it has one,
+must name the TLS purpose of the peer's role (id-kp-serverAuth from the
+server, id-kp-clientAuth from the client), id-kp-bundleSecurity
+(1.3.6.1.5.5.7.3.35) or anyExtendedKeyUsage, and its key usage, if it has
+one, must allow digitalSignature.  A certificate that does not, or that a
+revocation list given by B<-R> names, fails the handshake, and the reason
+is logged.  A certificate with no Extended Key Usage is usable, and the
+deviation from 4.4.2 is logged.
+
 A certificate (B<-c>) and private key (B<-k>) are required, since the node
 accepts connections; they are also presented when a peer this node connects
 to asks for them.  The duct name format is I<host>[:I<port>]; an empty
@@ -71,10 +82,17 @@ to this node and to verify peers this node connects to; without it, the
 system trust store.  A peer that connects is asked for a certificate, and
 one it presents must verify.
 
+=item B<-R> I<crlfile>
+
+PEM file of certificate revocation lists, against which peers'
+certificates are checked (RFC 9174 4.4.4.1, RFC 5280 6.3).  A file that does
+not load stops the daemon, and B<-R> with B<-n> is refused.
+
 =item B<-n>
 
 Verify no peer's certificate; useful with self-signed certificates.  It
-implies B<-E none>, unless B<-E> is given too.
+implies B<-E none>, unless B<-E> is given too, and leaves out the
+certificate profile and revocation checks.
 
 =item B<-E> B<require>|B<prefer>|B<none>
 
@@ -84,6 +102,14 @@ as RFC 9174 4.4.5 recommends) ends a session whose peer's certificate names
 no node, or that presented none; B<prefer> keeps it, but a session the peer
 opened is then inbound only; B<none> does not check, and routes to the node
 the peer names.
+
+=item B<-B> B<require>|B<prefer>|B<none>
+
+Whether a peer's certificate that has an Extended Key Usage must name
+id-kp-bundleSecurity in it, as RFC 9174 4.4.5 recommends.  B<require>
+fails the handshake with one that does not; B<prefer> (the default, since
+requiring it would refuse certificates in service) accepts it and logs it;
+B<none> asks only what RFC 5280 asks.
 
 =item B<-u>
 

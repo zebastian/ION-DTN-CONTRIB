@@ -461,9 +461,10 @@ int main(int argc, char *argv[])
 
 	if (ductName == NULL)
 	{
-		PUTS("Usage: quiccla -c cert -k key [-C cafile] [-n] "
-		     "[-E require|prefer|none] [-u] [-A alpn] [-t idlesec] "
-		     "[-I sessidlesec] [-L sessions] [-W count[:bytes]] "
+		PUTS("Usage: quiccla -c cert -k key [-C cafile] [-R crlfile] "
+		     "[-n] [-E require|prefer|none] [-B require|prefer|none] "
+		     "[-u] [-A alpn] [-t idlesec] [-I sessidlesec] "
+		     "[-L sessions] [-W count[:bytes]] "
 		     "[-G reno|cubic|bbr] <host[:port]>");
 		PUTS("  -E: whether a peer's certificate must name the node "
 		     "it claims to be before bundles are routed to it "
@@ -473,6 +474,10 @@ int main(int argc, char *argv[])
 		PUTS("  -I ends a session that has carried no transfer "
 		     "for that long with SESS_TERM \"Idle timeout\" "
 		     "(default 0, never).");
+		PUTS("  -R checks peers' certificates against revocation "
+		     "lists; -B: whether a certificate with an extended key "
+		     "usage must name id-kp-bundleSecurity (default "
+		     "prefer).");
 		PUTS("  -W bounds the transfers awaiting acknowledgment on "
 		     "one session, by count and by octets of their frames "
 		     "held in working memory (default 64:262144); a link "
@@ -556,9 +561,12 @@ int main(int argc, char *argv[])
 
 		isprintf(txt, sizeof(txt),
 				"[i] quiccla is running, duct '%s', congestion "
-				"control %s, node ID policy %s%s.",
+				"control %s, node ID policy %s, "
+				"id-kp-bundleSecurity policy %s%s%s.",
 				ductName, quicCcName(cfg.ccAlgo),
 				quicPolicyName(cfg.eidPolicy),
+				quicPolicyName(cfg.ekuPolicy),
+				cfg.crlFile[0] ? ", revocation lists checked" : "",
 				cfg.noVerify ? " (peers not verified)" : "");
 		writeMemo(txt);
 	}

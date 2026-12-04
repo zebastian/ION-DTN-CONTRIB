@@ -128,6 +128,8 @@ whether `quiccla` accepted it or opened it.
 | Peer node ID other than the one dialled (4.4.3) | session ended with `SESS_TERM` "Init failure" (the draft permits either) |
 | Node ID that is no URI (4.4.1, "SHALL be a URI") | session ended with `SESS_TERM` "Init failure" |
 | Node ID authentication (not in the draft) | RFC 9174 4.4.1 / 4.4.4.3 applied as local policy: certificate NODE-ID, `-E require` (default), `prefer`, `none`; client certificates requested |
+| Certificate profile, key usage and EKU (not in the draft) | RFC 9174 4.4.2 / 4.4.4.1 applied as local policy: a certificate restricted to other purposes is refused, `-B` applies the 4.4.5 policy |
+| Revocation (not in the draft) | RFC 9174 4.4.4.1 path validation against revocation lists, `-R` (RFC 5280 6.3); OCSP **not implemented** |
 
 ## TLS
 
@@ -137,7 +139,7 @@ verifies its peers against the system trust store or a CA file (`-C`): the
 peer it connects to must present a certificate valid for the address it
 dialled, and a peer that connects to it is asked for one, which must verify
 if presented. `-n` disables verification (e.g. self-signed certificates), and
-with it node ID authentication.
+with it node ID authentication, the certificate profile and revocation.
 
 ### Node ID authentication
 
@@ -179,6 +181,60 @@ dependency-free units for node IDs (`tcpv4nodeid.c`) and for reading a
 NODE-ID out of a certificate (`tcpv4x509.c`), taken from `CLA/tcpv4/src`
 rather than copied; their unit tests and fuzz targets are tcpv4's.
 
+### Certificate profile
+
+A NODE-ID is only as good as the certificate that carries it, and a
+certificate authenticates its holder only for what it was issued to do:
+RFC 5280 4.2.1.12 forbids using one for a purpose its Extended Key Usage
+leaves out, and chain validation alone does not check that. Without the
+check, a mail certificate from a shared CA would authenticate a QUICCL peer,
+NODE-ID and all. So `quiccla` applies the certificate profile of RFC 9174
+4.4.2 to the peer's end-entity certificate, as 4.4.4.1 has it done, while
+the handshake verifies it:
+
+- RFC 9174 4.4.2 asks for less than one might assume: a certificate
+  **SHOULD** carry `id-kp-bundleSecurity` (`1.3.6.1.5.5.7.3.35`), **MAY**
+  carry `id-kp-clientAuth` and `id-kp-serverAuth`, and need carry no EKU
+  at all. So it is usable when its EKU names the TLS purpose of the peer's
+  role (`id-kp-serverAuth` from the server, the passive entity;
+  `id-kp-clientAuth` from the client), `id-kp-bundleSecurity` or
+  `anyExtendedKeyUsage`, or when it carries no EKU, which is logged as a
+  deviation from 4.4.2. One whose EKU names none of those fails the
+  handshake: it was issued for something else.
+- `-B` sets the policy 4.4.5 recommends, that a certificate carrying an EKU
+  name `id-kp-bundleSecurity` in it: `require` refuses one that does not,
+  `prefer` (the default, since requiring it would refuse certificates in
+  service) accepts it and says so, `none` asks only what RFC 5280 asks. A
+  deployment issuing its own certificates should use `require`.
+- A key usage that withholds `digitalSignature` is refused: every TLS 1.3
+  cipher suite authenticates the peer by a signature (4.4.4.1, RFC 5280
+  4.2.1.3). GnuTLS declines such a certificate itself, before this check;
+  the check is the backstop.
+
+Every `quiccla` both accepts sessions and opens them, so its own certificate
+wants both TLS purposes; with OpenSSL 1.1.1+:
+
+```
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
+    -keyout node.key -out node.pem -days 365 -nodes -subj "/CN=host" \
+    -addext "subjectAltName=DNS:host,otherName:1.3.6.1.5.5.7.8.11;IA5:ipn:2.0" \
+    -addext "extendedKeyUsage=serverAuth,clientAuth,1.3.6.1.5.5.7.3.35" \
+    -addext "keyUsage=digitalSignature"
+```
+
+### Revocation
+
+RFC 9174 4.4.4.1 has the certification path validation of RFC 5280
+performed, and whether the issuer has withdrawn a certificate is part of it
+(RFC 5280 6.3). `-R <crlfile>` loads revocation lists (PEM) and turns the
+check on; a revoked peer fails the handshake, logged as `peer's certificate
+has been revoked by its issuer`. RFC 9174 names OCSP for this, which
+`quiccla` does not do: a list is a file, which a disconnected node can be
+given in advance, where an OCSP responder may be out of its reach. A `-R`
+file that does not load **stops the daemon**, rather than leave the node
+believing it checks revocation when it does not, and `-R` with `-n` is
+refused for the same reason.
+
 GnuTLS is the only ngtcp2 crypto backend currently packaged on common distros.
 The TLS code is isolated behind `quictls.h`, so an OpenSSL or wolfSSL backend
 can be added as a sibling `quictls_*.c` without touching the engine.
@@ -196,13 +252,15 @@ a outduct quic 'peer.example:4560' ''
 ```
 
 Flags (on the `quiccla` induct command): `-c`/`-k` cert/key, `-C` CA file,
-`-n` no-verify, `-E require|prefer|none` node ID authentication (default
-`require`; `-n` implies `none`), `-A` ALPN, `-t` idle timeout (s), `-I`
-idle-session timeout (s, default 0: never), `-L` session limit (default
-64), `-u` unreliable (datagram) service, `-r`/`-w` UDP socket receive/send
-buffer sizes in bytes (`SO_RCVBUF`/`SO_SNDBUF`; 0 = OS default),
-`-W count[:bytes]` transmission window (default `64:262144`),
-`-G reno|cubic|bbr` congestion control (default `cubic`).
+`-R` CRL file, `-n` no-verify, `-E require|prefer|none` node ID
+authentication (default `require`; `-n` implies `none`),
+`-B require|prefer|none` certificate profile policy (default `prefer`),
+`-A` ALPN, `-t` idle timeout (s), `-I` idle-session timeout (s, default 0:
+never), `-L` session limit (default 64), `-u` unreliable (datagram)
+service, `-r`/`-w` UDP socket receive/send buffer sizes in bytes
+(`SO_RCVBUF`/`SO_SNDBUF`; 0 = OS default), `-W count[:bytes]` transmission
+window (default `64:262144`), `-G reno|cubic|bbr` congestion control
+(default `cubic`).
 
 `-W` bounds how many transfers, and how many octets of their frames, may
 await acknowledgement on one session at once. A session carries about one
@@ -260,6 +318,8 @@ tests/quicpeer.c             that peer: a scripted QUICCL client (not
 tests/bpsendreliable.c       sends one bundle ION re-forwards on failure
 tests/nodeid-quic/           two nodes: node ID authentication, each -E
                              policy (.optional)
+tests/certprofile-quic/      certificate profile, key usage, -B (.optional)
+tests/revocation-quic/       path validation against a CRL, -R (.optional)
 tests/fuzz/                  libFuzzer target for the codec, and its corpus
 bench/bench-quic             throughput benchmark
 ```
@@ -317,6 +377,17 @@ bench/bench-quic             throughput benchmark
   and `-E none` routes on the claim (both get through); a certificate naming
   node 3 is refused, by node 1 when node 2 presents it and by node 2, under
   `-E prefer`, when node 1 does.
+- `tests/certprofile-quic` — one node sending to itself, with certificates
+  alike in everything but their key usage extensions: `serverAuth,clientAuth`
+  carries a bundle (the missing `id-kp-bundleSecurity` logged), as do no EKU
+  (logged) and `id-kp-bundleSecurity` alone; `emailProtection` alone, the
+  first one under `-B require`, and a key usage without `digitalSignature`
+  bring up no session.
+- `tests/revocation-quic` — RFC 9174 4.4.4.1 against a real CA, since a
+  self-signed certificate has no issuer to withdraw it: an empty CRL lets a
+  bundle through, a CRL naming the node's certificate brings up no session
+  and the log says it was revoked, and a `-R` file that is not a CRL stops
+  the daemon, saying why.
 - `tests/dissect-quic` — captures a loopback session, decrypts it with the
   `SSLKEYLOGFILE` key log, and checks that the `quiccl-wireshark` dissector
   decodes the QUICCL messages. SKIPs without `tshark`, capture privilege, or
@@ -361,7 +432,8 @@ never puts to the test: that a client presenting no certificate is let
 through to be judged by `-E` (a `quiccla` always presents its own), and
 that bundle data a peer sends on a session it opened before this node's
 `SESS_INIT`, or after this node refused the session, ends the connection
-rather than being delivered.
+rather than being delivered. So is the key usage check, which GnuTLS
+forestalls (see "Certificate profile").
 
 ## License
 

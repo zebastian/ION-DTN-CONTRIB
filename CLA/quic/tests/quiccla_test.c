@@ -150,10 +150,65 @@ static void test_node_id_policy(void)
 	assert(errmsgs == 2);
 }
 
+static void test_profile_options(void)
+{
+	QuicClaConfig cfg;
+
+	/* -B defaults to prefer, not the require RFC 9174 4.4.5 advises. */
+	{
+		const char *args[] = { NULL };
+
+		assert(parseArgs(args, &cfg) == 0);
+		assert(cfg.ekuPolicy == QUIC_POL_PREFER);
+		assert(cfg.crlFile[0] == '\0');
+	}
+	{
+		const char *args[] = { "-B", "require", NULL };
+
+		assert(parseArgs(args, &cfg) == 0);
+		assert(cfg.ekuPolicy == QUIC_POL_REQUIRE);
+		assert(cfg.eidPolicy == QUIC_POL_REQUIRE); /* Its own. */
+	}
+	{
+		const char *args[] = { "-B", "none", "-R", "crl.pem", NULL };
+
+		assert(parseArgs(args, &cfg) == 0);
+		assert(cfg.ekuPolicy == QUIC_POL_NONE);
+		assert(strcmp(cfg.crlFile, "crl.pem") == 0);
+	}
+
+	/* -n leaves -B as given, with no certificate for it to judge. */
+	{
+		const char *args[] = { "-n", "-B", "require", NULL };
+
+		assert(parseArgs(args, &cfg) == 0);
+		assert(cfg.ekuPolicy == QUIC_POL_REQUIRE);
+	}
+
+	/*
+	 * Revocation is a question about a certificate one checks, so
+	 * -R with -n is refused, as is a -B policy it doesn't know.
+	 */
+
+	errmsgs = 0;
+	{
+		const char *args[] = { "-R", "crl.pem", "-n", NULL };
+
+		assert(parseArgs(args, &cfg) < 0);
+	}
+	{
+		const char *args[] = { "-B", "always", NULL };
+
+		assert(parseArgs(args, &cfg) < 0);
+	}
+	assert(errmsgs == 2);
+}
+
 int main(void)
 {
 	test_policy_names();
 	test_node_id_policy();
+	test_profile_options();
 	printf("quiccla_test: all tests passed\n");
 	return 0;
 }

@@ -1,0 +1,300 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 Sebastian Jennen
+#
+# Certificate profile test for the QUIC CLA (quiccla).
+#
+# QUICCL leaves certificates to QUIC's TLS, and quiccla applies the
+# certificate profile of RFC 9174 4.4.2 to them as TCPCLv4 does.  A
+# certificate authenticates a peer only for what it was issued to do:
+# RFC 5280 4.2.1.12 forbids using one for a purpose its Extended Key
+# Usage leaves out, and chain validation alone does not check that.
+# Without the check a certificate issued for something else - a mail
+# certificate from the same CA, say - authenticates a QUICCL peer, and
+# with it the NODE-ID that decides which node's traffic the session
+# may collect.
+#
+# 4.4.2 asks for less than one might assume: a certificate SHOULD carry
+# id-kp-bundleSecurity (1.3.6.1.5.5.7.3.35), MAY carry id-kp-clientAuth
+# and id-kp-serverAuth, and need carry no EKU at all.  4.4.5 recommends
+# a policy requiring id-kp-bundleSecurity of one that carries an EKU,
+# which is -B require.
+#
+# One node sends to itself, so one certificate is at both ends of the
+# session.  Six phases, the certificates differing only in their key
+# usage extensions:
+#
+#   1. serverAuth,clientAuth: usable.  Both purposes, since a quiccla
+#      both accepts sessions and opens them.  Under the default -B
+#      prefer the missing id-kp-bundleSecurity is logged.
+#   2. emailProtection: issued for something else; refused.
+#   3. no EKU at all: unrestricted (RFC 5280 4.2.1.12), so usable, but
+#      the deviation from 4.4.2 is logged.
+#   4. id-kp-bundleSecurity alone: the profile 4.4.5 recommends.  It
+#      names no TLS purpose, and must not be refused for it.
+#   5. serverAuth,clientAuth under -B require: refused.
+#   6. a key usage without digitalSignature: the key may not sign, so
+#      it cannot have authenticated a TLS 1.3 handshake (4.4.4.1).
+#
+# Requires openssl (1.1.1+ for -addext) plus the standard bp test tools.
+#
+
+# Tear ION down on every exit path, a skip or a failure included.
+trap 'killm f >/dev/null 2>&1' EXIT
+
+QUIC_PORT="${QUIC_PORT:-4674}"
+QUICDUCT="127.0.0.1:${QUIC_PORT}"
+CONFIGDIR="./config"
+
+# Short path: ION caps an induct command at 255 characters.
+CERTDIR="${TMPDIR:-/tmp}/quiccla-eku"
+
+echo "########################################"
+echo
+pwd | sed "s/\/.*\///" | xargs echo "NAME: "
+echo
+echo "PURPOSE: Testing RFC 9174 4.4.2 as quiccla applies it, that a"
+echo "         certificate is accepted only for what it was issued for."
+echo
+echo "########################################"
+
+FAIL=0
+fail() { echo "FAILURE: $1"; FAIL=1; }
+pass() { echo "  PASS: $1"; }
+
+for t in quiccla openssl ionadmin bpadmin ionstop killm bpsendfile \
+    bprecvfile; do
+    if ! command -v "$t" >/dev/null 2>&1; then
+        echo "SKIP: '$t' not found."
+        exit 2
+    fi
+done
+
+echo "Killing old ION..."
+./cleanup
+sleep 1
+
+mkdir -p "$CERTDIR" || { echo "SKIP: cannot create $CERTDIR."; exit 2; }
+dd if=/dev/urandom of=sendfile bs=512 count=1 2>/dev/null
+
+# mkcert <name> <extendedKeyUsage> [<keyUsage>]: a self-signed
+# certificate for 127.0.0.1 and node 1, with the given key usage
+# extensions; an empty <extendedKeyUsage> leaves that extension out.
+mkcert()
+{
+    _mc_name=$1
+    _mc_eku=$2
+    _mc_ku=${3:-}
+    set --
+    if [ -n "$_mc_eku" ]; then
+        set -- "$@" -addext "extendedKeyUsage=$_mc_eku"
+    fi
+    if [ -n "$_mc_ku" ]; then
+        set -- "$@" -addext "keyUsage=$_mc_ku"
+    fi
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
+        -keyout "$CERTDIR/$_mc_name.key" -out "$CERTDIR/$_mc_name.pem" \
+        -days 1 -nodes -subj "/CN=localhost" \
+        -addext "subjectAltName=DNS:localhost,IP:127.0.0.1,\
+otherName:1.3.6.1.5.5.7.8.11;IA5:ipn:1.0" \
+        "$@" >/dev/null 2>&1
+    [ -s "$CERTDIR/$_mc_name.pem" ] && [ -s "$CERTDIR/$_mc_name.key" ]
+}
+
+# The daemon is ready when it says so.
+await_running()
+{
+    _ar_i=0
+    while [ "$_ar_i" -lt 100 ]; do
+        _ar_i=$((_ar_i + 1))
+        grep -q "quiccla is running" ion.log 2>/dev/null && return 0
+        sleep 0.1
+    done
+
+    return 1
+}
+
+# start_node <cert> [<option>]: the node, its quiccla presenting and
+# trusting the named certificate, with the option if one is given.
+start_node()
+{
+    _sn_cmd="quiccla -c $CERTDIR/$1.pem -k $CERTDIR/$1.key -C $CERTDIR/$1.pem"
+    if [ -n "${2:-}" ]; then
+        _sn_cmd="$_sn_cmd $2"
+    fi
+    sed -e "s|QUICDUCT|${QUICDUCT}|g" -e "s|CLICMD|$_sn_cmd|g" \
+        "${CONFIGDIR}/loopback.bprc" > "${CONFIGDIR}/loopback_runtime.bprc"
+    sed -e "s|QUICDUCT|${QUICDUCT}|g" \
+        "${CONFIGDIR}/loopback.ipnrc" > "${CONFIGDIR}/loopback_runtime.ipnrc"
+    : > ion.log
+    ionadmin "${CONFIGDIR}/loopback.ionrc" >/dev/null 2>&1
+    bpadmin "${CONFIGDIR}/loopback_runtime.bprc" >/dev/null 2>&1
+    await_running
+}
+
+# Stop the node the way an operator would, so that a quiccla run under
+# valgrind can still report what it leaked; then make sure.
+stop_node()
+{
+    ionstop >/dev/null 2>&1
+    pkill -9 -x quiccla 2>/dev/null
+    killm f >/dev/null 2>&1
+    sleep 1
+}
+
+# send_bundle [<marker>]: send the node a bundle over its session with
+# itself, and say whether it arrived.  The marker, when given, is a
+# memo meaning it is not coming, so a refusal need not wait the cap out.
+send_bundle()
+{
+    rm -f testfile*
+    bprecvfile ipn:1.2 1 & _sb_rp=$!
+    sleep 1
+    bpsendfile ipn:1.1 ipn:1.2 sendfile >/dev/null 2>&1
+    _sb_i=0
+    _sb_got=1
+    while [ "$_sb_i" -lt 80 ]; do
+        _sb_i=$((_sb_i + 1))
+        if [ -f testfile1 ] && cmp -s sendfile testfile1; then
+            _sb_got=0
+            break
+        fi
+        if [ -n "${1:-}" ] && grep -F -q "$1" ion.log; then
+            break
+        fi
+        sleep 0.1
+    done
+    kill "$_sb_rp" 2>/dev/null
+    wait "$_sb_rp" 2>/dev/null
+    return "$_sb_got"
+}
+
+# run_phase <n> <what> <cert> <option> <marker>: start the node and send
+# a bundle; delivered says whether it arrived.
+run_phase()
+{
+    echo "Phase $1: $2..."
+    delivered=0
+    if ! start_node "$3" "$4"; then
+        fail "phase $1: the daemon did not start."
+        tail -5 ion.log 2>/dev/null
+        stop_node
+        return
+    fi
+    send_bundle "$5" && delivered=1
+}
+
+# logged <text>: whether the node's log holds the text.
+logged()
+{
+    grep -F -q "$1" ion.log
+}
+
+echo "Generating certificates..."
+if ! mkcert both "serverAuth,clientAuth" || ! mkcert mail emailProtection ||
+        ! mkcert noeku "" || ! mkcert bundle 1.3.6.1.5.5.7.3.35 ||
+        ! mkcert nosign "serverAuth,clientAuth,1.3.6.1.5.5.7.3.35" \
+            keyEncipherment; then
+    echo "SKIP: could not generate the certificates (openssl 1.1.1+ is"
+    echo "      needed for -addext)."
+    exit 2
+fi
+
+ESTABLISHED="QUICCL session established"
+WRONG="peer's certificate is not valid for this role"
+NOEKU="peer's certificate carries no extended key usage"
+NOBUNDLE="peer's certificate carries no id-kp-bundleSecurity"
+REQUIRED="carries no id-kp-bundleSecurity, which -B require asks for"
+
+# --- 1: the TLS purposes ------------------------------------------------
+run_phase 1 "serverAuth,clientAuth is accepted" both "" ""
+if [ "$delivered" = 1 ] && logged "$ESTABLISHED"; then
+    pass "a session came up, and the bundle got through."
+else
+    fail "a certificate naming both TLS purposes did not carry a bundle."
+fi
+if logged "$WRONG"; then
+    fail "the certificate was called invalid for its role."
+fi
+if logged "$NOBUNDLE"; then
+    pass "the missing id-kp-bundleSecurity was logged (-B prefer)."
+else
+    fail "the missing id-kp-bundleSecurity was not logged."
+fi
+stop_node
+
+# --- 2: another purpose -------------------------------------------------
+run_phase 2 "emailProtection alone is refused" mail "" "$WRONG"
+if logged "$WRONG"; then
+    pass "the certificate was refused for its purpose, saying so."
+else
+    fail "a certificate for emailProtection alone was not refused."
+fi
+if [ "$delivered" = 1 ] || logged "$ESTABLISHED"; then
+    fail "a session came up on a certificate for another purpose."
+else
+    pass "no session came up, and no bundle got through."
+fi
+stop_node
+
+# --- 3: no extended key usage -------------------------------------------
+run_phase 3 "a certificate with no extended key usage is usable" noeku "" ""
+if [ "$delivered" = 1 ] && logged "$ESTABLISHED"; then
+    pass "a session came up, and the bundle got through."
+else
+    fail "an unrestricted certificate did not carry a bundle."
+fi
+if logged "$NOEKU"; then
+    pass "the deviation from RFC 9174 4.4.2 was logged."
+else
+    fail "the missing extended key usage was not logged."
+fi
+stop_node
+
+# --- 4: id-kp-bundleSecurity alone --------------------------------------
+run_phase 4 "id-kp-bundleSecurity alone is accepted" bundle "" ""
+if [ "$delivered" = 1 ] && logged "$ESTABLISHED"; then
+    pass "a session came up, and the bundle got through."
+else
+    fail "the profile RFC 9174 4.4.5 recommends did not carry a bundle."
+fi
+if logged "$WRONG" || logged "$NOBUNDLE"; then
+    fail "the certificate RFC 9174 4.4.5 recommends was complained of."
+fi
+stop_node
+
+# --- 5: -B require ------------------------------------------------------
+run_phase 5 "-B require refuses a certificate without it" both \
+    "-B require" "$REQUIRED"
+if logged "$REQUIRED"; then
+    pass "the certificate was refused under -B require, saying so."
+else
+    fail "-B require did not refuse a certificate without it."
+fi
+if [ "$delivered" = 1 ] || logged "$ESTABLISHED"; then
+    fail "a session came up under -B require."
+else
+    pass "no session came up, and no bundle got through."
+fi
+stop_node
+
+# --- 6: a key that may not sign -----------------------------------------
+# GnuTLS declines such a certificate itself, in the handshake, before
+# quiccla's own check of the key usage is reached; that check is the
+# backstop.  So what is asserted is the outcome, and that it is not
+# misreported as a revocation.
+run_phase 6 "a key usage that forbids signing is refused" nosign "" ""
+if [ "$delivered" = 1 ] || logged "$ESTABLISHED"; then
+    fail "a session came up on a key that may not sign."
+else
+    pass "no session came up, and no bundle got through."
+fi
+if logged "revoked"; then
+    fail "the refusal was misreported as a revocation."
+fi
+stop_node
+
+echo "Cleaning up..."
+./cleanup
+
+exit $FAIL

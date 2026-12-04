@@ -1,0 +1,11 @@
+# bprc for the QUIC CLA revocation test.  QUICDUCT and CLICMD are
+# substituted per phase by dotest.
+1
+a scheme ipn 'ipnfw' 'ipnadminep'
+a endpoint ipn:1.1 q
+a endpoint ipn:1.2 q
+a protocol quic 1400 100
+a induct  quic QUICDUCT 'CLICMD'
+a outduct quic QUICDUCT ''
+r 'ipnadmin config/loopback_runtime.ipnrc'
+s

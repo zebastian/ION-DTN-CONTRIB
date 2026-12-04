@@ -44,6 +44,7 @@ struct QuicTlsConn
 	int		       isServer;
 	const char	      *peerHost;      /* opened to; NULL if accepted. */
 	int		       authenticated; /* peer's certificate verified. */
+	int		       ekuPolicy;     /* -B, a QUIC_POL_ value. */
 };
 
 int quicTlsRand(void *buf, size_t len)
@@ -92,6 +93,36 @@ QuicTlsCreds *quicTlsCredsNew(const QuicClaConfig *cfg, int isServer)
 		gnutls_certificate_set_x509_system_trust(creds->cred);
 	}
 
+	/*
+	 * RFC 9174 4.4.4.1 has the path validation of RFC 5280 done, of
+	 * which whether the issuer has withdrawn the certificate is a
+	 * part (6.3).  -R gives revocation lists, after the trust
+	 * anchors as GnuTLS requires; the check is on only with one.
+	 * A list is a file, which a disconnected node can be given in
+	 * advance, where an OCSP responder may be out of its reach.  A
+	 * file that does not load is fatal: the node would otherwise
+	 * run believing it checks revocation when it does not.
+	 */
+
+	if (cfg->crlFile[0] != '\0')
+	{
+		int rc = gnutls_certificate_set_x509_crl_file(creds->cred,
+				cfg->crlFile, GNUTLS_X509_FMT_PEM);
+
+		if (rc < 1) /* Negative on error, 0 if it held no list. */
+		{
+			putErrmsg("quiccla: can't load CRL file.",
+					rc < 0 ? gnutls_strerror(rc) :
+						 cfg->crlFile);
+			gnutls_certificate_free_credentials(creds->cred);
+			MRELEASE(creds);
+			return NULL;
+		}
+
+		gnutls_certificate_set_flags(creds->cred,
+				GNUTLS_CERTIFICATE_VERIFY_CRLS);
+	}
+
 	if (cfg->certFile[0] != '\0' && cfg->keyFile[0] != '\0')
 	{
 		if (gnutls_certificate_set_x509_key_file(creds->cred,
@@ -132,11 +163,181 @@ static void peerName(QuicTlsConn *conn, char *name, size_t size)
 }
 
 /*
+ * Import the peer's end-entity certificate, the one that identifies
+ * it (RFC 9174 4.4.4.3).  Returns 0 on success.
+ */
+
+static int peerCert(QuicTlsConn *conn, gnutls_x509_crt_t *crt)
+{
+	const gnutls_datum_t *certs;
+	unsigned int	      count = 0;
+
+	certs = gnutls_certificate_get_peers(conn->session, &count);
+	if (certs == NULL || count == 0)
+	{
+		return -1;
+	}
+
+	if (gnutls_x509_crt_init(crt) < 0)
+	{
+		return -1;
+	}
+
+	if (gnutls_x509_crt_import(*crt, &certs[0], GNUTLS_X509_FMT_DER) < 0)
+	{
+		gnutls_x509_crt_deinit(*crt);
+		return -1;
+	}
+
+	return 0;
+}
+
+/*
+ * id-kp-bundleSecurity, the PKIX Extended Key Purpose RFC 9174 8.11
+ * registers for a certificate meant for bundle security.
+ */
+#define QUIC_OID_BUNDLE_SECURITY "1.3.6.1.5.5.7.3.35"
+
+/*
+ * Apply the certificate profile of RFC 9174 4.4.2 to the peer's
+ * end-entity certificate, as 4.4.4.1 has it done, and log what it
+ * finds with the peer's address.  4.4.2 asks for less than one might
+ * assume: a certificate SHOULD carry id-kp-bundleSecurity, MAY carry
+ * id-kp-clientAuth and id-kp-serverAuth, and need carry no EKU at all.
+ * So the certificate is usable when its EKU names the TLS purpose the
+ * peer's role needs, id-kp-bundleSecurity or anyExtendedKeyUsage, or
+ * when it has no EKU; one whose EKU names none of those was issued for
+ * something else, and RFC 5280 4.2.1.12 forbids using it here.  That
+ * matters beyond the handshake: the NODE-ID rests on this certificate.
+ * Returns 0 when the certificate may authenticate the peer, else -1.
+ */
+
+static int checkProfile(QuicTlsConn *conn, char *peer)
+{
+	gnutls_x509_crt_t crt;
+	const char	 *tlsPurpose;
+	unsigned int	  usage = 0;
+	unsigned int	  critical;
+	unsigned int	  seq;
+	int		  restricted = 0;
+	int		  usable = 0;
+	int		  forBundles = 0;
+	int		  rc;
+
+	if (peerCert(conn, &crt) < 0)
+	{
+		return -1;
+	}
+
+	/*
+	 * A key usage that withholds digitalSignature says the key is
+	 * not for signing (RFC 5280 4.2.1.3), and every TLS 1.3 cipher
+	 * suite authenticates the peer by a signature.
+	 */
+
+	rc = gnutls_x509_crt_get_key_usage(crt, &usage, &critical);
+	if (rc >= 0 && !(usage & GNUTLS_KEY_DIGITAL_SIGNATURE))
+	{
+		gnutls_x509_crt_deinit(crt);
+		writeMemoNote("[?] quic: peer's certificate key usage does not"
+			      " allow the signature that would authenticate"
+			      " it (RFC 9174 4.4.4.1);",
+				peer);
+		return -1;
+	}
+
+	/*
+	 * The client is RFC 9174's active entity and the server its
+	 * passive one, so the peer's TLS purpose is the other role's.
+	 */
+
+	tlsPurpose = conn->isServer ? GNUTLS_KP_TLS_WWW_CLIENT :
+				      GNUTLS_KP_TLS_WWW_SERVER;
+	for (seq = 0;; seq++)
+	{
+		char   oid[128];
+		size_t oidLen = sizeof oid;
+
+		rc = gnutls_x509_crt_get_key_purpose_oid(crt, seq, oid, &oidLen,
+				&critical);
+		if (rc == GNUTLS_E_REQUESTED_DATA_NOT_AVAILABLE)
+		{
+			break; /* The end of the list, or no EKU at all. */
+		}
+
+		restricted = 1;
+		if (rc < 0)
+		{
+			/*
+			 * Too long to be a purpose this knows, which is
+			 * still a restriction; anything else leaves the
+			 * rest of the list unread, so unusable.
+			 */
+
+			if (rc == GNUTLS_E_SHORT_MEMORY_BUFFER)
+			{
+				continue;
+			}
+
+			usable = 0;
+			break;
+		}
+
+		if (strcmp(oid, GNUTLS_KP_ANY) == 0 ||
+				strcmp(oid, QUIC_OID_BUNDLE_SECURITY) == 0)
+		{
+			usable = 1;
+			forBundles = 1;
+		}
+		else if (strcmp(oid, tlsPurpose) == 0)
+		{
+			usable = 1;
+		}
+	}
+
+	gnutls_x509_crt_deinit(crt);
+	if (!restricted)
+	{
+		writeMemoNote("[i] quic: peer's certificate carries no extended"
+			      " key usage (RFC 9174 4.4.2);",
+				peer);
+		return 0;
+	}
+
+	if (!usable)
+	{
+		writeMemoNote("[?] quic: peer's certificate is not valid for"
+			      " this role (RFC 9174 4.4.2);",
+				peer);
+		return -1;
+	}
+
+	if (!forBundles && conn->ekuPolicy == QUIC_POL_REQUIRE)
+	{
+		writeMemoNote("[?] quic: peer's certificate carries no"
+			      " id-kp-bundleSecurity, which -B require asks"
+			      " for;",
+				peer);
+		return -1;
+	}
+
+	if (!forBundles && conn->ekuPolicy == QUIC_POL_PREFER)
+	{
+		writeMemoNote("[i] quic: peer's certificate carries no"
+			      " id-kp-bundleSecurity (RFC 9174 4.4.5);",
+				peer);
+	}
+
+	return 0;
+}
+
+/*
  * Verify the peer's certificate as the handshake receives it.  A
  * client need not present one (quictls.h), so a server lets one that
  * presented none through, unauthenticated, for the node ID policy to
- * judge; a certificate that is presented has to verify, and one that
- * does not is logged with the reason and the peer's address.
+ * judge.  A certificate that is presented has to verify, and to meet
+ * the profile of RFC 9174 4.4.2; one that does not is logged with the
+ * reason and the peer's address, a revoked one as such.
  */
 
 static int verifyPeer(gnutls_session_t session)
@@ -155,24 +356,39 @@ static int verifyPeer(gnutls_session_t session)
 			return 0;
 		}
 	}
-	else
+	else if (gnutls_certificate_verify_peers3(session,
+				 conn->isServer ? NULL : conn->peerHost,
+				 &status) < 0)
 	{
-		oK(gnutls_certificate_verify_peers3(session,
-				conn->isServer ? NULL : conn->peerHost, &status));
-		if (status == 0)
-		{
-			conn->authenticated = 1;
-			return 0;
-		}
-
-		if (gnutls_certificate_verification_status_print(status,
-				    GNUTLS_CRT_X509, &why, 0) < 0)
-		{
-			why.data = NULL;
-		}
+		status = GNUTLS_CERT_INVALID; /* Whatever it left there. */
 	}
 
 	peerName(conn, peer, sizeof peer);
+	if (count > 0 && status == 0)
+	{
+		if (checkProfile(conn, peer) < 0)
+		{
+			return GNUTLS_E_CERTIFICATE_VERIFICATION_ERROR;
+		}
+
+		conn->authenticated = 1;
+		return 0;
+	}
+
+	if (status & GNUTLS_CERT_REVOKED)
+	{
+		writeMemoNote("[?] quic: peer's certificate has been revoked"
+			      " by its issuer;",
+				peer);
+		return GNUTLS_E_CERTIFICATE_VERIFICATION_ERROR;
+	}
+
+	if (count > 0 &&
+			gnutls_certificate_verification_status_print(status,
+					GNUTLS_CRT_X509, &why, 0) < 0)
+	{
+		why.data = NULL;
+	}
 
 	isprintf(memo, sizeof memo,
 			"[?] quic: peer's certificate does not verify (%s);",
@@ -199,6 +415,7 @@ QuicTlsConn *quicTlsConnNew(const QuicClaConfig *cfg, QuicTlsCreds *creds,
 	conn->ref = *connRef;
 	conn->isServer = isServer;
 	conn->peerHost = peerHost;
+	conn->ekuPolicy = cfg->ekuPolicy;
 	if (gnutls_init(&conn->session,
 			    isServer ? GNUTLS_SERVER : GNUTLS_CLIENT) != 0)
 	{
@@ -292,36 +509,6 @@ void *quicTlsNativeHandle(QuicTlsConn *conn)
 int quicTlsPeerAuthenticated(QuicTlsConn *conn)
 {
 	return conn != NULL && conn->authenticated;
-}
-
-/*
- * Import the peer's end-entity certificate, the one that identifies
- * it (RFC 9174 4.4.4.3).  Returns 0 on success.
- */
-
-static int peerCert(QuicTlsConn *conn, gnutls_x509_crt_t *crt)
-{
-	const gnutls_datum_t *certs;
-	unsigned int	      count = 0;
-
-	certs = gnutls_certificate_get_peers(conn->session, &count);
-	if (certs == NULL || count == 0)
-	{
-		return -1;
-	}
-
-	if (gnutls_x509_crt_init(crt) < 0)
-	{
-		return -1;
-	}
-
-	if (gnutls_x509_crt_import(*crt, &certs[0], GNUTLS_X509_FMT_DER) < 0)
-	{
-		gnutls_x509_crt_deinit(*crt);
-		return -1;
-	}
-
-	return 0;
 }
 
 /*

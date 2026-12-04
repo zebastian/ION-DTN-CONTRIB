@@ -92,13 +92,22 @@ extern "C" {
 #define QUIC_MAX_NODEID_LEN   128
 
 /*
+ * The policies -E and -B choose among.  QUICCL leaves certificates to
+ * QUIC's TLS, so both are TCPCLv4's, from RFC 9174.
+ *
  * -E: how far a peer's certificate must vouch for the node ID it names
- * in its SESS_INIT.  QUICCL leaves certificates to QUIC's TLS, so the
- * NODE-ID of RFC 9174 4.4.1 and the policy of 4.4.4.3 are TCPCLv4's.
- * REQUIRE ends a session whose peer's certificate carries no NODE-ID;
- * PREFER keeps it, but one the peer opened is then inbound only; NONE
- * routes on the node ID as claimed.  A certificate whose NODE-IDs name
- * other nodes ends the session whatever the policy.
+ * in its SESS_INIT, by a NODE-ID (4.4.1, 4.4.4.3).  REQUIRE ends a
+ * session whose peer's certificate carries no NODE-ID; PREFER keeps
+ * it, but one the peer opened is then inbound only; NONE routes on the
+ * node ID as claimed.  A certificate whose NODE-IDs name other nodes
+ * ends the session whatever the policy.
+ *
+ * -B: whether a peer's certificate that carries an Extended Key Usage
+ * must name id-kp-bundleSecurity in it, as 4.4.5 recommends.  REQUIRE
+ * refuses one that does not; PREFER, the default, accepts it and says
+ * so, since requiring it would refuse certificates in service; NONE
+ * asks only what RFC 5280 asks.  None refuses a certificate with no
+ * EKU, which 4.4.2 does not ask for.
  */
 #define QUIC_POL_REQUIRE      0
 #define QUIC_POL_PREFER	      1
@@ -116,6 +125,7 @@ typedef struct
 	char certFile[QUIC_MAX_PATH_LEN]; /* server cert (PEM). */
 	char keyFile[QUIC_MAX_PATH_LEN];  /* server key (PEM). */
 	char caFile[QUIC_MAX_PATH_LEN];	  /* trust anchors (PEM). */
+	char crlFile[QUIC_MAX_PATH_LEN];  /* -R: revocation lists (PEM). */
 	int  noVerify;			  /* -n: verify no peer. */
 	char alpn[QUIC_MAX_ALPN_LEN];
 	int  idleSec;
@@ -139,6 +149,9 @@ typedef struct
 
 	/* -E: node ID authentication, a QUIC_POL_ value. */
 	int eidPolicy;
+
+	/* -B: id-kp-bundleSecurity in the peer's EKU, a QUIC_POL_ value. */
+	int ekuPolicy;
 } QuicClaConfig;
 
 /*
@@ -306,10 +319,12 @@ static inline int parseQuicPolicy(const char *arg, int *policy)
  *   -c <certfile>  certificate (PEM)               [required]
  *   -k <keyfile>   private key (PEM)               [required]
  *   -C <cafile>    CA trust anchors (PEM)
+ *   -R <crlfile>   certificate revocation lists (PEM)
  *   -A <alpn>      ALPN protocol id (default "quicclav1")
  *   -n             do not verify the peer certificate (implies -E none)
  *   -E <policy>    node ID authentication: require (default), prefer,
  *                  none
+ *   -B <policy>    id-kp-bundleSecurity: require, prefer (default), none
  *   -u             use the unreliable (QUIC datagram) service
  *   -S <bytes>     advertised Segment MRU (default = max bundle size)
  *   -r <bytes>     UDP socket receive buffer (SO_RCVBUF; 0 = OS default)
@@ -335,6 +350,7 @@ static inline int parseQuicArgs(int argc, char *argv[], QuicClaConfig *cfg)
 	cfg->txWindow = QUIC_TX_WINDOW;
 	cfg->txWindowBytes = QUIC_TX_WINDOW_BYTES;
 	cfg->ccAlgo = QUIC_CC_CUBIC;
+	cfg->ekuPolicy = QUIC_POL_PREFER;
 	istrcpy(cfg->alpn, QUIC_ALPN, QUIC_MAX_ALPN_LEN);
 
 	for (i = 1; i < argc - 1; i++)
@@ -350,6 +366,10 @@ static inline int parseQuicArgs(int argc, char *argv[], QuicClaConfig *cfg)
 		else if (strcmp(argv[i], "-C") == 0 && i + 1 < argc)
 		{
 			istrcpy(cfg->caFile, argv[++i], QUIC_MAX_PATH_LEN);
+		}
+		else if (strcmp(argv[i], "-R") == 0 && i + 1 < argc)
+		{
+			istrcpy(cfg->crlFile, argv[++i], QUIC_MAX_PATH_LEN);
 		}
 		else if (strcmp(argv[i], "-A") == 0 && i + 1 < argc)
 		{
@@ -368,6 +388,14 @@ static inline int parseQuicArgs(int argc, char *argv[], QuicClaConfig *cfg)
 			}
 
 			eidGiven = 1;
+		}
+		else if (strcmp(argv[i], "-B") == 0 && i + 1 < argc)
+		{
+			if (parseQuicPolicy(argv[++i], &cfg->ekuPolicy) < 0)
+			{
+				putErrmsg("quiccla: bad -B policy.", argv[i]);
+				return -1;
+			}
 		}
 		else if (strcmp(argv[i], "-u") == 0)
 		{
@@ -444,6 +472,17 @@ static inline int parseQuicArgs(int argc, char *argv[], QuicClaConfig *cfg)
 	if (cfg->noVerify && !eidGiven)
 	{
 		cfg->eidPolicy = QUIC_POL_NONE;
+	}
+
+	/*
+	 * Revocation is a question about a certificate one checks at
+	 * all; -n with -R would leave the operator believing it asked.
+	 */
+
+	if (cfg->noVerify && cfg->crlFile[0] != '\0')
+	{
+		putErrmsg("quiccla: -R is meaningless with -n.", NULL);
+		return -1;
 	}
 
 	return 0;
