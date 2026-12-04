@@ -14,6 +14,9 @@
 
 int qbclParseDuctName(const char *ductName, char *host, size_t hostCap, int *port)
 {
+	const char *start = ductName;
+	const char *portStr = NULL;
+	const char *close;
 	const char *colon;
 	size_t	    hostLen;
 	char	   *end;
@@ -24,20 +27,82 @@ int qbclParseDuctName(const char *ductName, char *host, size_t hostCap, int *por
 		return -1;
 	}
 
-	colon = strchr(ductName, ':');
-	hostLen = (colon == NULL ? strlen(ductName) :
-				   (size_t) (colon - ductName));
+	if (*ductName == '[')
+	{
+		/*
+		 * An IPv6 address in brackets, as in a URI (RFC 3986 3.2.2),
+		 * which is what lets it be followed by a port: the brackets
+		 * hold an address with a colon in it and nothing else, and
+		 * after them comes the port or the end of the name.
+		 */
+
+		start = ductName + 1;
+		close = strchr(start, ']');
+		if (close == NULL)
+		{
+			return -1;
+		}
+
+		hostLen = (size_t) (close - start);
+		if (memchr(start, ':', hostLen) == NULL ||
+				memchr(start, '[', hostLen) != NULL)
+		{
+			return -1;
+		}
+
+		if (close[1] == ':')
+		{
+			portStr = close + 2;
+		}
+		else if (close[1] != '\0')
+		{
+			return -1;
+		}
+	}
+	else
+	{
+		/*
+		 * A name or an IPv4 address has at most one colon, before
+		 * the port.  A name with more is an IPv6 address out of
+		 * brackets, taken whole and with no port, since its last
+		 * group could not be told from one.
+		 */
+
+		colon = strchr(ductName, ':');
+		if (colon != NULL && strchr(colon + 1, ':') != NULL)
+		{
+			colon = NULL;
+		}
+
+		hostLen = (colon == NULL ? strlen(ductName) :
+					   (size_t) (colon - ductName));
+		if (colon != NULL)
+		{
+			portStr = colon + 1;
+		}
+
+		if (memchr(ductName, '[', hostLen) != NULL ||
+				memchr(ductName, ']', hostLen) != NULL)
+		{
+			return -1;
+		}
+	}
+
 	if (hostLen == 0 || hostLen >= hostCap)
 	{
 		return -1;
 	}
 
-	if (colon != NULL)
+	if (portStr != NULL)
 	{
+		if (*portStr < '0' || *portStr > '9')
+		{
+			return -1;
+		}
+
 		errno = 0;
-		p = strtol(colon + 1, &end, 10);
-		if (errno != 0 || end == colon + 1 || *end != '\0' || p < 1 ||
-				p > 65535)
+		p = strtol(portStr, &end, 10);
+		if (errno != 0 || *end != '\0' || p < 1 || p > 65535)
 		{
 			return -1;
 		}
@@ -45,7 +110,7 @@ int qbclParseDuctName(const char *ductName, char *host, size_t hostCap, int *por
 		*port = (int) p;
 	}
 
-	memcpy(host, ductName, hostLen);
+	memcpy(host, start, hostLen);
 	host[hostLen] = '\0';
 	return 0;
 }

@@ -1,0 +1,10 @@
+# bprc for the Qubicle CLA IPv6 test. INDUCT/OUTDUCT/CERT/KEY substituted by dotest.
+1
+a scheme ipn 'ipnfw' 'ipnadminep'
+a endpoint ipn:1.1 q
+a endpoint ipn:1.2 q
+a protocol qbcl 1400 100
+a induct  qbcl INDUCT 'qbcla -c CERT -k KEY -n'
+a outduct qbcl OUTDUCT ''
+r 'ipnadmin config/ipv6_runtime.ipnrc'
+s

@@ -677,6 +677,23 @@ static int getNewCidCb(ngtcp2_conn *conn, ngtcp2_cid *cid, uint8_t *token,
  * were routed to, so the connection is failed rather than used.
  */
 
+/*
+ * host and port as a duct names them, "host:port", with an IPv6 address
+ * in brackets, since its own colons would otherwise run into the port's.
+ */
+
+static void qbclHostPort(char *buf, int len, const char *host, int port)
+{
+	if (strchr(host, ':') != NULL)
+	{
+		isprintf(buf, len, "[%s]:%d", host, port);
+	}
+	else
+	{
+		isprintf(buf, len, "%s:%d", host, port);
+	}
+}
+
 static int handshakeDoneCb(ngtcp2_conn *conn, void *user_data)
 {
 	QbclConn    *qc = user_data;
@@ -734,23 +751,24 @@ static int handshakeDoneCb(ngtcp2_conn *conn, void *user_data)
 			qc->peerNode != qc->expectNode &&
 			(qc->peerNode != 0 || !s->cfg.noVerify))
 	{
+		char where[QBCL_MAX_HOST_LEN + 8];
+
+		qbclHostPort(where, sizeof(where), qc->peerHost, qc->peerPort);
 		if (qc->peerNode != 0)
 		{
 			isprintf(memoBuf, sizeof(memoBuf),
-					"[?] qbcl: %s:%d is node " UVAST_FIELDSPEC
+					"[?] qbcl: %s is node " UVAST_FIELDSPEC
 					", not node " UVAST_FIELDSPEC ", which the \
 plan routes there; ending the session.",
-					qc->peerHost, qc->peerPort,
-					qc->peerNode, qc->expectNode);
+					where, qc->peerNode, qc->expectNode);
 		}
 		else
 		{
 			isprintf(memoBuf, sizeof(memoBuf),
-					"[?] qbcl: %s:%d names no node, not node " UVAST_FIELDSPEC
+					"[?] qbcl: %s names no node, not node " UVAST_FIELDSPEC
 					", which the plan routes there; ending the \
 session.",
-					qc->peerHost, qc->peerPort,
-					qc->expectNode);
+					where, qc->expectNode);
 		}
 
 		writeMemo(memoBuf);

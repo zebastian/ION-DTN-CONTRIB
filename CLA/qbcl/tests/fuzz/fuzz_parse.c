@@ -48,6 +48,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t len)
 	{
 		assert(strlen(host) > 0 && strlen(host) < sizeof(host));
 		assert(port >= 1 && port <= 65535);
+		assert(strchr(host, '[') == NULL && strchr(host, ']') == NULL);
+		assert(text[0] != '[' || strchr(host, ':') != NULL);
 	}
 
 	(void) qbclNodeFromEid(text);

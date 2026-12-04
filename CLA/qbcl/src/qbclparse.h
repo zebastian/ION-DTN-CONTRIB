@@ -24,8 +24,11 @@ extern "C" {
 
 /*
  * Parse a duct name of the form "host[:port]" into host, a buffer of
- * hostCap octets, and *port.  Returns 0 on success, -1 on error.
- * Leaves *port at the caller's default when no ":port" is present.
+ * hostCap octets, and *port.  host is a DNS name, an IPv4 address, or an
+ * IPv6 address in brackets ("[::1]:4570"), whose brackets are stripped,
+ * so that host is what getaddrinfo() takes.  An IPv6 address out of
+ * brackets is taken whole, with no port.  Returns 0 on success, -1 on
+ * error.  Leaves *port at the caller's default when no ":port" is present.
  */
 int qbclParseDuctName(const char *ductName, char *host, size_t hostCap,
 		int *port);

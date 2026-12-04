@@ -87,7 +87,12 @@ a plan 2 qbcl/peerhost:4570
 
 Duct names are `host[:port]`; the port defaults to 4570.  The draft requests no
 port from IANA, so 4570 is this implementation's choice - set it explicitly if
-you care.
+you care.  An IPv6 address goes in brackets, `[::1]:4570`, as in a URI; out
+of brackets it is taken whole, with no port.  An induct on `0.0.0.0` takes
+every IPv4 interface, and one on `[::]` every interface, IPv4 included, and
+dials IPv4 peers as well as IPv6 ones.  Every connection goes out of the
+induct's one socket, so an induct on an IPv4 address cannot dial an IPv6
+peer, nor one on an IPv6 address other than `[::]` an IPv4 peer.
 
 A certificate and key are required, because the node accepts connections, and
 the certificate should carry the node's own Node ID (see "Design notes" below);
@@ -258,8 +263,9 @@ Unimpaired, the same node carries 431 64 KiB bundles a second.
 ./test.sh CLA_QBCL
 ```
 
-- `make check` - unit tests of the duct name, node ID and DER parsing, and a
-  replay of the fuzz corpus in `tests/fuzz`.
+- `make check` - unit tests of the duct name (IPv6 addresses in brackets
+  included), node ID and DER parsing, and a replay of the fuzz corpus in
+  `tests/fuzz`.
 - `make fuzz` - fuzzes the same parsing with libFuzzer, AddressSanitizer and
   UBSan for `FUZZ_TIME` seconds (default 60), starting from the checked-in
   corpus. Whatever the DER unwrapper accepts must lie inside the input, and
@@ -301,6 +307,11 @@ Unimpaired, the same node carries 431 64 KiB bundles a second.
   100 small ones must all arrive, the large one intact.  Under vgcheck, which
   runs the test without the capabilities netem needs, the phases run
   unimpaired and the time limit is not applied.
+- `tests/ipv6-qbcl` - one node over the IPv6 loopback, where it has `::1`:
+  with the induct, outduct and plan all naming `[::1]:4680`, qbcla must come
+  up and 20 bundles arrive, the peer named by its certificate; and with the
+  induct on `[::]` and the outduct naming `127.0.0.1`, 20 bundles must arrive
+  over IPv4 from the IPv6 socket.
 - `tests/limit-qbcl` - one node and `tests/qbclpeer`: with `-L 1`, a session
   past the limit must be closed with `QBCL_NO_ERROR`, reason `busy`, while
   the one within it goes on; the node, sending to itself, must be refused by

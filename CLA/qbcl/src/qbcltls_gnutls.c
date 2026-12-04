@@ -10,9 +10,11 @@
 #include "platform.h" /* First: ION's feature-test macros. */
 // clang-format on
 
+#include <arpa/inet.h>
 #include <gnutls/crypto.h>
 #include <gnutls/gnutls.h>
 #include <gnutls/x509.h>
+#include <netinet/in.h>
 #include <ngtcp2/ngtcp2_crypto.h>
 #include <ngtcp2/ngtcp2_crypto_gnutls.h>
 #include <stddef.h>
@@ -91,6 +93,16 @@ void qbclTlsCredsFree(QbclTlsCreds *creds)
 	MRELEASE(creds);
 }
 
+/* Whether host is an IPv4 or IPv6 address rather than a name. */
+
+static int isAddress(const char *host)
+{
+	unsigned char addr[sizeof(struct in6_addr)];
+
+	return inet_pton(AF_INET, host, addr) == 1 ||
+			inet_pton(AF_INET6, host, addr) == 1;
+}
+
 QbclTlsConn *qbclTlsConnNew(const QbclConfig *cfg, QbclTlsCreds *creds,
 		ngtcp2_crypto_conn_ref *connRef, int isServer,
 		const char *peerHost)
@@ -159,11 +171,18 @@ QbclTlsConn *qbclTlsConnNew(const QbclConfig *cfg, QbclTlsCreds *creds,
 	{
 		/*
 		 * The peer's name, not cfg->host: that is the host of this
-		 * node's own induct, e.g. 0.0.0.0.
+		 * node's own induct, e.g. 0.0.0.0.  An address is checked
+		 * against the certificate all the same, but is not sent as
+		 * the server name, which RFC 6066 3 has be a DNS name: a
+		 * GnuTLS server fails the handshake on an IPv6 one.
 		 */
 
-		gnutls_server_name_set(conn->session, GNUTLS_NAME_DNS, peerHost,
-				strlen(peerHost));
+		if (!isAddress(peerHost))
+		{
+			gnutls_server_name_set(conn->session, GNUTLS_NAME_DNS,
+					peerHost, strlen(peerHost));
+		}
+
 		if (!cfg->noVerify)
 		{
 			gnutls_session_set_verify_cert(conn->session, peerHost,

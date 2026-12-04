@@ -40,6 +40,41 @@ static void test_duct_name(void)
 	assert(qbclParseDuctName("123456789012345", host, sizeof(host), &port) ==
 			0);
 	assert(qbclParseDuctName(NULL, host, sizeof(host), &port) < 0);
+
+	/* An IPv6 address in brackets, with a port or without. */
+	port = 4570;
+	assert(qbclParseDuctName("[::1]:4680", host, sizeof(host), &port) == 0);
+	assert(strcmp(host, "::1") == 0 && port == 4680);
+	port = 4570;
+	assert(qbclParseDuctName("[::1]", host, sizeof(host), &port) == 0);
+	assert(strcmp(host, "::1") == 0 && port == 4570);
+	assert(qbclParseDuctName("[fe80::1%lo]:9", host, sizeof(host), &port) ==
+			0);
+	assert(strcmp(host, "fe80::1%lo") == 0 && port == 9);
+
+	/* Out of brackets it is taken whole, with no port. */
+	port = 4570;
+	assert(qbclParseDuctName("::1", host, sizeof(host), &port) == 0);
+	assert(strcmp(host, "::1") == 0 && port == 4570);
+	assert(qbclParseDuctName("fe80::1:4680", host, sizeof(host), &port) == 0);
+	assert(strcmp(host, "fe80::1:4680") == 0 && port == 4570);
+
+	/* Brackets hold an IPv6 address, and then comes a port or nothing. */
+	port = 7;
+	assert(qbclParseDuctName("[::1", host, sizeof(host), &port) < 0);
+	assert(qbclParseDuctName("[]:4680", host, sizeof(host), &port) < 0);
+	assert(qbclParseDuctName("[peer]:4680", host, sizeof(host), &port) < 0);
+	assert(qbclParseDuctName("[::1]4680", host, sizeof(host), &port) < 0);
+	assert(qbclParseDuctName("[::1]:", host, sizeof(host), &port) < 0);
+	assert(qbclParseDuctName("[::1]:0", host, sizeof(host), &port) < 0);
+	assert(qbclParseDuctName("[::1]: 80", host, sizeof(host), &port) < 0);
+	assert(qbclParseDuctName("[::1]:+80", host, sizeof(host), &port) < 0);
+	assert(qbclParseDuctName("[[::1]]:80", host, sizeof(host), &port) < 0);
+	assert(qbclParseDuctName("::1]:80", host, sizeof(host), &port) < 0);
+	assert(qbclParseDuctName("pe[er:80", host, sizeof(host), &port) < 0);
+	assert(qbclParseDuctName("[0123:4567:89ab:cdef::1]:80", host,
+			       sizeof(host), &port) < 0);
+	assert(port == 7);
 }
 
 static void test_node_from_eid(void)
