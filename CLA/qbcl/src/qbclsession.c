@@ -2359,6 +2359,28 @@ static void *engineIo(void *parm)
 		}
 
 		/*
+		 * Fire the timers that are due before reading what is
+		 * queued: a connection whose idle time ran out while this
+		 * process could not run (stopped, or starved) is gone, its
+		 * peer having discarded it (RFC 9000 10.1) and counted what
+		 * was in flight as failed.  Read first, the packets queued
+		 * for it would deliver those bundles all the same, and ION,
+		 * forwarding them again, would deliver them twice.
+		 */
+
+		now = qbclNow();
+		for (qc = firstConn(s); qc != NULL; qc = nextConn(s, qc))
+		{
+			if (!qc->failed &&
+					ngtcp2_conn_get_expiry(qc->conn) <= now &&
+					ngtcp2_conn_handle_expiry(qc->conn,
+							now) != 0)
+			{
+				failConn(qc);
+			}
+		}
+
+		/*
 		 * Each read may be a GRO-coalesced train of seg-byte
 		 * datagrams; split it back into individual QUIC packets and
 		 * demultiplex each to its connection (accepting a new one
@@ -3141,6 +3163,12 @@ static int serverFeedPacket(void *user, const uint8_t *pkt, size_t len)
 		{
 			return 0;
 		}
+	}
+	else if (qc->failed)
+	{
+		/* Gone, if not yet reaped: what it is sent is dropped. */
+
+		return 0;
 	}
 
 	oK(feedConn(qc, pkt, len));

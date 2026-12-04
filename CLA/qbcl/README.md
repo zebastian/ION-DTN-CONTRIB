@@ -212,7 +212,11 @@ frees, say, never extends a stream's flow-control credit - and then a bundle
 in flight would hold its place in the window for good.  So a connection whose
 transfers have made no progress for the idle time (no octet acknowledged, no
 stream opened, no bundle settled) is closed with `QBCL_NO_ERROR`, and its
-bundles go back to ION.
+bundles go back to ION.  A connection whose idle time ran out while qbcla
+could not run - stopped, or starved of CPU - is ended before anything queued
+for it is read: its peer has discarded it and counted what was in flight as
+failed, so delivering those bundles now would deliver them twice once ION
+forwards them again.
 
 **Outages.**  Dials to a node back off as RFC 9174 4.1 has TCPCLv4 do: each
 failed dial doubles the wait before the next, randomized and at most 60 s, and
@@ -475,8 +479,9 @@ Unimpaired, the same node carries 431 64 KiB bundles a second.
   under a session that is up while node 1 sends a bundle a second: node 1
   must end the session and say once that its sends fail; once node 2 is back
   (SIGCONT), a bundle must arrive within the dial backoff, over a new
-  session, and 10 more after it.  No privilege needed, so it runs under
-  valgrind too.
+  session, and 10 more after it; node 2 must have taken in no more bundles
+  over the dead session than node 1 counted sent.  No privilege needed, so
+  it runs under valgrind too.
 - `tests/latency-qbcl` (optional) - `bping` round trips across a loopback,
   with latency-tcpv4's limits on the median: warm (10 ms), beside 50 Mbit/s
   of bulk (15 ms), over netem's 25 ms each way (60 ms), and on a new

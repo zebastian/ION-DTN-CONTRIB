@@ -17,7 +17,11 @@
 #   3. after    node 2's qbcla resumes (SIGCONT), and node 1 sends a
 #               bundle a second: one must arrive within the dial
 #               backoff, at most 60 s, over a new session, and 10 sent
-#               after it must all arrive.
+#               after it must all arrive.  The session node 2 was
+#               stopped under is dead, its idle time long past: what
+#               node 2 finds queued for it on resuming must not be
+#               delivered, so it must have taken in no more bundles
+#               over it than node 1 counted sent.
 #
 # Stopping the process needs no privilege, so the test runs under
 # valgrind too.  Requires openssl plus the standard bp test tools.
@@ -216,6 +220,8 @@ if [ "$(grep -c "session established" node1/ion.log)" -gt "$sessions" ]; then
     pass "over a new session."
 else
     fail "no new session was established."
+    grep "qbcl" node1/ion.log | tail -12 | sed 's/^/      1 /'
+    grep "qbcl" node2/ion.log | tail -12 | sed 's/^/      2 /'
 fi
 sleep 2
 before=$(received)
@@ -234,6 +240,20 @@ if [ "$(received)" -ge $((before + 10)) ]; then
     pass "the 10 bundles sent after it arrived."
 else
     fail "only $(($(received) - before)) of the 10 bundles sent after it arrived."
+fi
+
+# Node 1 counts a bundle sent once node 2 has acknowledged all of it,
+# and a bundle node 2 took in over the dead session that node 1 counted
+# failed would arrive twice once ION forwards it again.
+out1=$(grep -m 1 "session with node 2 at" node1/ion.log |
+    sed -n 's/.*: out \([0-9]*\) bundles.*/\1/p')
+in2=$(grep -m 1 "session with node 1 at" node2/ion.log |
+    sed -n 's/.*; in \([0-9]*\) bundles.*/\1/p')
+if [ -n "$out1" ] && [ -n "$in2" ] && [ "$in2" -le "$out1" ]; then
+    pass "node 2 took in $in2 over the dead session, as node 1 sent."
+else
+    fail "node 2 took in ${in2:-?} over the dead session; node 1 sent ${out1:-?}."
+    grep -h "session with" node1/ion.log node2/ion.log | sed 's/^/      | /'
 fi
 
 kill $RP 2>/dev/null; wait $RP 2>/dev/null
