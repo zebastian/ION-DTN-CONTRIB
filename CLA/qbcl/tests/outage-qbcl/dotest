@@ -1,0 +1,241 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 Sebastian Jennen
+#
+# Outage test for the Qubicle CLA (qbcla).
+#
+# Node 1 sends to node 2 over a session that is up, and then node 2's
+# qbcla stops dead (SIGSTOP), as a link that goes away does to the far
+# end: nothing it was sent is answered.  Each node has an idle time of
+# 4 s (-t 4).
+#
+#   1. before   a bundle arrives over the session;
+#   2. outage   node 1 sends a bundle a second for 12 s: it must end the
+#               session, its bundle not having moved for the idle time
+#               or QUIC's idle timer having expired, and say only once
+#               that its sends fail, not once a bundle;
+#   3. after    node 2's qbcla resumes (SIGCONT), and node 1 sends a
+#               bundle a second: one must arrive within the dial
+#               backoff, at most 60 s, over a new session, and 10 sent
+#               after it must all arrive.
+#
+# Stopping the process needs no privilege, so the test runs under
+# valgrind too.  Requires openssl plus the standard bp test tools.
+#
+
+# Tear ION down on every exit path, a skip or a failure included.
+trap 'pkill -CONT -f "qbcla -c" 2>/dev/null; killm f >/dev/null 2>&1' EXIT
+
+HERE=$PWD
+export ION_NODE_LIST_DIR="$HERE"
+
+PORT1="${QBCL_PORT:-4686}"	   # node 1's induct
+PORT2="${QBCL_PEER_PORT:-4687}"   # node 2's induct
+CONFIGDIR="./config"
+
+# Short path: ION caps an induct command at 255 characters.
+CERTDIR="${TMPDIR:-/tmp}/qbcla-outage"
+
+echo "########################################"
+echo
+pwd | sed "s/\/.*\///" | xargs echo "NAME: "
+echo
+echo "PURPOSE: Testing that the Qubicle CLA ends a session whose peer"
+echo "         has gone, and recovers once it is back."
+echo
+echo "########################################"
+
+FAIL=0
+fail() { echo "FAILURE: $1"; FAIL=1; }
+pass() { echo "  PASS: $1"; }
+
+for t in qbcla openssl ionadmin bpadmin ipnadmin ionstop killm pgrep \
+        bpsendfile bprecvfile; do
+    if ! command -v "$t" >/dev/null 2>&1; then
+        echo "SKIP: '$t' not found."
+        exit 2
+    fi
+done
+
+./cleanup
+sleep 1
+
+rm -rf "$CERTDIR"
+mkdir -p "$CERTDIR" || { echo "SKIP: cannot create $CERTDIR."; exit 2; }
+for n in 1 2; do
+    SAN="IP:127.0.0.1,otherName:1.3.6.1.5.5.7.8.11;IA5:ipn:$n.0"
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
+        -keyout "$CERTDIR/k$n.pem" -out "$CERTDIR/c$n.pem" -days 1 -nodes \
+        -subj "/CN=127.0.0.1" -addext "subjectAltName=$SAN" >/dev/null 2>&1
+    if [ ! -f "$CERTDIR/c$n.pem" ] || [ ! -f "$CERTDIR/k$n.pem" ]; then
+        echo "SKIP: could not generate a certificate."
+        exit 2
+    fi
+done
+
+# subst <template> <node> <peer>: a config template for node <node>,
+# whose peer is node <peer>.
+subst()
+{
+    if [ "$2" = 1 ]; then pn=$PORT1; pp=$PORT2; else pn=$PORT2; pp=$PORT1; fi
+    sed -e "s|NODE|$2|g" -e "s|PEER|$3|g" -e "s|PORTN|$pn|g" \
+        -e "s|PORTP|$pp|g" -e "s|CERT|${CERTDIR}/c$2.pem|g" \
+        -e "s|KEY|${CERTDIR}/k$2.pem|g" "$1"
+}
+
+for n in 1 2; do
+    p=$((3 - n))
+    mkdir -p "node$n"
+    for f in node.ionconfig node.ionrc node.bprc node.ipnrc; do
+        subst "${CONFIGDIR}/$f" $n $p > "node$n/$f"
+    done
+done
+
+start_node()
+{
+    (
+        cd "node$1" || exit 1
+        ionadmin node.ionrc >/dev/null
+        ionadmin ../config/global.ionrc >/dev/null
+        bpadmin node.bprc >/dev/null
+        ipnadmin node.ipnrc >/dev/null
+    )
+}
+
+# await_node <n>: until node n's forwarder and Qubicle daemon are running.
+await_node()
+{
+    _an_i=0
+    while [ "$_an_i" -lt 50 ]; do
+        _an_i=$((_an_i + 1))
+        if grep -q "ipnfw is running" "node$1/ion.log" 2>/dev/null &&
+                grep -q "qbcla is running" "node$1/ion.log"; then
+            return 0
+        fi
+
+        sleep 0.2
+    done
+
+    return 1
+}
+
+for n in 2 1; do
+    start_node $n
+    if ! await_node $n; then
+        echo "ERROR: node $n did not start."
+        tail -20 "node$n/ion.log" 2>/dev/null
+        ./cleanup
+        exit 1
+    fi
+done
+
+# Node 2 receives into node2/testfile<n>.
+(cd node2 && exec bprecvfile ipn:2.2) & RP=$!
+sleep 1
+head -c 2000 /dev/urandom > node1/sendfile
+
+# send: one bundle from node 1 to node 2.
+send() { (cd node1 && bpsendfile ipn:1.1 ipn:2.2 sendfile >/dev/null 2>&1); }
+
+# received: how many bundles node 2 has received.
+received() { find node2 -name 'testfile*' | wc -l; }
+
+# --- 1: before -------------------------------------------------------
+echo "1: a bundle over a session that is up..."
+send
+i=0
+until [ "$(received)" -ge 1 ]; do
+    i=$((i + 1))
+    [ "$i" -ge 100 ] && break
+    sleep 0.1
+done
+if [ "$(received)" -ge 1 ]; then
+    pass "the bundle arrived."
+else
+    fail "the bundle did not arrive."
+    grep "qbcl" node1/ion.log | tail -5 | sed 's/^/      | /'
+fi
+
+# --- 2: outage -------------------------------------------------------
+echo "2: node 2's qbcla stops; node 1 sends a bundle a second for 12 s..."
+QP=$(pgrep -f "qbcla -c ${CERTDIR}/c2.pem" | head -1)
+if [ -z "$QP" ]; then
+    fail "node 2's qbcla not found."
+fi
+before=$(received)
+sessions=$(grep -c "session established" node1/ion.log)
+retries=$(grep -c "send failed, will retry" node1/ion.log)
+kill -STOP "$QP" 2>/dev/null
+i=0
+while [ "$i" -lt 12 ]; do
+    i=$((i + 1))
+    send
+    sleep 1
+done
+# Its transfer stalls, or QUIC's idle timer expires, whichever comes
+# first; either way the session's end is logged.
+if grep -q "session with node 2 at 127.0.0.1:${PORT2} ended after" \
+        node1/ion.log; then
+    pass "node 1 ended the session whose peer had gone."
+    grep "session with node 2 at" node1/ion.log | sed 's/^/      | /'
+else
+    fail "node 1 did not end the session."
+    grep "qbcl" node1/ion.log | tail -5 | sed 's/^/      | /'
+fi
+said=$(($(grep -c "send failed, will retry" node1/ion.log) - retries))
+if [ "$said" -eq 1 ]; then
+    pass "node 1 said once that its sends fail."
+else
+    fail "node 1 said $said times that its sends fail, not once."
+fi
+if [ "$(received)" -eq "$before" ]; then
+    pass "nothing arrived during the outage."
+else
+    fail "bundles arrived while node 2's qbcla was stopped."
+fi
+
+# --- 3: after --------------------------------------------------------
+echo "3: node 2's qbcla resumes; node 1 sends a bundle a second..."
+kill -CONT "$QP" 2>/dev/null
+start=$(date +%s)
+before=$(received)
+i=0
+while [ "$(received)" -eq "$before" ] && [ "$i" -lt 70 ]; do
+    i=$((i + 1))
+    send
+    sleep 1
+done
+took=$(($(date +%s) - start))
+if [ "$(received)" -gt "$before" ]; then
+    pass "a bundle arrived ${took} s after node 2 was back."
+else
+    fail "no bundle arrived within 70 s of node 2's return."
+    grep "qbcl" node1/ion.log | tail -8 | sed 's/^/      | /'
+fi
+if [ "$(grep -c "session established" node1/ion.log)" -gt "$sessions" ]; then
+    pass "over a new session."
+else
+    fail "no new session was established."
+fi
+sleep 2
+before=$(received)
+i=0
+while [ "$i" -lt 10 ]; do
+    i=$((i + 1))
+    send
+done
+i=0
+until [ "$(received)" -ge $((before + 10)) ]; do
+    i=$((i + 1))
+    [ "$i" -ge 150 ] && break
+    sleep 0.1
+done
+if [ "$(received)" -ge $((before + 10)) ]; then
+    pass "the 10 bundles sent after it arrived."
+else
+    fail "only $(($(received) - before)) of the 10 bundles sent after it arrived."
+fi
+
+kill $RP 2>/dev/null; wait $RP 2>/dev/null
+./cleanup
+exit $FAIL

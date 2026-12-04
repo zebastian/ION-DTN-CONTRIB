@@ -427,3 +427,19 @@ Unimpaired, the same node carries 431 64 KiB bundles a second.
   CONNECTION_REFUSED; and with the default limit, of five handshakes from
   one address that never finish, four must be answered and the fifth
   refused.
+- `tests/mru-qbcl` - one node with `-M 200000`: a 100 KB bundle must arrive;
+  a 500 KB one must be stopped at the MRU by the receiving end, which closes
+  the session with `QBCL_PROTOCOL_ERROR`; a bundle after it must arrive over
+  a new session.
+- `tests/outage-qbcl` - two nodes; node 2's qbcla is stopped dead (SIGSTOP)
+  under a session that is up while node 1 sends a bundle a second: node 1
+  must end the session and say once that its sends fail; once node 2 is back
+  (SIGCONT), a bundle must arrive within the dial backoff, over a new
+  session, and 10 more after it.  No privilege needed, so it runs under
+  valgrind too.
+- `tests/latency-qbcl` (optional) - `bping` round trips across a loopback,
+  with latency-tcpv4's limits on the median: warm (10 ms), beside 50 Mbit/s
+  of bulk (15 ms), over netem's 25 ms each way (60 ms), and on a new
+  session each time with `-I 1` (40 ms).  Measured on a 24-thread desktop:
+  0.8, 0.7, 50.9 and 23 ms.  `LATENCY_SCALE` scales the limits; under
+  vgcheck it only measures.

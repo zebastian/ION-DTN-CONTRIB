@@ -1,0 +1,10 @@
+# bprc for the Qubicle CLA MRU test. QBCLDUCT/CERT/KEY substituted by dotest.
+1
+a scheme ipn 'ipnfw' 'ipnadminep'
+a endpoint ipn:1.1 q
+a endpoint ipn:1.2 q
+a protocol qbcl 1400 100
+a induct  qbcl QBCLDUCT 'qbcla -c CERT -k KEY -n -M 200000'
+a outduct qbcl QBCLDUCT ''
+r 'ipnadmin config/mru_runtime.ipnrc'
+s
