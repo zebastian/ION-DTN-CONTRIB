@@ -23,9 +23,14 @@ Each finding is put down to one owner:
                 shared-memory allocator does to pointers it hands out (see
                 README.md); it is listed for review but does not fail the
                 run.
+  unrooted      a source file of the program under test itself that lies
+                under no root: the roots do not say where the tree was when
+                the program was built (a tree bind-mounted elsewhere, say),
+                so its findings cannot be told from the contributions'.
+                These fail the run; give the root it was at.
   other         ION or another library.
 
-Exit status: 1 if there is any "contrib" finding, else 0.
+Exit status: 1 if there is any "contrib" or "unrooted" finding, else 0.
 """
 
 import collections
@@ -108,6 +113,10 @@ WRAPPED_PROGS = "/dev/shm/.vgcheck/real/"
 class Owner:
     def __init__(self, roots):
         self.roots = [os.path.realpath(r).rstrip("/") + "/" for r in roots]
+        # The executable of the process whose findings are being judged:
+        # vgcheck runs only the contributions' own programs under
+        # valgrind, so its frames are theirs, wherever it lies.
+        self.exe = ""
 
     def mine(self, path):
         if path.startswith(WRAPPED_PROGS):
@@ -123,10 +132,13 @@ class Owner:
             return "system"
         if path.startswith(("/usr/include/", "/usr/lib/gcc/")):
             return "system"  # C library code inlined from its headers
-        if not self.mine(obj):
+        exe = self.exe and os.path.basename(obj) == os.path.basename(self.exe)
+        if not exe and not self.mine(obj):
             return "other"
         if path.startswith("/") and not self.mine(path):
-            return "other"  # inlined from some other project's header
+            # Inlined from some other project's header; but a C file of the
+            # program's own is its own, and lies where no root says.
+            return "unrooted" if path.endswith(".c") else "other"
         if VENDORED.search(path):
             return "other"
         return "contrib"
@@ -560,12 +572,14 @@ def short(f):
 
 
 def parse_xml(path):
-    """The errors and fatal signals in one valgrind XML file, which may be
-    cut short if the process was killed."""
+    """The tool, whether the process finished, the errors and fatal signals
+    in one valgrind XML file, which may be cut short if the process was
+    killed, and the executable the process ran."""
     with open(path, errors="replace") as fh:
         text = fh.read()
     finished = bool(re.search(r"<state>\s*FINISHED\s*</state>", text))
     tool = (re.search(r"<tool>(\w+)</tool>", text) or [None, "?"])[1]
+    exe = (re.search(r"<argv>\s*<exe>(.*?)</exe>", text) or [None, ""])[1]
     items = []
     for m in re.finditer(r"<(error|fatal_signal)>.*?</\1>", text, re.DOTALL):
         try:
@@ -573,7 +587,7 @@ def parse_xml(path):
         except ET.ParseError:
             continue
         items.append(el)
-    return tool, finished, items
+    return tool, finished, items, exe
 
 
 def analyse_error(el, own):
@@ -781,7 +795,7 @@ def main():
         prog = os.path.basename(xml).split(".")[0]
         if test == "unit":
             test, prog = prog.split("__", 1)[0] + "__unit", prog.split("__")[-1]
-        tool, finished, items = parse_xml(xml)
+        tool, finished, items, own.exe = parse_xml(xml)
         runs[(tooldir, test)] += 1
         if not finished:
             unfinished[(tooldir, test)] += 1
@@ -794,6 +808,7 @@ def main():
         if finished and tooldir == "memcheck" and os.path.exists(log):
             found += parse_fds(log, own)
         account(tooldir, test, prog, found)
+    own.exe = ""
 
     out = []
     w = out.append
@@ -817,8 +832,16 @@ def main():
         w("")
 
     fails = 0
+    unrooted = 0
     for owner, title in (
         ("contrib", "FINDINGS IN CONTRIBUTION CODE"),
+        (
+            "unrooted",
+            (
+                "IN THE PROGRAMS' OWN SOURCE, UNDER NO --root "
+                "(give the root their tree was at when they ran)"
+            ),
+        ),
         (
             "unattributed",
             (
@@ -832,6 +855,10 @@ def main():
         items = [(k, v) for k, v in ctx.items() if k[1] == owner]
         if owner == "contrib":
             fails = len(items)
+        if owner == "unrooted":
+            unrooted = len(items)
+            if not items:
+                continue
         w(f"=== {title}: {len(items)} ===")
         for k, v in sorted(items, key=lambda kv: (kv[0][0], -kv[1]["n"])):
             w("")
@@ -842,7 +869,7 @@ def main():
                     w(f"  {label}")
                 for f in st[:8]:
                     w(f"    {describe(f)}")
-            if v["supp"] and owner == "contrib":
+            if v["supp"] and owner in ("contrib", "unrooted"):
                 w(
                     f"  suppression (in {k[0] + '.supp' if k[0] == 'tsan' else 'contrib.supp'}),"
                     " if this is verified to be a false positive:"
@@ -907,16 +934,17 @@ def main():
         out.extend("  " + n for n in notes)
         w("")
 
-    w(
-        "RESULT: "
-        + (
-            f"FAIL, {fails} finding(s) in contribution code"
-            if fails
-            else "PASS, nothing found in contribution code"
+    if unrooted:
+        w(
+            f"RESULT: FAIL, {fails} finding(s) in contribution code, and "
+            f"{unrooted} in the programs' own source under no --root"
         )
-    )
+    elif fails:
+        w(f"RESULT: FAIL, {fails} finding(s) in contribution code")
+    else:
+        w("RESULT: PASS, nothing found in contribution code")
     print("\n".join(out))
-    return 1 if fails else 0
+    return 1 if fails or unrooted else 0
 
 
 if __name__ == "__main__":

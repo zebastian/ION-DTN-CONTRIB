@@ -39,7 +39,8 @@ as directories. `ALL` means every contribution the build tree has configured.
 
 Exit status:
 - 0: nothing was found in contribution code;
-- 1: findings in contribution code;
+- 1: findings in contribution code, or in a program's own source that lies
+  under no root (see "In the programs' own source" below);
 - 2: a usage or setup error.
 
 The tests need ION installed, as for `test.sh`.
@@ -236,6 +237,12 @@ followed by `killm`, which stops every ION node on the host.
 - **Findings in contribution code:** each distinct finding, with how often
   and where it occurred, its stacks, and a ready-made suppression where the
   tool has them. These fail the run.
+- **In the programs' own source, under no `--root`:** findings in a C file
+  of a program under test that lies under none of the roots, as when the
+  tree was built or run at another path than the one the report was given
+  (a tree bind-mounted elsewhere, say). They cannot be told from findings in
+  contribution code, so they fail the run too; report again with `--root`
+  set to the path the tree was at. The part is left out when there are none.
 - **For review:** uninitialised values without a recorded origin (see below),
   and ION memory that ION's code left allocated in a contribution's process
   (see `ionmem`). These do not fail the run.
