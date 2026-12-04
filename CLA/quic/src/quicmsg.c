@@ -363,8 +363,8 @@ int quicMsgEncodeMsgReject(uint8_t *buf, size_t cap, const QuicMsgReject *m)
 
 	wInit(&w, buf, cap);
 	wU8(&w, QMSG_MSG_REJECT);
-	wU8(&w, m->rejectedType);
 	wU8(&w, m->reason);
+	wU8(&w, m->rejectedType);
 	return w.ok ? (int) w.len : -1;
 }
 
@@ -379,12 +379,60 @@ int quicMsgDecodeMsgReject(const uint8_t *buf, size_t len, QuicMsgReject *m)
 	}
 
 	memset(m, 0, sizeof(*m));
-	m->rejectedType = rU8(&r);
 	m->reason = rU8(&r);
+	m->rejectedType = rU8(&r);
 	return r.ok ? (int) r.off : 0;
 }
 
 /* Names for the log */
+
+const char *quicMsgTypeName(uint8_t type)
+{
+	switch (type)
+	{
+	case QMSG_SESS_INIT:
+		return "SESS_INIT";
+
+	case QMSG_XFER_SEGMENT:
+		return "XFER_SEGMENT";
+
+	case QMSG_XFER_ACK:
+		return "XFER_ACK";
+
+	case QMSG_XFER_REFUSE:
+		return "XFER_REFUSE";
+
+	case QMSG_KEEPALIVE:
+		return "KEEPALIVE";
+
+	case QMSG_SESS_TERM:
+		return "SESS_TERM";
+
+	case QMSG_MSG_REJECT:
+		return "MSG_REJECT";
+
+	default:
+		return "message of an unknown type";
+	}
+}
+
+const char *quicMsgRejectReasonName(uint8_t reason)
+{
+	switch (reason)
+	{
+	case QMSG_REJECT_UNKNOWN:
+		return "type unknown";
+
+	case QMSG_REJECT_UNSUPPORTED:
+		return "unsupported";
+
+	case QMSG_REJECT_UNEXPECTED:
+		return "unexpected";
+
+	default:
+		return "unassigned reason";
+	}
+}
 
 const char *quicMsgRefuseReasonName(uint8_t reason)
 {

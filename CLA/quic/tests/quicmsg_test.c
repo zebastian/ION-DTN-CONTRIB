@@ -117,8 +117,14 @@ static void test_small_messages(void)
 	assert(termOut.flags == QMSG_TERM_FLAG_REPLY);
 	assert(termOut.reason == QMSG_TERM_UNKNOWN && termOut.sessExtLen == 0);
 
+	/*
+	 * Draft Figure 20: the Reason Code comes before the Rejected
+	 * Message Header, and Table 8 numbers the reasons from 0x01.
+	 */
+
 	n = quicMsgEncodeMsgReject(buf, sizeof(buf), &rejIn);
-	assert(n > 0 && quicMsgDecodeMsgReject(buf, n, &rejOut) == n);
+	assert(n == 3 && buf[0] == 0x07 && buf[1] == 0x03 && buf[2] == 0x05);
+	assert(quicMsgDecodeMsgReject(buf, n, &rejOut) == n);
 	assert(rejOut.rejectedType == QMSG_KEEPALIVE);
 	assert(rejOut.reason == QMSG_REJECT_UNEXPECTED);
 }
@@ -130,6 +136,11 @@ static void test_names(void)
 	assert(strcmp(quicMsgRefuseReasonName(QMSG_REFUSE_NOT_ACCEPTABLE),
 			       "not acceptable") == 0);
 	assert(strcmp(quicMsgRefuseReasonName(0x7f), "unassigned reason") == 0);
+	assert(strcmp(quicMsgTypeName(QMSG_XFER_ACK), "XFER_ACK") == 0);
+	assert(strcmp(quicMsgTypeName(0x0f), "message of an unknown type") == 0);
+	assert(QMSG_REJECT_UNKNOWN == 0x01 && QMSG_REJECT_UNSUPPORTED == 0x02);
+	assert(strcmp(quicMsgRejectReasonName(QMSG_REJECT_UNEXPECTED),
+			       "unexpected") == 0);
 }
 
 static void test_wrong_type(void)

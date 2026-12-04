@@ -57,10 +57,10 @@ extern "C" {
 #define QMSG_REFUSE_EXT_FAILURE	   0x05
 #define QMSG_REFUSE_SESS_TERM	   0x06
 
-/* MSG_REJECT reason codes. */
-#define QMSG_REJECT_UNKNOWN	   0x00
-#define QMSG_REJECT_UNSUPPORTED	   0x01
-#define QMSG_REJECT_UNEXPECTED	   0x02
+/* MSG_REJECT reason codes (draft Table 8). */
+#define QMSG_REJECT_UNKNOWN	   0x01 /* Message Type Unknown. */
+#define QMSG_REJECT_UNSUPPORTED	   0x02
+#define QMSG_REJECT_UNEXPECTED	   0x03
 
 /* SESS_TERM message flags / reason codes (draft 4.10, Table 7). */
 #define QMSG_TERM_FLAG_REPLY	   0x01
@@ -155,7 +155,9 @@ int quicMsgEncodeMsgReject(uint8_t *buf, size_t cap, const QuicMsgReject *m);
 int quicMsgDecodeMsgReject(const uint8_t *buf, size_t len, QuicMsgReject *m);
 
 /* Names for the log. */
+const char *quicMsgTypeName(uint8_t type);
 const char *quicMsgRefuseReasonName(uint8_t reason);
+const char *quicMsgRejectReasonName(uint8_t reason);
 
 #ifdef __cplusplus
 }

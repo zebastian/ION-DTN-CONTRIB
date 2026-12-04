@@ -117,6 +117,16 @@ typedef struct QuicConn
 	unsigned char *sigRx;
 	int	       sigRxLen;
 	int	       sigRxCap;
+	uint64_t       sigAcked; /* stream-0 octets the peer has. */
+
+	/*
+	 * Set once the connection is to be closed: nothing more is read
+	 * from it, and it is closed once the peer has what was queued
+	 * for it, or at closeBy.
+	 */
+	int	      closing;
+	ngtcp2_tstamp closeBy;
+	int	      rejects; /* MSG_REJECTs sent. */
 
 	/*
 	 * The transmission window: a ring of slots, each a bundle
@@ -609,16 +619,107 @@ static int sendSessTerm(QuicConn *qc, uint8_t reason, int reply)
 	return sigQueue(qc, out, n);
 }
 
-static int sendMsgReject(QuicConn *qc, uint8_t rejectedType, uint8_t reason)
-{
-	QuicMsgReject rej;
-	unsigned char out[8];
-	int	      n;
+static unsigned char *revRoom(QuicConn *qc, int64_t stream, int len);
 
-	rej.rejectedType = rejectedType;
+/*
+ * Reject a message of the type given that came on stream.  Draft 4.11
+ * sends the MSG_REJECT back on that stream: on stream 0, or on the
+ * peer's data stream when there is room in the buffer for what goes
+ * back on it.  A stream of this node's own carries its transfers, and
+ * the rejection could not be put between their octets, so it goes on
+ * stream 0, as it does when there is no room.
+ *
+ * A fatal rejection is the last thing the peer is sent: nothing it
+ * sends is read any more, and the connection is closed once the peer
+ * has the MSG_REJECT (closeWhenDone).  The first rejection on a session
+ * and every fatal one are logged, so that a peer cannot fill the log.
+ */
+
+static void rejectMsg(QuicConn *qc, int64_t stream, uint8_t type,
+		uint8_t reason, int fatal)
+{
+	QuicSession   *s = qc->owner;
+	QuicMsgReject  rej;
+	unsigned char  out[8];
+	unsigned char *at = NULL;
+	int	       own = (stream & 1) == (qc->clientRole ? 0 : 1);
+	int	       n;
+
+	rej.rejectedType = type;
 	rej.reason = reason;
 	n = quicMsgEncodeMsgReject(out, sizeof(out), &rej);
-	return n < 0 ? -1 : sigQueue(qc, out, n);
+	if (stream != QUICCL_SIG_STREAM && !own)
+	{
+		at = revRoom(qc, stream, n);
+	}
+
+	if (at != NULL)
+	{
+		memcpy(at, out, n);
+		qc->revLen += n;
+	}
+	else
+	{
+		oK(sigQueue(qc, out, n));
+	}
+
+	if (qc->rejects++ == 0 || fatal)
+	{
+		char memo[160];
+
+		isprintf(memo, sizeof(memo),
+				"[?] quic: node " UVAST_FIELDSPEC
+				" sent a %s on stream %lld; rejecting it as %s%s",
+				qc->peerNode, quicMsgTypeName(type),
+				(long long) stream,
+				quicMsgRejectReasonName(reason),
+				fatal ? " and closing the connection." : ".");
+		writeMemo(memo);
+	}
+
+	if (fatal)
+	{
+		qc->closing = 1;
+		qc->closeBy = quicNow() + 3 * ngtcp2_conn_get_pto(qc->conn);
+		pthread_mutex_lock(&s->mutex);
+		qc->sessState = QSS_ENDING; /* No more bundles. */
+		pthread_cond_broadcast(&s->cond);
+		pthread_mutex_unlock(&s->mutex);
+	}
+}
+
+/*
+ * The peer rejected a message of ours.  It is never answered with
+ * another rejection (draft 6.8).  Without SESS_INIT, XFER_SEGMENT or
+ * XFER_ACK the two ends no longer agree about the session, and no
+ * message will bring them back into step, so a rejection of one of
+ * those ends the session; any other is logged, and the session goes
+ * on.
+ */
+
+static void handleMsgReject(QuicConn *qc, const QuicMsgReject *rej)
+{
+	QuicSession *s = qc->owner;
+	char	     memo[160];
+	int	     vital = rej->rejectedType == QMSG_SESS_INIT ||
+			rej->rejectedType == QMSG_XFER_SEGMENT ||
+			rej->rejectedType == QMSG_XFER_ACK;
+
+	isprintf(memo, sizeof(memo),
+			"[?] quic: node " UVAST_FIELDSPEC
+			" rejected our %s (%s)%s",
+			qc->peerNode, quicMsgTypeName(rej->rejectedType),
+			quicMsgRejectReasonName(rej->reason),
+			vital ? "; ending the session." : ".");
+	writeMemo(memo);
+	if (vital && qc->sessState == QSS_ESTABLISHED && !qc->termSent)
+	{
+		pthread_mutex_lock(&s->mutex);
+		qc->sessState = QSS_ENDING;
+		pthread_cond_broadcast(&s->cond);
+		pthread_mutex_unlock(&s->mutex);
+		oK(sendSessTerm(qc, QMSG_TERM_UNKNOWN, 0));
+	}
 }
 
 /*
@@ -666,7 +767,14 @@ static int sessParseSig(QuicConn *qc)
 				break; /* Need more octets. */
 			}
 
-			if (n < 0 || handleSessInit(qc, &init) < 0)
+			if (n > 0 && qc->sessState != QSS_CONNECTING)
+			{
+				/* A session is initialised once. */
+
+				rejectMsg(qc, QUICCL_SIG_STREAM, QMSG_SESS_INIT,
+						QMSG_REJECT_UNEXPECTED, 0);
+			}
+			else if (n < 0 || handleSessInit(qc, &init) < 0)
 			{
 				return -1;
 			}
@@ -711,18 +819,52 @@ static int sessParseSig(QuicConn *qc)
 			{
 				return -1;
 			}
+
+			handleMsgReject(qc, &rej);
+		}
+		else if (type == QMSG_XFER_ACK || type == QMSG_XFER_REFUSE)
+		{
+			/*
+			 * Transfer messages belong on the data streams.
+			 * These have a length of their own, so the
+			 * session can go on past them.
+			 */
+
+			QuicXferAck    ack;
+			QuicXferRefuse ref;
+
+			n = type == QMSG_XFER_ACK ?
+					quicMsgDecodeXferAck(p, avail, &ack) :
+					quicMsgDecodeXferRefuse(p, avail, &ref);
+			if (n == 0)
+			{
+				break;
+			}
+
+			if (n < 0)
+			{
+				return -1;
+			}
+
+			rejectMsg(qc, QUICCL_SIG_STREAM, (uint8_t) type,
+					QMSG_REJECT_UNEXPECTED, 0);
 		}
 		else
 		{
 			/*
-			 * Unexpected/unknown message: reject and, since
-			 * we cannot determine its length to resync,
-			 * treat it as fatal.
+			 * An XFER_SEGMENT, whose data would have to be
+			 * held to be passed over, or a message of a type
+			 * unknown, whose length is unknown too: nothing
+			 * after it can be read (draft 6.5).
 			 */
 
-			oK(sendMsgReject(qc, (uint8_t) type,
-					QMSG_REJECT_UNSUPPORTED));
-			return -1;
+			rejectMsg(qc, QUICCL_SIG_STREAM, (uint8_t) type,
+					type == QMSG_XFER_SEGMENT ?
+							QMSG_REJECT_UNEXPECTED :
+							QMSG_REJECT_UNKNOWN,
+					1);
+			qc->sigRxLen = 0;
+			return 0;
 		}
 
 		off += n;
@@ -744,6 +886,11 @@ static int sessParseSig(QuicConn *qc)
 
 static int sessRecvSig(QuicConn *qc, const uint8_t *data, size_t datalen)
 {
+	if (qc->closing)
+	{
+		return 0; /* Nothing more is read. */
+	}
+
 	if (qc->sigRxLen + (int) datalen > qc->sigRxCap)
 	{
 		int	       newCap = qc->sigRxCap ? qc->sigRxCap : 256;
@@ -1071,9 +1218,41 @@ static int deliverBundles(QuicConn *qc)
 					ref.reason != QMSG_REFUSE_COMPLETED,
 					ref.transferId);
 		}
+		else if (type == QMSG_MSG_REJECT)
+		{
+			/* Sent back on the stream of what it rejects. */
+
+			QuicMsgReject rej;
+
+			hdr = quicMsgDecodeMsgReject(p, avail, &rej);
+			if (hdr == 0)
+			{
+				break;
+			}
+
+			if (hdr < 0)
+			{
+				return -1;
+			}
+
+			off += hdr;
+			handleMsgReject(qc, &rej);
+		}
 		else
 		{
-			return -1; /* Unexpected message on a data stream. */
+			/*
+			 * Signalling on a data stream, or a message of a
+			 * type unknown: the stream's transfers can no
+			 * longer be told apart from it.
+			 */
+
+			rejectMsg(qc, qc->ackStreamId, (uint8_t) type,
+					type >= QMSG_SESS_INIT && type <= QMSG_MSG_REJECT ?
+							QMSG_REJECT_UNEXPECTED :
+							QMSG_REJECT_UNKNOWN,
+					1);
+			qc->rxLen = 0;
+			return 0;
 		}
 	}
 
@@ -1097,7 +1276,11 @@ static int recvStreamDataCb(ngtcp2_conn *conn, uint32_t flags,
 	(void) offset;
 	(void) stream_user_data;
 
-	if (datalen > 0 && stream_id == QUICCL_SIG_STREAM)
+	if (qc->closing)
+	{
+		; /* Nothing more is read. */
+	}
+	else if (datalen > 0 && stream_id == QUICCL_SIG_STREAM)
 	{
 		/* Stream 0 carries QUICCL signalling. */
 
@@ -1363,7 +1546,11 @@ static int ackedOffsetCb(ngtcp2_conn *conn, int64_t stream_id, uint64_t offset,
 	 * acked.
 	 */
 
-	if (stream_id != QUICCL_SIG_STREAM)
+	if (stream_id == QUICCL_SIG_STREAM)
+	{
+		qc->sigAcked = offset + datalen;
+	}
+	else
 	{
 		qc->dataAckOff += datalen;
 		if (qc->revOff >= qc->revLen && qc->dataAckOff >= qc->dataTxOff)
@@ -1488,15 +1675,15 @@ static int setupTls(QuicSession *s, QuicConn *qc, int isServer)
  * pointer to the room, or NULL when there is none now.
  */
 
-static unsigned char *revRoom(QuicConn *qc, int len)
+static unsigned char *revRoom(QuicConn *qc, int64_t stream, int len)
 {
-	if (qc->ackStreamId < 0 || qc->revLen + len > QUIC_REV_BUFSZ ||
-			(qc->revLen > 0 && qc->revStream != qc->ackStreamId))
+	if (stream < 0 || qc->revLen + len > QUIC_REV_BUFSZ ||
+			(qc->revLen > 0 && qc->revStream != stream))
 	{
 		return NULL;
 	}
 
-	qc->revStream = qc->ackStreamId;
+	qc->revStream = stream;
 	return qc->revBuf + qc->revLen;
 }
 
@@ -1512,7 +1699,9 @@ static void prepareAck(QuicConn *qc)
 	unsigned char *at;
 	int	       n;
 
-	if (!qc->ackPending || (at = revRoom(qc, QMSG_XFER_ACK_MAX)) == NULL)
+	if (!qc->ackPending ||
+			(at = revRoom(qc, qc->ackStreamId, QMSG_XFER_ACK_MAX)) ==
+					NULL)
 	{
 		return;
 	}
@@ -1546,7 +1735,9 @@ static int refuseXfer(QuicConn *qc, uint8_t reason, uint64_t txid)
 	int	       n;
 
 	prepareAck(qc);
-	if (qc->ackPending || (at = revRoom(qc, QMSG_XFER_REFUSE_MAX)) == NULL)
+	if (qc->ackPending ||
+			(at = revRoom(qc, qc->ackStreamId,
+					 QMSG_XFER_REFUSE_MAX)) == NULL)
 	{
 		writeMemo("[?] quic: no room to refuse a transfer; ending the \
 session.");
@@ -2498,6 +2689,8 @@ ending the session.");
 	pthread_mutex_unlock(&s->mutex);
 }
 
+static void closeWhenDone(QuicConn *qc);
+
 /* Service every connection once: bring-up, keepalive, and flush. */
 
 static void engineServiceConns(QuicSession *s)
@@ -2516,6 +2709,7 @@ static void engineServiceConns(QuicSession *s)
 		oK(writeConn(qc));
 		oK(writeDatagrams(qc));
 		txRetire(qc);
+		closeWhenDone(qc);
 	}
 }
 
@@ -2566,6 +2760,76 @@ static void flushSessTerm(QuicConn *qc, ngtcp2_tstamp deadline)
 		{
 			return;
 		}
+	}
+}
+
+/*
+ * Close the connection with a CONNECTION_CLOSE, so that the peer need
+ * not wait out its idle timeout to learn of it, and leave it to be
+ * reaped.  QUICCL defines no application error codes, so the code is
+ * 0.
+ */
+
+static void closeConn(QuicConn *qc)
+{
+	QuicSession	   *s = qc->owner;
+	QuicTxBatch	    batch;
+	ngtcp2_path_storage ps;
+	ngtcp2_pkt_info	    pi;
+	ngtcp2_ssize	    nwrite;
+#if NGTCP2_VERSION_NUM >= 0x010000
+	ngtcp2_ccerr ccerr;
+
+	ngtcp2_ccerr_default(&ccerr);
+	ngtcp2_ccerr_set_application_error(&ccerr, 0, NULL, 0);
+#else
+	ngtcp2_connection_close_error ccerr;
+
+	ngtcp2_connection_close_error_default(&ccerr);
+	ngtcp2_connection_close_error_set_application_error(&ccerr, 0, NULL, 0);
+#endif
+	ngtcp2_path_storage_init(&ps, (struct sockaddr *) &qc->local,
+			qc->localLen, (struct sockaddr *) &qc->remote,
+			qc->remoteLen, NULL);
+	quicTxBatchInit(&batch, s->fd, &s->useGso,
+			(struct sockaddr *) &qc->remote, qc->remoteLen);
+	if (quicTxBatchReserve(&batch) == 0)
+	{
+		nwrite = ngtcp2_conn_write_connection_close(qc->conn, &ps.path,
+				&pi, quicTxBatchTail(&batch),
+				quicTxBatchLimit(&batch), &ccerr, quicNow());
+		if (nwrite > 0 && quicTxBatchCommit(&batch, (size_t) nwrite) == 0)
+		{
+			oK(quicTxBatchFlush(&batch));
+		}
+	}
+
+	qc->failed = 1;
+}
+
+/*
+ * Close a connection that is closing once the peer has everything
+ * queued for it - the last of it a MSG_REJECT, as a rule - or once
+ * closeBy has passed: a lost packet has had time to be sent again.
+ */
+
+static void closeWhenDone(QuicConn *qc)
+{
+	int done;
+
+	if (!qc->closing || qc->failed)
+	{
+		return;
+	}
+
+	pthread_mutex_lock(&qc->owner->mutex);
+	done = qc->sigAcked >= (uint64_t) qc->sigTxLen;
+	pthread_mutex_unlock(&qc->owner->mutex);
+	done = done && qc->revOff >= qc->revLen &&
+			qc->dataAckOff >= qc->dataTxOff;
+	if (done || quicNow() >= qc->closeBy)
+	{
+		closeConn(qc);
 	}
 }
 
@@ -2681,6 +2945,7 @@ static void *engineIo(void *parm)
 					oK(writeConn(qc));
 					oK(writeDatagrams(qc));
 					txRetire(qc);
+					closeWhenDone(qc);
 				}
 			}
 

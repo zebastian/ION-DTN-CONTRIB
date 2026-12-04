@@ -22,6 +22,17 @@ whether `quiccla` accepted it or opened it.
   part of the QUIC handshake (no separate contact header).
 - **Stream 0** carries all signalling: `SESS_INIT`, `KEEPALIVE`, `SESS_TERM`,
   `MSG_REJECT` (raw big-endian fields, no CBOR).
+- **MSG_REJECT** (draft 4.11, Table 8): a message out of place is rejected as
+  "Unexpected" (0x03) and one of an unknown type as "Unknown" (0x01), on the
+  stream it came on (on stream 0 if that is one of this node's data streams,
+  whose transfers it cannot be put between). On stream 0 a misplaced
+  `SESS_INIT`, `XFER_ACK` or `XFER_REFUSE` is passed over and the session
+  goes on; anything else - an unknown type, whose length is unknown too, or
+  signalling on a data stream - leaves nothing after it readable, so the
+  connection is closed once the peer has the rejection. A rejection received
+  is logged and never answered; it ends the session only when it names
+  `SESS_INIT`, `XFER_SEGMENT` or `XFER_ACK`, without which the two ends no
+  longer agree about the session.
 - **Reliable service (default):** bundles are sent as `XFER_SEGMENT` messages
   on the client-initiated data streams. Each bundle is segmented to the peer's
   negotiated Segment MRU, carries a per-direction Transfer ID and START/END
@@ -81,7 +92,8 @@ whether `quiccla` accepted it or opened it.
 |------|--------|
 | ALPN `quicclav1`, port 4560, TLS 1.3 | implemented |
 | SESS_INIT exchange + parameter negotiation | implemented |
-| KEEPALIVE, SESS_TERM, MSG_REJECT | implemented |
+| KEEPALIVE, SESS_TERM | implemented |
+| MSG_REJECT (Table 8 codes, sent and received) | implemented |
 | Reliable XFER_SEGMENT / XFER_ACK / XFER_REFUSE | implemented (REFUSE sent for an empty transfer) |
 | Four-stream priority mapping (4/8/12/16) | implemented (by ECOS ordinal) |
 | Unreliable service (QUIC DATAGRAM) | implemented (`-u`) |
@@ -209,7 +221,9 @@ bench/bench-quic             throughput benchmark
   session survive it; over the unreliable service it is dropped; a bundle
   refused as "Not Acceptable" is offered again and one refused as
   "Completed" is not (sent with `tests/bpsendreliable`, as ION re-forwards
-  only a bundle sent from an endpoint).
+  only a bundle sent from an endpoint); `MSG_REJECT` both ways, with the
+  connection closed after an unknown type on stream 0 or signalling on a
+  data stream.
 - `tests/dissect-quic` — captures a loopback session, decrypts it with the
   `SSLKEYLOGFILE` key log, and checks that the `quiccl-wireshark` dissector
   decodes the QUICCL messages. SKIPs without `tshark`, capture privilege, or
@@ -248,8 +262,8 @@ messages.
 
 Some behaviours are verified by inspection rather than by the automated
 suite, as they are awkward to drive with the standard BP tools:
-cumulative `XFER_ACK` transmission on partial transfers,
-`KEEPALIVE` emission on a long-idle session, and `MSG_REJECT` generation.
+cumulative `XFER_ACK` transmission on partial transfers and `KEEPALIVE`
+emission on a long-idle session.
 
 ## License
 

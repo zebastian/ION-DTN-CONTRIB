@@ -20,6 +20,11 @@
 #      to refuse with: the transfer is dropped, and the daemon survives.
 #   3  a transfer refused as "Completed" counts as sent, while any other
 #      refusal hands the bundle back to BP to be offered again.
+#   4  MSG_REJECT both ways, with draft Table 8's codes: a message out of
+#      place is rejected as "Unexpected" and one of an unknown type as
+#      "Unknown", which ends the connection; a rejection received is
+#      logged, and ends the session only for a message it cannot do
+#      without.
 #
 
 # Tear ION down on every exit path, a skip or a failure included.
@@ -271,11 +276,94 @@ phase3()
     stop_node
 }
 
+# --- Phase 4: MSG_REJECT -----------------------------------------------
+# Draft 4.11: a message of an unknown type is rejected as "Unknown"
+# (0x01), and as its length is unknown too, nothing after it can be
+# read: the connection is closed.  A known message out of place is
+# rejected as "Unexpected" (0x03); on stream 0 one of known length is
+# passed over and the session goes on, while on a data stream, which
+# carries transfers, it ends the connection.  A rejection received is
+# never answered with another; it ends the session only when it names
+# a message transfers cannot do without (SESS_INIT, XFER_SEGMENT,
+# XFER_ACK).
+phase4()
+{
+    echo
+    echo "Phase 4: MSG_REJECT both ways..."
+    start_node "-t 10" || { stop_node; exit 1; }
+    peer_run 127.0.0.1 "$QUIC_PORT" init wait:SESS_INIT:10 \
+        sig:0300000000000000000000000000000000000000 wait:MSG_REJECT:5 \
+        seg:SE:0:32:32 wait:XFER_ACK:5 \
+        reject:5:2 seg:SE:1:32:32 wait:XFER_ACK:5 \
+        reject:2:3 wait:SESS_TERM:5
+    if peer_saw "RX MSG_REJECT stream=0 type=0x03 reason=0x03"; then
+        pass "an XFER_ACK on stream 0 was rejected as Unexpected."
+    else
+        fail "an XFER_ACK on stream 0 was not rejected as Unexpected."
+    fi
+    if peer_saw "RX XFER_ACK stream=[0-9]* txid=1 "; then
+        pass "the session went on after a rejected KEEPALIVE."
+    else
+        fail "the session did not go on after the rejections."
+    fi
+    if peer_saw "RX SESS_TERM flags=0"; then
+        pass "a rejected XFER_SEGMENT ended the session."
+    else
+        fail "a rejected XFER_SEGMENT did not end the session."
+    fi
+    if peer_saw "RX MSG_REJECT .*type=0x07"; then
+        fail "a MSG_REJECT was answered with another."
+    else
+        pass "no MSG_REJECT was answered with another."
+    fi
+    if grep -q "rejected our KEEPALIVE (unsupported)\." ion.log &&
+        grep -q "rejected our XFER_SEGMENT (unexpected); ending" ion.log
+    then
+        pass "the rejections were reported in the log."
+    else
+        fail "the rejections were not reported in the log."
+    fi
+    stop_node
+
+    start_node "-t 10" || { stop_node; exit 1; }
+    peer_run 127.0.0.1 "$QUIC_PORT" init wait:SESS_INIT:10 \
+        sig:0f wait:MSG_REJECT:5 wait:CLOSED:5
+    if peer_saw "RX MSG_REJECT stream=0 type=0x0f reason=0x01"; then
+        pass "an unknown type on stream 0 was rejected as Unknown."
+    else
+        fail "an unknown type on stream 0 was not rejected as Unknown."
+    fi
+    if peer_saw "CLOSED peer"; then
+        pass "the connection was closed after it."
+    else
+        fail "the connection was not closed after an unknown type."
+    fi
+    daemon_alive
+    stop_node
+
+    start_node "-t 10" || { stop_node; exit 1; }
+    peer_run 127.0.0.1 "$QUIC_PORT" init wait:SESS_INIT:10 \
+        data:05 wait:MSG_REJECT:5 wait:CLOSED:5
+    if peer_saw "RX MSG_REJECT stream=4 type=0x05 reason=0x03"; then
+        pass "a KEEPALIVE on a data stream was rejected there as Unexpected."
+    else
+        fail "a KEEPALIVE on a data stream was not rejected as Unexpected."
+    fi
+    if peer_saw "CLOSED peer"; then
+        pass "the connection was closed after it."
+    else
+        fail "the connection was not closed after a misplaced message."
+    fi
+    daemon_alive
+    stop_node
+}
+
 # PHASES, when set, names the phases to run, e.g. PHASES="1 3".
 want() { case " ${PHASES:-$1} " in *" $1 "*) return 0 ;; esac; return 1; }
 want 1 && phase1
 want 2 && phase2
 want 3 && phase3
+want 4 && phase4
 
 echo
 echo "Cleaning up..."
