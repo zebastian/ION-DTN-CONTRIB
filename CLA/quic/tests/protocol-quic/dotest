@@ -40,6 +40,8 @@
 #      node without the memory for a session turns it down.
 #   9  a flood of signalling: MSG_REJECTs past stream 0's fixed send ring
 #      are dropped, and the session goes on.
+#   10  the unreliable service in fixed memory: a datagram bundle past the
+#      64 KiB reassembly buffer is dropped, and the session goes on.
 #
 
 # Tear ION down on every exit path, a skip or a failure included.
@@ -670,6 +672,32 @@ phase9()
     stop_node
 }
 
+# --- Phase 10: the unreliable service in fixed memory --------------------
+# A datagram bundle is reassembled in a buffer of 64 KiB taken with the
+# session: one declared larger is dropped at its first segment, said
+# once in the log, and the session goes on to take the next bundle.
+phase10()
+{
+    echo
+    echo "Phase 10: an unreliable bundle past 64 KiB is dropped..."
+    start_node "-u -t 10" || { stop_node; exit 1; }
+    peer_run 127.0.0.1 "$QUIC_PORT" init wait:SESS_INIT:10 \
+        dg:S:0:0:128:1024:131072 dg:SE:1:0:1:32:32 sleep:1000 term:0 \
+        wait:SESS_TERM:5
+    if log_saw "unreliable bundle of 131072 octets, past the 65536"; then
+        pass "a 128 KiB unreliable bundle was dropped and logged."
+    else
+        fail "a 128 KiB unreliable bundle was not dropped."
+    fi
+    if log_saw "received 1 (32 octets)"; then
+        pass "the session went on to take the next bundle."
+    else
+        fail "the session did not take the next bundle."
+    fi
+    daemon_alive
+    stop_node
+}
+
 # PHASES, when set, names the phases to run, e.g. PHASES="1 3".
 want() { case " ${PHASES:-$1} " in *" $1 "*) return 0 ;; esac; return 1; }
 want 1 && phase1
@@ -681,6 +709,7 @@ want 6 && phase6
 want 7 && phase7
 want 8 && phase8
 want 9 && phase9
+want 10 && phase10
 
 echo
 echo "Cleaning up..."

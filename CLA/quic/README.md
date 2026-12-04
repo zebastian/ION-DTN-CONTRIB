@@ -85,6 +85,11 @@ whether `quiccla` accepted it or opened it.
   or keepalives faster than it acknowledges them has the excess dropped,
   logged once, while room is kept for the `SESS_INIT` and `SESS_TERM`; a
   signalling message longer than 4 KiB closes the connection.
+- **Unreliable service in fixed memory:** a datagram bundle is reassembled
+  in a 64 KiB buffer taken with the session and handed to the delivery
+  thread; one declared larger, or one that comes while ION still takes the
+  last, is dropped and logged once. A sender queues a bundle's datagrams 64
+  at a time.
 - **Pacing:** packets leave at the congestion controller's rate (ngtcp2's
   pacing: BBR sets a rate of its own; CUBIC and Reno set none, so it is the
   window per round trip times 1.25), at most one send quantum (64 KiB for
@@ -334,9 +339,10 @@ an `-M` window of half the sender's `-W` octets. The memory this takes, per
 session:
 
 - ION working memory: the `-W` octets of the transmission ring, and the
-  `-M` acquisition window, its backlog of twice the window and two of ION's
-  acquisition areas, taken as the session is set up, plus 32 bytes per
-  transfer slot: about 1 MiB at the defaults.
+  `-M` acquisition window, its backlog of twice the window, 72 KiB for
+  datagram reassembly and two of ION's acquisition areas, taken as the
+  session is set up, plus 32 bytes per transfer slot: about 1.1 MiB at the
+  defaults.
 - Heap, in ngtcp2: whatever arrives out of order, at most the connection's
   credit, four times the `-W` octets, held only until the gap is filled.
 
@@ -448,7 +454,8 @@ bench/bench-quic-impaired    throughput over a delayed, lossy link, per
   1 MiB bundle through a 64 KiB acquisition window, a transfer past the
   `-M` Transfer MRU (refused "No Resources"), and dials a node that has no
   memory for the window (`SESS_TERM` "Resource exhaustion"). Phase 9 floods
-  stream 0 with 3000 messages that each draw a `MSG_REJECT`.
+  stream 0 with 3000 messages that each draw a `MSG_REJECT`. Phase 10
+  sends an unreliable bundle past the 64 KiB reassembly buffer.
 - `tests/nodeid-quic` — two nodes: node 2 opens a session to node 1 and
   sends it a bundle, and node 1, whose plan for node 2 names an address
   where nothing answers, can answer only over that session. With

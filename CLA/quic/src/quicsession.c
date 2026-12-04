@@ -95,6 +95,30 @@ typedef struct DgNode
 #define QACQ_DONE	 3 /* ...and is done with it. */
 
 /*
+ * A buffer handed to the delivery thread: len octets of buf for the
+ * reception context ctx, with end the end of the bundle and, with
+ * cancel, first, the end of a bundle cut short.
+ */
+typedef struct QuicJob
+{
+	struct QuicJob *next; /* the delivery queue. */
+	void	       *ctx;
+	unsigned char  *buf;
+	int		len;
+	int		end;
+	int		cancel;
+	int		state; /* QACQ_..., under the mutex. */
+	int		rc;    /* how ION took it. */
+} QuicJob;
+
+/*
+ * The largest bundle the unreliable service reassembles, in a buffer
+ * taken with the session, and its bitmap of the segment IDs received.
+ */
+#define QUIC_DG_RX_MAX (64 * 1024)
+#define QUIC_DG_SEEN   (65536 / 8)
+
+/*
  * One of the peer's data streams as its octets are parsed: the header
  * of the next message, or the data of the XFER_SEGMENT just read, which
  * go into the session's acquisition window or, for a transfer refused,
@@ -276,30 +300,25 @@ typedef struct QuicConn
 	 * received at a time; one begun on another stream meanwhile is
 	 * refused.
 	 */
-	unsigned char	*acqBuf;
-	int		 acqLen;	/* octets in acqBuf. */
-	int64_t		 xferStream;	/* the transfer's stream; -1: none. */
-	uint64_t	 xferId;
-	uint64_t	 xferBundleLen;
-	uint64_t	 xferLen;	/* octets of it received. */
-	void		*rxCtx;		/* reception context: the streams... */
-	void		*dgCtx;		/* ...and the datagrams. */
-	unsigned char	*backlog;
-	int		 backlogLen;
-	int64_t		 backlogStream; /* whose octets wait there. */
-	int		 acqBusy;	/* the delivery thread has acqBuf. */
-	int		 cancelDue;	/* a cancel waits for acqBuf. */
-	int		 acqState;	/* QACQ_..., under the mutex. */
-	int		 jobLen;	/* acqBuf's octets for ION, */
-	int		 jobEnd;	/* the bundle's end, */
-	int		 jobCancel;	/* or a transfer cut short. */
-	int		 jobRc;		/* how ION took it. */
-	struct QuicConn *deliverNext;	/* the delivery queue. */
-	int64_t		 endStream;	/* END to acknowledge once */
-	uint64_t	 endTxId;	/* ION has the bundle. */
-	uint16_t	 endSegId;
-	uint8_t		 endFlags;
-	uint64_t	 endLen;
+	unsigned char *acqBuf;
+	int	       acqLen;	      /* octets in acqBuf. */
+	int64_t	       xferStream;    /* the transfer's stream; -1: none. */
+	uint64_t       xferId;
+	uint64_t       xferBundleLen;
+	uint64_t       xferLen;	      /* octets of it received. */
+	void	      *rxCtx;	      /* reception context: the streams... */
+	void	      *dgCtx;	      /* ...and the datagrams. */
+	unsigned char *backlog;
+	int	       backlogLen;
+	int64_t	       backlogStream; /* whose octets wait there. */
+	int	       acqBusy;	      /* the delivery thread has acqBuf. */
+	int	       cancelDue;     /* a cancel waits for acqBuf. */
+	QuicJob	       acqJob;	      /* acqBuf, for the delivery thread. */
+	int64_t	       endStream;     /* END to acknowledge once */
+	uint64_t       endTxId;	      /* ION has the bundle. */
+	uint16_t       endSegId;
+	uint8_t	       endFlags;
+	uint64_t       endLen;
 
 	/*
 	 * The receiver's answers on the peer's data stream: an
@@ -322,18 +341,19 @@ typedef struct QuicConn
 	uint64_t      dataAckOff; /* octets of those acked. */
 
 	/* Unreliable (QUIC DATAGRAM) service. */
-	DgNode	      *dgHead;	  /* outbound datagram queue (client). */
+	DgNode	      *dgHead;	     /* outbound datagram queue (client). */
 	DgNode	      *dgTail;
-	int	       dgPending; /* queued datagrams not yet sent. */
-	uint64_t       dgRxId;	  /* current inbound transfer (receiver). */
+	int	       dgPending;    /* queued datagrams not yet sent. */
+	uint64_t       dgRxId;	     /* current inbound transfer (receiver). */
 	int	       dgRxActive;
 	int	       dgRxTotal;
-	int	       dgRxCount; /* distinct segments received so far. */
+	int	       dgRxCount;    /* distinct segments received so far. */
 	uint64_t       dgRxBundleLen;
-	unsigned char *dgRxBuf;
-	int	       dgRxCap;
-	unsigned char *dgRxSeen;     /* per-segmentId received bitmap. */
-	int	       dgRxSeenCap;  /* bytes allocated for dgRxSeen. */
+	unsigned char *dgRxBuf;	     /* QUIC_DG_RX_MAX octets, */
+	unsigned char *dgRxSeen;     /* QUIC_DG_SEEN octets. */
+	QuicJob	       dgJob;	     /* dgRxBuf, for the delivery thread. */
+	int	       dgBusy;	     /* the delivery thread has dgRxBuf. */
+	int	       dgNoted;	     /* drops logged: 1 too big, 2 busy. */
 	int	       dgEmptyNoted; /* an empty transfer was logged. */
 } QuicConn;
 
@@ -388,13 +408,13 @@ struct QuicSession
 	/*
 	 * The delivery thread hands the sessions' acquisition windows to
 	 * ION, so that the I/O thread never waits for ION: a queue of
-	 * connections whose window is QACQ_QUEUED, under the mutex.
+	 * jobs QACQ_QUEUED, under the mutex.
 	 */
 
 	pthread_t      deliverThread;
 	pthread_cond_t deliverCond;
-	QuicConn      *deliverHead;
-	QuicConn      *deliverTail;
+	QuicJob	      *deliverHead;
+	QuicJob	      *deliverTail;
 	int	       deliverStop;
 	int	       deliverStarted;
 
@@ -730,9 +750,16 @@ static int sessTakeMemory(QuicConn *qc)
 	qc->txRing = MTAKE(s->cfg.txWindowBytes);
 	qc->acqBuf = MTAKE(s->cfg.acqWindow);
 	qc->backlog = MTAKE(2 * (size_t) s->cfg.acqWindow);
+	qc->dgRxBuf = MTAKE(QUIC_DG_RX_MAX);
+	qc->dgRxSeen = MTAKE(QUIC_DG_SEEN);
 	qc->rxCtx = s->rx.open(s->rx.user);
 	qc->dgCtx = s->rx.open(s->rx.user);
+	qc->acqJob.ctx = qc->rxCtx;
+	qc->acqJob.buf = qc->acqBuf;
+	qc->dgJob.ctx = qc->dgCtx;
+	qc->dgJob.buf = qc->dgRxBuf;
 	if (qc->txRing != NULL && qc->acqBuf != NULL && qc->backlog != NULL &&
+			qc->dgRxBuf != NULL && qc->dgRxSeen != NULL &&
 			qc->rxCtx != NULL && qc->dgCtx != NULL)
 	{
 		return 0;
@@ -1369,38 +1396,60 @@ static QuicRxStream *rxStreamFor(QuicConn *qc, int64_t id)
 }
 
 /*
- * Hand the acquisition window to the delivery thread: its first len
+ * Hand a buffer to the delivery thread, and the acquisition window
+ * (rxSubmit): its first len
  * octets for ION, with end the end of the bundle, and with cancel,
  * first, the end of a transfer cut short.  The window is the delivery
  * thread's until rxCollect takes it back.
  */
 
-static void rxSubmit(QuicConn *qc, int len, int end, int cancel)
+static void jobSubmit(QuicConn *qc, QuicJob *job, int len, int end, int cancel)
 {
 	QuicSession *s = qc->owner;
 
 	pthread_mutex_lock(&s->mutex);
-	qc->jobLen = len;
-	qc->jobEnd = end;
-	qc->jobCancel = cancel;
-	qc->acqState = QACQ_QUEUED;
-	qc->deliverNext = NULL;
+	job->len = len;
+	job->end = end;
+	job->cancel = cancel;
+	job->state = QACQ_QUEUED;
+	job->next = NULL;
 	if (s->deliverTail != NULL)
 	{
-		s->deliverTail->deliverNext = qc;
+		s->deliverTail->next = job;
 	}
 	else
 	{
-		s->deliverHead = qc;
+		s->deliverHead = job;
 	}
 
-	s->deliverTail = qc;
+	s->deliverTail = job;
 	pthread_cond_broadcast(&s->deliverCond);
 	pthread_mutex_unlock(&s->mutex);
+}
+
+/* Take a job back once the delivery thread is done with it. */
+
+static int jobTakeBack(QuicConn *qc, QuicJob *job)
+{
+	int done;
+
+	pthread_mutex_lock(&qc->owner->mutex);
+	done = job->state == QACQ_DONE;
+	if (done)
+	{
+		job->state = QACQ_IDLE;
+	}
+
+	pthread_mutex_unlock(&qc->owner->mutex);
+	return done;
+}
+
+static void rxSubmit(QuicConn *qc, int len, int end, int cancel)
+{
+	jobSubmit(qc, &qc->acqJob, len, end, cancel);
 	qc->acqBusy = 1;
 	qc->acqLen = 0;
 }
-
 /*
  * Take up to len octets of the transfer into the window, and hand the
  * window over once it is full.  Returns the octets taken.
@@ -2072,36 +2121,34 @@ static int rxResume(QuicConn *qc)
 
 static int rxCollect(QuicConn *qc)
 {
-	QuicSession *s = qc->owner;
-	int	     done;
-
-	if (!qc->acqBusy)
+	if (qc->dgBusy && jobTakeBack(qc, &qc->dgJob))
 	{
-		return 0;
+		qc->dgBusy = 0;
+		if (qc->dgJob.rc < 0)
+		{
+			writeMemo("[?] quic: ION could not take a bundle "
+				  "received; ending the session.");
+			return -1;
+		}
+
+		qc->stats.received++;
+		qc->stats.octetsReceived += (unsigned long long) qc->dgJob.len;
 	}
 
-	pthread_mutex_lock(&s->mutex);
-	done = qc->acqState == QACQ_DONE;
-	if (done)
-	{
-		qc->acqState = QACQ_IDLE;
-	}
-
-	pthread_mutex_unlock(&s->mutex);
-	if (!done)
+	if (!qc->acqBusy || !jobTakeBack(qc, &qc->acqJob))
 	{
 		return 0;
 	}
 
 	qc->acqBusy = 0;
-	if (qc->jobRc < 0)
+	if (qc->acqJob.rc < 0)
 	{
 		writeMemo("[?] quic: ION could not take a bundle received; "
 			  "ending the session.");
 		return -1;
 	}
 
-	if (qc->jobEnd)
+	if (qc->acqJob.end)
 	{
 		qc->stats.received++;
 		qc->stats.octetsReceived += (unsigned long long) qc->endLen;
@@ -2122,7 +2169,6 @@ static int rxCollect(QuicConn *qc)
 
 	return rxResume(qc);
 }
-
 /*
  * Read the octets that came on one of the peer's data streams.  What
  * cannot be parsed while the window is being delivered is kept in the
@@ -2297,17 +2343,46 @@ static int streamResetCb(ngtcp2_conn *conn, int64_t stream_id,
 static int dgReassemble(QuicConn *qc, const QuicXferSegment *seg,
 		const uint8_t *segData)
 {
-	QuicSession *s = qc->owner;
-	int	     segId = seg->segmentId;
-	int	     byteIdx = segId >> 3; /* bitmap byte for segId. */
+	int segId = seg->segmentId;
+	int byteIdx = segId >> 3; /* bitmap byte for segId. */
 	unsigned char bitMask = (unsigned char) (1 << (segId & 7)); /* its bit. */
 	int offset;
 
-	if (seg->bundleLength > QUICCLA_BUFSZ ||
-			seg->segmentLength > QUICCLA_BUFSZ ||
-			seg->totalSegments == 0)
+	if (seg->totalSegments == 0 || qc->dgRxBuf == NULL)
 	{
-		return 0; /* Drop implausible segment. */
+		return 0; /* Implausible, or before the session: dropped. */
+	}
+
+	/*
+	 * A bundle is reassembled in the session's buffer and then handed
+	 * to the delivery thread: one past the buffer, or one that comes
+	 * while the last is being handed to ION, is dropped, as the
+	 * unreliable service may, and logged once a session.
+	 */
+
+	if (seg->bundleLength > QUIC_DG_RX_MAX || qc->dgBusy)
+	{
+		int why = qc->dgBusy ? 2 : 1;
+
+		if (!(qc->dgNoted & why))
+		{
+			char memo[160];
+
+			isprintf(memo, sizeof(memo),
+					why == 1 ? "[?] quic: got an unreliable bundle"
+						   " of %llu octets, past the %d this"
+						   " node reassembles; dropping it." :
+						   "[?] quic: got an unreliable bundle"
+						   " of %llu octets while ION takes the"
+						   " last (at most %d); dropping it.",
+					(unsigned long long) seg->bundleLength,
+					QUIC_DG_RX_MAX);
+			writeMemo(memo);
+			qc->dgNoted |= why;
+		}
+
+		qc->dgRxActive = 0;
+		return 0;
 	}
 
 	/*
@@ -2342,51 +2417,6 @@ unreliable service; dropping it.");
 		qc->dgRxTotal = seg->totalSegments;
 		qc->dgRxCount = 0;
 		qc->dgRxBundleLen = seg->bundleLength;
-		if ((int) seg->bundleLength > qc->dgRxCap)
-		{
-			int newCap = qc->dgRxCap ? qc->dgRxCap : QUICCLA_BUFSZ;
-			unsigned char *nb;
-
-			while (newCap < (int) seg->bundleLength)
-			{
-				newCap *= 2;
-			}
-
-			nb = MTAKE(newCap);
-			if (nb == NULL)
-			{
-				qc->dgRxActive = 0;
-				return 0;
-			}
-
-			if (qc->dgRxBuf)
-			{
-				MRELEASE(qc->dgRxBuf);
-			}
-
-			qc->dgRxBuf = nb;
-			qc->dgRxCap = newCap;
-		}
-
-		if (seenBytes > qc->dgRxSeenCap)
-		{
-			unsigned char *nb = MTAKE(seenBytes);
-
-			if (nb == NULL)
-			{
-				qc->dgRxActive = 0;
-				return 0;
-			}
-
-			if (qc->dgRxSeen)
-			{
-				MRELEASE(qc->dgRxSeen);
-			}
-
-			qc->dgRxSeen = nb;
-			qc->dgRxSeenCap = seenBytes;
-		}
-
 		memset(qc->dgRxSeen, 0, seenBytes); /* No segments seen yet. */
 
 		/*
@@ -2394,10 +2424,7 @@ unreliable service; dropping it.");
 		 * inconsistent segment is delivered as zeros, never as
 		 * stale heap contents.
 		 */
-		if (qc->dgRxBuf && seg->bundleLength > 0)
-		{
-			memset(qc->dgRxBuf, 0, (size_t) seg->bundleLength);
-		}
+		memset(qc->dgRxBuf, 0, (size_t) seg->bundleLength);
 	}
 
 	if (segId >= qc->dgRxTotal)
@@ -2408,7 +2435,7 @@ unreliable service; dropping it.");
 	offset = (seg->flags & QMSG_FLAG_END) ?
 			(int) (seg->bundleLength - seg->segmentLength) :
 			(int) (seg->segmentId * seg->segmentLength);
-	if (offset < 0 || offset + (int) seg->segmentLength > qc->dgRxCap)
+	if (offset < 0 || (uint64_t) offset + seg->segmentLength > qc->dgRxBundleLen)
 	{
 		return 0; /* Drop inconsistent segment. */
 	}
@@ -2427,21 +2454,11 @@ unreliable service; dropping it.");
 
 	if (qc->dgRxCount == qc->dgRxTotal) /* Every segment now present. */
 	{
+		/* Counted once ION has it (rxCollect). */
+
 		qc->dgRxActive = 0;
-		if (qc->dgCtx == NULL)
-		{
-			return 0; /* Before the session: dropped. */
-		}
-
-		if (s->rx.append(qc->dgCtx, qc->dgRxBuf,
-				    (int) qc->dgRxBundleLen) < 0 ||
-				s->rx.end(qc->dgCtx) < 0)
-		{
-			return -1;
-		}
-
-		qc->stats.received++;
-		qc->stats.octetsReceived += qc->dgRxBundleLen;
+		jobSubmit(qc, &qc->dgJob, (int) qc->dgRxBundleLen, 1, 0);
+		qc->dgBusy = 1;
 	}
 
 	return 0;
@@ -3947,11 +3964,13 @@ static int rxDelivering(QuicConn *qc)
 	int busy;
 
 	pthread_mutex_lock(&qc->owner->mutex);
-	busy = qc->acqState == QACQ_QUEUED || qc->acqState == QACQ_DELIVERING;
+	busy = qc->acqJob.state == QACQ_QUEUED ||
+			qc->acqJob.state == QACQ_DELIVERING ||
+			qc->dgJob.state == QACQ_QUEUED ||
+			qc->dgJob.state == QACQ_DELIVERING;
 	pthread_mutex_unlock(&qc->owner->mutex);
 	return busy;
 }
-
 /*
  * The delivery thread: hands each window queued to ION, which may wait
  * for reception space (the attendant), and hands it back.  It ends once
@@ -3961,7 +3980,7 @@ static int rxDelivering(QuicConn *qc)
 static void *engineDeliver(void *parm)
 {
 	QuicSession *s = parm;
-	QuicConn    *qc;
+	QuicJob	    *job;
 	int	     rc;
 
 	pthread_mutex_lock(&s->mutex);
@@ -3972,46 +3991,45 @@ static void *engineDeliver(void *parm)
 			pthread_cond_wait(&s->deliverCond, &s->mutex);
 		}
 
-		qc = s->deliverHead;
-		if (qc == NULL)
+		job = s->deliverHead;
+		if (job == NULL)
 		{
 			break;
 		}
 
-		s->deliverHead = qc->deliverNext;
+		s->deliverHead = job->next;
 		if (s->deliverHead == NULL)
 		{
 			s->deliverTail = NULL;
 		}
 
-		qc->acqState = QACQ_DELIVERING;
+		job->state = QACQ_DELIVERING;
 		pthread_mutex_unlock(&s->mutex);
 		rc = 0;
-		if (qc->jobCancel)
+		if (job->cancel)
 		{
-			s->rx.cancel(qc->rxCtx);
+			s->rx.cancel(job->ctx);
 		}
 
-		if (qc->jobLen > 0)
+		if (job->len > 0)
 		{
-			rc = s->rx.append(qc->rxCtx, qc->acqBuf, qc->jobLen);
+			rc = s->rx.append(job->ctx, job->buf, job->len);
 		}
 
-		if (rc == 0 && qc->jobEnd)
+		if (rc == 0 && job->end)
 		{
-			rc = s->rx.end(qc->rxCtx);
+			rc = s->rx.end(job->ctx);
 		}
 
 		pthread_mutex_lock(&s->mutex);
-		qc->jobRc = rc;
-		qc->acqState = QACQ_DONE;
+		job->rc = rc;
+		job->state = QACQ_DONE;
 		wakeIo(s);
 	}
 
 	pthread_mutex_unlock(&s->mutex);
 	return NULL;
 }
-
 static void *engineIo(void *parm)
 {
 	QuicSession  *s = parm;
@@ -4366,7 +4384,40 @@ static int priorityIndex(int ordinal)
  * Datagram payload (XFER_SEGMENT data) per segment for the unreliable
  * service; kept well under the QUIC datagram frame size.
  */
-#define QUIC_DG_SEG 1024
+#define QUIC_DG_SEG   1024
+#define QUIC_DG_BATCH 64 /* segments queued at a time. */
+
+/*
+ * Queue n datagrams, head to tail, and wait until QUIC has them all.
+ * Returns 0, or -1 when the session failed first.
+ */
+
+static int dgQueue(QuicSession *s, QuicConn *qc, DgNode *head, DgNode *tail, int n)
+{
+	int rc;
+
+	pthread_mutex_lock(&s->mutex);
+	if (qc->dgTail)
+	{
+		qc->dgTail->next = head;
+	}
+	else
+	{
+		qc->dgHead = head;
+	}
+
+	qc->dgTail = tail;
+	qc->dgPending += n;
+	wakeIo(s);
+	while (qc->dgPending > 0 && !qc->failed)
+	{
+		pthread_cond_wait(&s->cond, &s->mutex);
+	}
+
+	rc = qc->failed ? -1 : 0;
+	pthread_mutex_unlock(&s->mutex);
+	return rc;
+}
 
 /*
  * Send one bundle as unreliable QUIC DATAGRAM segments.  Returns 0 on
@@ -4381,8 +4432,9 @@ static int quicClientSendDatagram(QuicSession *s, QuicConn *qc, int len,
 	int	 remaining = len;
 	DgNode	*head = NULL;
 	DgNode	*tail = NULL;
+	int	 batch = 0;
+	int	 rc = 0;
 	int	 i;
-	int	 rc;
 
 	if (nSeg < 1)
 	{
@@ -4396,87 +4448,74 @@ static int quicClientSendDatagram(QuicSession *s, QuicConn *qc, int len,
 		return -1;
 	}
 
-	for (i = 0; i < nSeg; i++)
+	/*
+	 * The bundle is read and queued QUIC_DG_BATCH segments at a time,
+	 * so that it takes fixed memory whatever its size.
+	 */
+
+	for (i = 0; i < nSeg && rc == 0; i++)
 	{
 		QuicXferSegment seg;
 		int thisLen = remaining > QUIC_DG_SEG ? QUIC_DG_SEG : remaining;
 		DgNode *node = MTAKE(sizeof(DgNode) + 40 + thisLen);
-		int	hdr;
+		int	hdr = -1;
 
-		if (node == NULL)
-		{
-			break;
-		}
-
-		node->next = NULL;
 		memset(&seg, 0, sizeof(seg));
-		if (i == 0)
-		{
-			seg.flags |= QMSG_FLAG_START;
-		}
-
-		if (i == nSeg - 1)
-		{
-			seg.flags |= QMSG_FLAG_END;
-		}
-
+		seg.flags = (i == 0 ? QMSG_FLAG_START : 0) |
+				(i == nSeg - 1 ? QMSG_FLAG_END : 0);
 		seg.segmentId = (uint16_t) i;
 		seg.totalSegments = (uint16_t) nSeg;
 		seg.transferId = txid;
 		seg.segmentLength = (uint64_t) thisLen;
 		seg.bundleLength = (uint64_t) len;
 		seg.serviceMode = QMSG_SVC_UNRELIABLE;
-		hdr = quicMsgEncodeXferSegmentHdr(node->data, 40 + thisLen, &seg);
-		if (hdr < 0)
+		if (node != NULL)
 		{
-			MRELEASE(node);
-			break;
+			hdr = quicMsgEncodeXferSegmentHdr(node->data,
+					40 + thisLen, &seg);
 		}
 
-		node->len = hdr + thisLen;
-		if (read(readCtx, node->data + hdr, thisLen) < 0)
+		if (hdr < 0 || read(readCtx, node->data + hdr, thisLen) < 0)
 		{
-			MRELEASE(node);
-			break;
-		}
+			if (node != NULL)
+			{
+				MRELEASE(node);
+			}
 
-		if (tail)
-		{
-			tail->next = node;
+			rc = -1;
 		}
 		else
 		{
-			head = node;
+			node->next = NULL;
+			node->len = hdr + thisLen;
+			if (tail)
+			{
+				tail->next = node;
+			}
+			else
+			{
+				head = node;
+			}
+
+			tail = node;
+			batch++;
 		}
 
-		tail = node;
 		remaining -= thisLen;
+		if (head != NULL &&
+				(batch == QUIC_DG_BATCH || i == nSeg - 1 ||
+						rc < 0))
+		{
+			if (dgQueue(s, qc, head, tail, batch) < 0)
+			{
+				rc = -1;
+			}
+
+			head = tail = NULL;
+			batch = 0;
+		}
 	}
 
-	pthread_mutex_lock(&s->mutex);
-	if (qc->dgTail)
-	{
-		qc->dgTail->next = head;
-	}
-	else
-	{
-		qc->dgHead = head;
-	}
-
-	if (tail)
-	{
-		qc->dgTail = tail;
-	}
-
-	qc->dgPending += nSeg;
-	wakeIo(s);
-	while (qc->dgPending > 0 && !qc->failed)
-	{
-		pthread_cond_wait(&s->cond, &s->mutex);
-	}
-
-	rc = qc->failed ? -1 : 0;
-	pthread_mutex_unlock(&s->mutex);
 	return rc;
 }
 
