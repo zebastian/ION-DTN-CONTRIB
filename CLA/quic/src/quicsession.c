@@ -1252,6 +1252,7 @@ static int writeConn(QuicConn *qc)
 	ngtcp2_path_storage ps;
 	ngtcp2_pkt_info	    pi;
 	ngtcp2_tstamp	    ts = quicNow();
+	int		    blocked = 0; /* 1 << chan: out of credit. */
 
 	prepareAck(qc);
 	quicTxBatchInit(&batch, s->fd, &s->useGso, dest, destLen);
@@ -1277,11 +1278,13 @@ static int writeConn(QuicConn *qc)
 		/*
 		 * Pick the next channel to drain under the lock:
 		 * stream-0 signalling first (precedence), then the data
-		 * stream.  Both buffers are sender-thread-set.
+		 * stream.  Both buffers are sender-thread-set.  A channel
+		 * whose stream is out of flow-control credit sits out the
+		 * rest of this pass.
 		 */
 
 		pthread_mutex_lock(&s->mutex);
-		if (qc->sigTxOff < qc->sigTxLen)
+		if (qc->sigTxOff < qc->sigTxLen && !(blocked & (1 << 1)))
 		{
 			curData = qc->sigTx;
 			curOff = qc->sigTxOff;
@@ -1290,7 +1293,7 @@ static int writeConn(QuicConn *qc)
 			chan = 1;
 		}
 		else if (qc->sendData != NULL && qc->sendOff < qc->sendLen &&
-				qc->sendStreamId >= 0)
+				qc->sendStreamId >= 0 && !(blocked & (1 << 2)))
 		{
 			curData = qc->sendData;
 			curOff = qc->sendOff;
@@ -1307,7 +1310,7 @@ static int writeConn(QuicConn *qc)
 		 */
 
 		if (chan == 0 && qc->ackBufOff < qc->ackBufLen &&
-				qc->ackStreamId >= 0)
+				qc->ackStreamId >= 0 && !(blocked & (1 << 3)))
 		{
 			curData = qc->ackBuf;
 			curOff = qc->ackBufOff;
@@ -1343,6 +1346,20 @@ static int writeConn(QuicConn *qc)
 		nwrite = ngtcp2_conn_writev_stream(qc->conn, &ps.path, &pi,
 				quicTxBatchTail(&batch), quicTxBatchLimit(&batch),
 				&pdatalen, 0, streamId, pv, pvcnt, ts);
+		if (nwrite == NGTCP2_ERR_STREAM_DATA_BLOCKED && chan != 0)
+		{
+			/*
+			 * The stream has used up the credit the peer gave
+			 * it, which is flow control at work, not a failure:
+			 * the peer's MAX_STREAM_DATA lets the channel go on
+			 * in a later pass.  Meanwhile drain the others, and
+			 * the ACKs and other frames QUIC has to send.
+			 */
+
+			blocked |= 1 << chan;
+			continue;
+		}
+
 		if (nwrite < 0)
 		{
 			writeMemoNote("[?] quic: writev_stream failed",
