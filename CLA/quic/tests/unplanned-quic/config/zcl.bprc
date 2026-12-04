@@ -1,0 +1,22 @@
+# bprc for the test of a quic outduct that no plan cites, with zclo in front
+# of it: node 1 sends to itself through zcl, and zclo hands its carriers, which
+# are anonymous, to the quic outduct.  QUICDUCT substituted by dotest.
+1
+m heapmax 262144
+a scheme ipn 'ipnfw' 'ipnadminep'
+a endpoint ipn:1.1 q
+a endpoint ipn:1.2 q
+a endpoint ipn:1.7 q
+
+# QUICCL carries the carriers, but its outduct is in no plan: only zclo feeds
+# it, and quiccla sends each carrier to the node it is destined for.
+a protocol quic 1400 100
+a induct  quic QUICDUCT 'CLICMD'
+a outduct quic QUICDUCT ''
+
+a protocol zcl
+a induct  zcl ipn:1.7 'zcli -r 2000'
+a outduct zcl ipn:1.7 'zclo -w 200 -T quic/QUICDUCT'
+
+r 'ipnadmin config/zcl.ipnrc'
+s

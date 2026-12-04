@@ -8,19 +8,20 @@
  * carry into ION, and opens connections for the egress
  * plans that cite quic outducts and drains those outducts,
  * transmitting over the session to that node (reusing an
- * existing session to the node when one exists).
+ * existing session to the node when one exists).  It drains
+ * the quic outducts that no plan cites as well, which a
+ * shaper or tunnel CLA (quotaclo, zclo -T) hands its bundles
+ * on to, sending each to the node its plan named.
  */
 // clang-format off
 #include "platform.h" /* First: ION's feature-test macros. */
 // clang-format on
 
 #include "quiccla.h"
-#include <errno.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stddef.h>
 #include <stdint.h>
-#include <stdlib.h>
 #include <string.h>
 #include "bp.h"
 #include "bpP.h"
@@ -29,8 +30,10 @@
 #include "psm.h"
 #include "quicsession.h"
 #include "sdrlist.h"
+#include "sdrstring.h"
 #include "sdrxn.h"
 #include "smlist.h"
+#include "tcpv4nodeid.h"
 #include "zco.h"
 
 /*
@@ -47,7 +50,9 @@ typedef struct
 /*
  * One egress neighbour: a node reachable via a quic outduct.  A sender
  * thread drains the outduct and transmits over the session to nodeNbr,
- * opening one to host:port if none exists yet.
+ * opening one to host:port if none exists yet.  nodeNbr is 0 for an
+ * outduct that no plan cites; each of its bundles then goes to its own
+ * proximate node (see bundleProxNode).
  */
 
 typedef struct QuicNeighbor
@@ -132,25 +137,107 @@ static void xmitDone(void *user, Object bundleZco, int succeeded)
 }
 
 /*
- * Parse the node number from an "ipn:<node>[.<service>]" EID.  Returns
- * 0 (an invalid node) when the EID is not an ipn EID.
+ * The node number of an ipn EID with the default allocator, the only
+ * nodes quiccla keys sessions by, as SESS_INIT's node ID is read; 0
+ * for any other EID.
  */
 
-static uvast nodeNbrFromEid(const char *eid)
+static uvast ipnNode(const char *eid)
 {
-	uvast node = 0;
-	char *end;
+	uint64_t allocator;
+	uint64_t node;
 
-	if (eid != NULL && strncmp(eid, "ipn:", 4) == 0)
+	if (eid == NULL || !tcpv4NodeIdIpn(eid, &allocator, &node) ||
+			allocator != 0)
 	{
-		errno = 0;
-		node = strtoull(eid + 4, &end, 10);
-		if (errno != 0 || end == eid + 4 || (*end != '.' && *end != '\0'))
+		return 0;
+	}
+
+	return (uvast) node;
+}
+
+/*
+ * The node an anonymous bundle is destined for, read from the bundle
+ * itself; 0 if none.
+ */
+
+static uvast destinationNode(Sdr sdr, Object bundleZco)
+{
+	unsigned char *buffer;
+	Bundle	       image;
+	char	      *dest = NULL;
+	uvast	       node;
+
+	buffer = MTAKE(BP_MAX_BLOCK_SIZE);
+	if (buffer == NULL)
+	{
+		return 0;
+	}
+
+	memset((char *) &image, 0, sizeof image);
+	if (decodeBundle(sdr, bundleZco, buffer, &image) == 0)
+	{
+		readEid(&image.destination, &dest);
+	}
+
+	MRELEASE(buffer);
+	node = ipnNode(dest);
+	if (dest != NULL)
+	{
+		MRELEASE(dest);
+	}
+
+	eraseEid(&image.id.source);
+	eraseEid(&image.destination);
+	eraseEid(&image.reportTo);
+	return node;
+}
+
+/*
+ * The node a bundle in an outduct that no plan cites is to be sent to:
+ * its proximate node, the neighbour EID of the plan that enqueued it,
+ * which ION records with the bundle and keeps while it is in transit.
+ * A shaper or tunnel CLA that moves bundles on from its own duct to
+ * such an outduct (quotaclo; zclo with its carriers) leaves it as the
+ * plan set it.  The node therefore comes from the local configuration,
+ * as a plan's does, and the peer's SESS_INIT has to name it, as for a
+ * plan's.
+ *
+ * ION can look a bundle up only by its ID, which an anonymous bundle
+ * (source dtn:none) does not have, and zclo sends its carriers that
+ * way.  Such a bundle goes to the node it is destined for, which for a
+ * carrier is the peer's zcl endpoint and so the neighbour; should the
+ * node at the duct's address be another, its SESS_INIT will not match
+ * and the session is not used.  Returns 0 if neither yields a node.
+ */
+
+static uvast bundleProxNode(Object bundleZco)
+{
+	Sdr    sdr = getIonsdr();
+	Object bundleObj = 0;
+	char   eid[SDRSTRING_BUFSZ];
+	uvast  node = 0;
+	OBJ_POINTER(Bundle, bundle);
+
+	CHKZERO(sdr_begin_xn(sdr));
+	if (retrieveSerializedBundle(bundleZco, &bundleObj) == 0)
+	{
+		if (bundleObj == 0) /* Not catalogued. */
 		{
-			node = 0;
+			node = destinationNode(sdr, bundleZco);
+		}
+		else
+		{
+			GET_OBJ_POINTER(sdr, Bundle, bundle, bundleObj);
+			if (bundle->proxNodeEid)
+			{
+				sdr_string_read(sdr, eid, bundle->proxNodeEid);
+				node = ipnNode(eid);
+			}
 		}
 	}
 
+	sdr_exit_xn(sdr);
 	return node;
 }
 
@@ -191,6 +278,7 @@ static void *senderThread(void *parm)
 	ZcoReader	reader;
 	int		bytesToSend;
 	int		refusals = 0;
+	uvast		nodeNbr = nb->nodeNbr;
 
 	buffer = MTAKE(QUICCLA_BUFSZ);
 	if (buffer == NULL)
@@ -254,9 +342,30 @@ static void *senderThread(void *parm)
 			break;
 		}
 
-		if (quicEngineSendTo(Engine, nb->nodeNbr, nb->host, nb->port,
-				    buffer, bytesToSend, ancillaryData.ordinal,
-				    bundleZco) < 0)
+		/*
+		 * An outduct that no plan cites names no node; each
+		 * bundle's proximate node does.  A bundle without one
+		 * cannot be sent, and goes back to BP like a declined
+		 * one.
+		 */
+
+		if (nb->nodeNbr == 0)
+		{
+			nodeNbr = bundleProxNode(bundleZco);
+			if (nodeNbr == 0)
+			{
+				writeMemoNote("[?] quiccla: a bundle in an"
+					      " outduct no plan cites names no"
+					      " node to send it to;",
+						nb->outductName);
+			}
+		}
+
+		if (nodeNbr == 0 ||
+				quicEngineSendTo(Engine, nodeNbr, nb->host,
+						nb->port, buffer, bytesToSend,
+						ancillaryData.ordinal,
+						bundleZco) < 0)
 		{
 			/*
 			 * No session took the bundle, so it goes back
@@ -301,8 +410,9 @@ static void *senderThread(void *parm)
 }
 
 /*
- * Add a sender for a quic outduct if one is not already running.  Called
- * on the (single) rescan thread, so no lock is needed to insert; the
+ * Add a sender for a quic outduct if one is not already running;
+ * nodeNbr is 0 for an outduct that no plan cites.  Called on the
+ * (single) rescan thread, so no lock is needed to insert; the
  * NeighborsMutex only guards traversal from the shutdown path.
  */
 
@@ -392,7 +502,7 @@ static int scanPlans(void)
 			vplanElt = sm_list_next(wm, vplanElt))
 	{
 		vplan = (VPlan *) psp(wm, sm_list_data(wm, vplanElt));
-		nodeNbr = nodeNbrFromEid(vplan->neighborEid);
+		nodeNbr = ipnNode(vplan->neighborEid);
 		if (nodeNbr == 0)
 		{
 			continue; /* Not an ipn neighbour. */
@@ -428,6 +538,53 @@ static int scanPlans(void)
 
 		if (result < 0)
 		{
+			break;
+		}
+	}
+
+	sdr_exit_xn(sdr);
+	return result;
+}
+
+/*
+ * Scan the quic outducts that no plan cites and make sure each has a
+ * sender as well.  A shaper or tunnel CLA hands its bundles on to such
+ * a duct (quotaclo; zclo -T), and insists that no plan cite it, or
+ * bpclm could pass the bundles to it directly and skip the shaper or
+ * the tunnel.  Their sender takes the node each bundle is for from the
+ * bundle (bundleProxNode).
+ */
+
+static int scanUnplannedDucts(void)
+{
+	Sdr	     sdr = getIonsdr();
+	PsmPartition wm = getIonwm();
+	BpVdb	    *vdb = getBpVdb();
+	PsmAddress   vductElt;
+	VOutduct    *vduct;
+	OBJ_POINTER(Outduct, outduct);
+	int result = 0;
+
+	CHKERR(sdr_begin_xn(sdr));
+	for (vductElt = sm_list_first(wm, vdb->outducts); vductElt;
+			vductElt = sm_list_next(wm, vductElt))
+	{
+		vduct = (VOutduct *) psp(wm, sm_list_data(wm, vductElt));
+		if (strcmp(vduct->protocolName, "quic") != 0)
+		{
+			continue;
+		}
+
+		GET_OBJ_POINTER(sdr, Outduct, outduct,
+				sdr_list_data(sdr, vduct->outductElt));
+		if (outduct->planDuctListElt != 0 || outduct->name[0] == '#')
+		{
+			continue; /* A plan cites it: scanPlans' duct. */
+		}
+
+		if (ensureNeighbor(0, vduct->ductName, vduct) < 0)
+		{
+			result = -1;
 			break;
 		}
 	}
@@ -572,13 +729,15 @@ int main(int argc, char *argv[])
 	}
 
 	/*
-	 * Discover quic outducts and keep discovering them (plans may be
-	 * added after start-up), spawning a sender per neighbour.
+	 * Discover quic outducts and keep discovering them (plans and
+	 * ducts may be added after start-up), spawning a sender per
+	 * outduct: for those that plans cite, and for those that none
+	 * does.
 	 */
 
 	while (Running)
 	{
-		if (scanPlans() < 0)
+		if (scanPlans() < 0 || scanUnplannedDucts() < 0)
 		{
 			ionKillMainThread("quiccla");
 			break;

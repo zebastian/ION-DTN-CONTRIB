@@ -3,6 +3,8 @@ tests/*/ion.log
 tests/*/config/*_runtime.*
 tests/*/server.pem
 tests/*/server.key
+tests/*/node.pem
+tests/*/node.key
 tests/*/testfile*
 tests/*/sendfile
 tests/*/bigfile

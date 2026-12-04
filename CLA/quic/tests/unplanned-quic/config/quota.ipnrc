@@ -1,0 +1,3 @@
+# Bundles to node 1 go through the quota duct, and from there to the quic
+# outduct, which no plan cites.
+a plan 1 quota/1

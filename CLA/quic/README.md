@@ -13,7 +13,9 @@ bundles over the connection regardless of which peer opened it.
 connections (demultiplexed by connection ID) and injects the bundles they
 carry into ION; it also opens connections for the egress plans that cite
 `quic` outducts and drains those outducts, transmitting over the session to
-that node. An established session to a node is reused for both directions,
+that node, and drains the `quic` outducts that no plan cites, which a shaper
+or tunnel CLA hands its bundles on to, sending each bundle to the node its
+plan named. An established session to a node is reused for both directions,
 whether `quiccla` accepted it or opened it.
 
 ## Protocol
@@ -97,7 +99,8 @@ whether `quiccla` accepted it or opened it.
   short both the wait for a handshake and that pause, since `bpStop` kills a
   convergence layer that hasn't ended 5 s after it was asked to.
 - **The node at the far end:** a session `quiccla` opens is for the node its
-  egress plan routes to that address. If the peer's `SESS_INIT` names another
+  egress plan routes to that address (for an outduct no plan cites, the
+  bundle's proximate node; see "Configuration"). If the peer's `SESS_INIT` names another
   node, or no `ipn` node, `quiccla` logs the address and both nodes, ends the
   session with `SESS_TERM` ("Init failure"), and counts the dial as failed, so
   the backoff above spaces out the next one. The draft (4.4.3) would let such
@@ -256,6 +259,29 @@ a induct  quic '0.0.0.0:4560' 'quiccla -c server.pem -k server.key -C ca.pem'
 a outduct quic 'peer.example:4560' ''
 ```
 
+The daemon drains the `quic` outducts that no plan cites as well. A shaper
+or tunnel CLA hands its bundles on to such a duct (`quotaclo <target>`,
+`zclo -T <target>`) and insists that no plan cite it, or bpclm could pass
+bundles to it directly. Such a duct names an address but no node, so each
+of its bundles goes to its *proximate node*: the neighbour of the plan that
+enqueued it, which ION records with the bundle and the shaper or tunnel
+leaves as it is. That node ID comes from the local configuration, as a
+plan's does, and is matched against the peer's `SESS_INIT` in the same way.
+ION can look a bundle up only by its ID, which an anonymous bundle (source
+`dtn:none`) lacks; zclo's carriers are such bundles, and one goes to the
+node it is destined for, the peer's zcl endpoint. If that is not the node
+at the duct's address, its `SESS_INIT` doesn't match and the session is not
+used:
+
+```
+a protocol quic
+a induct  quic '0.0.0.0:4560' 'quiccla -c node.pem -k node.key -C ca.pem'
+a outduct quic 'peer.example:4560' ''           # in no plan
+a protocol quota 26
+a outduct quota 20 'quotaclo quic/peer.example:4560'
+a plan 20 quota/20                  # bundles for node 20 go to the shaper
+```
+
 Flags (on the `quiccla` induct command): `-c`/`-k` cert/key, `-C` CA file,
 `-R` CRL file, `-n` no-verify, `-E require|prefer|none` node ID
 authentication (default `require`; `-n` implies `none`),
@@ -325,6 +351,8 @@ tests/nodeid-quic/           two nodes: node ID authentication, each -E
                              policy (.optional)
 tests/certprofile-quic/      certificate profile, key usage, -B (.optional)
 tests/revocation-quic/       path validation against a CRL, -R (.optional)
+tests/unplanned-quic/        an outduct no plan cites, behind quotaclo and
+                             zclo (.optional)
 tests/fuzz/                  libFuzzer target for the codec, and its corpus
 bench/bench-quic             throughput benchmark
 ```
@@ -394,6 +422,12 @@ bench/bench-quic             throughput benchmark
   bundle through, a CRL naming the node's certificate brings up no session
   and the log says it was revoked, and a `-R` file that is not a CRL stops
   the daemon, saying why.
+- `tests/unplanned-quic` — one node sending to itself through a `quic`
+  outduct that no plan cites, twice: behind `quotaclo` with no rules, and
+  behind `zclo -T`, whose carriers are anonymous bundles. A file and 30
+  streamed bundles must arrive, and `quiccla` must have opened a session to
+  the duct's address for node `ipn:1.0`. A case whose daemons aren't built
+  or installed is skipped.
 - `tests/dissect-quic` — captures a loopback session, decrypts it with the
   `SSLKEYLOGFILE` key log, and checks that the `quiccl-wireshark` dissector
   decodes the QUICCL messages. SKIPs without `tshark`, capture privilege, or

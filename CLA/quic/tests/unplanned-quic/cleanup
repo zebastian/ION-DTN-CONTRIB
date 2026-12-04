@@ -1,0 +1,14 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 Sebastian Jennen
+pkill -x bprecvfile 2>/dev/null
+ionstop >/dev/null 2>&1
+pkill -9 -x quiccla 2>/dev/null
+pkill -9 -x quotaclo 2>/dev/null
+pkill -9 -x zclo 2>/dev/null
+pkill -9 -x zcli 2>/dev/null
+killm f >/dev/null 2>&1
+rm -f ion.log testfile* sendfile counter.out bpdriverAduFile quota-*.state*
+rm -f bpacq.* node.pem node.key
+rm -f config/*_runtime.bprc config/unplanned_runtime.ionconfig
+exit 0

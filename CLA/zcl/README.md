@@ -89,7 +89,8 @@ for the next zclo.
 The target can be any outduct whose daemon drains it with no plan citing
 it: LTP's or UDP's, or a `tcpv4` one, which `tcpv4cla` drains by sending
 each carrier - an anonymous bundle - to the node it is destined for, the
-peer's (`-T tcpv4/peer.example:4556`).
+peer's (`-T tcpv4/peer.example:4556`), or a `quic` one, which `quiccla`
+drains in the same way (`-T quic/peer.example:4560`).
 
 On node 20:
 

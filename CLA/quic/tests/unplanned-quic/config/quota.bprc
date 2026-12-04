@@ -1,0 +1,22 @@
+# bprc for the test of a quic outduct that no plan cites, with quotaclo in
+# front of it.  QUICDUCT substituted by dotest.
+1
+m heapmax 262144
+a scheme ipn 'ipnfw' 'ipnadminep'
+a endpoint ipn:1.1 q
+a endpoint ipn:1.2 q
+
+# QUICCL carries everything, but its outduct is in no plan: only quotaclo
+# feeds it, and quiccla takes the node to send each bundle to from the
+# bundle's proximate node.
+a protocol quic 1400 100
+a induct  quic QUICDUCT 'CLICMD'
+a outduct quic QUICDUCT ''
+
+# The shaper, with no rules: it passes every bundle on.  Class 26 so that
+# every bundle for node 1 takes it.
+a protocol quota 26
+a outduct quota 1 'quotaclo quic/QUICDUCT'
+
+r 'ipnadmin config/quota.ipnrc'
+s
