@@ -40,6 +40,10 @@ whether `quiccla` accepted it or opened it.
   a transfer settles every transfer before it. A session that settles
   nothing for twice the idle timeout is ended, and its bundles go back to
   ION. An `XFER_REFUSE` hands the refused bundle back to ION.
+- **Pacing:** packets leave at the congestion controller's rate (ngtcp2's
+  pacing; CUBIC sets no rate of its own, so it is the window per round trip
+  times 1.25), at most one send quantum (64 KiB for CUBIC) at a time, rather
+  than a congestion window's worth in one burst.
 - **Unreliable service (`quiccla -u`):** bundles are segmented and sent as QUIC
   DATAGRAM frames (RFC 9221), without acknowledgement; a lost segment leaves
   the transfer incomplete (dropped), as befits a best-effort service.
@@ -103,15 +107,15 @@ await acknowledgement on one session at once. A session carries about one
 window per round trip, so the default 256 KiB holds a 50 ms link to about
 30 Mbit/s; for a fast link, size the octets to its bandwidth-delay product
 (1 Gbit/s at 50 ms is about 6 MiB). QUIC flow control bounds the window
-from the receiving end: a node gives each data stream of a peer as much
-credit as its own `-W` octets (never less than 256 KiB), so give both ends
-the same `-W`. The memory this takes, per session:
+from the receiving end: a node gives each data stream of a peer twice its
+own `-W` octets as credit, and the connection four times them (counting
+them as no less than 256 KiB), so give both ends the same `-W`. The memory
+this takes, per session:
 
 - ION working memory: the frames, at most the `-W` octets (or one largest
   bundle, if that is more), plus 48 bytes per transfer slot.
-- Heap, in ngtcp2: whatever arrives out of order, at most four times the
-  stream credit (all four priority streams), held only until the gap is
-  filled.
+- Heap, in ngtcp2: whatever arrives out of order, at most the connection's
+  credit, four times the `-W` octets, held only until the gap is filled.
 
 `-W 1024:8388608`, for instance, takes up to 8 MiB of working memory per
 session, so check it against `wmSize` and the number of peers.

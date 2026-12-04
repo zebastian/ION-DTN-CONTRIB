@@ -1264,27 +1264,30 @@ static void setCallbacks(ngtcp2_callbacks *cb, int isServer)
 }
 
 /*
- * A peer's data stream gets as much flow-control credit as our own
- * transmission window holds octets, so that a peer with the same -W
- * can fill its window, though never less than one largest bundle; the
- * connection gets enough for all four priority streams.  We consume
- * what arrives at once and extend the credit by as much, so the credit
- * bounds only what ngtcp2 holds out of order.
+ * Flow-control credit, sized from our own transmission window (the -W
+ * octets, though never less than one largest bundle), so that a peer
+ * with the same -W can fill its window.  We consume what arrives at
+ * once and extend the credit by as much, but ngtcp2 announces it in
+ * steps of half the credit; a data stream therefore gets twice the
+ * window, or a paced peer would wait on the announcements, idle for a
+ * quarter of the time.  The connection gets four times the window,
+ * enough for the one stream a peer like us sends on, and it is the
+ * connection's credit that bounds what ngtcp2 holds out of order.
  */
 
 static void defaultTransportParams(const QuicClaConfig *cfg,
 		ngtcp2_transport_params		       *params)
 {
-	uint64_t credit = cfg->txWindowBytes > QUICCLA_BUFSZ ?
+	uint64_t window = cfg->txWindowBytes > QUICCLA_BUFSZ ?
 			(uint64_t) cfg->txWindowBytes :
 			QUICCLA_BUFSZ;
 
 	ngtcp2_transport_params_default(params);
 	params->initial_max_streams_bidi = 8;
 	params->initial_max_streams_uni = 0;
-	params->initial_max_stream_data_bidi_local = credit;
-	params->initial_max_stream_data_bidi_remote = credit;
-	params->initial_max_data = credit * 4;
+	params->initial_max_stream_data_bidi_local = window * 2;
+	params->initial_max_stream_data_bidi_remote = window * 2;
+	params->initial_max_data = window * 4;
 	params->max_idle_timeout = (ngtcp2_tstamp) cfg->idleSec * NGTCP2_SECONDS;
 
 	/* Enable the QUIC DATAGRAM extension for the unreliable service. */
@@ -1358,13 +1361,15 @@ static int writeConn(QuicConn *qc)
 	ngtcp2_pkt_info	    pi;
 	ngtcp2_tstamp	    ts = quicNow();
 	int		    blocked = 0; /* 1 << chan: out of credit. */
+	int		    rc;
+	size_t		    quantum = ngtcp2_conn_get_send_quantum(qc->conn);
+	size_t		    sent = 0;
 
 	prepareAck(qc);
 	quicTxBatchInit(&batch, s->fd, &s->useGso, dest, destLen);
 
 	for (;;)
 	{
-		int		     rc;
 		ngtcp2_ssize	     nwrite;
 		ngtcp2_ssize	     pdatalen = -1;
 		int64_t		     streamId = -1;
@@ -1441,12 +1446,7 @@ static int writeConn(QuicConn *qc)
 		rc = quicTxBatchReserve(&batch);
 		if (rc != 0)
 		{
-			if (rc < 0)
-			{
-				qc->failed = 1;
-			}
-
-			return rc < 0 ? -1 : 0;
+			break;
 		}
 
 		nwrite = ngtcp2_conn_writev_stream(qc->conn, &ps.path, &pi,
@@ -1505,27 +1505,43 @@ static int writeConn(QuicConn *qc)
 
 		if (nwrite == 0)
 		{
-			/* Nothing more to send: flush the batch. */
+			/*
+			 * Nothing more to send, or not yet: flush the
+			 * batch.
+			 */
 
 			rc = quicTxBatchFlush(&batch);
-			if (rc < 0)
-			{
-				qc->failed = 1;
-			}
-
-			return rc < 0 ? -1 : 0;
+			break;
 		}
 
 		rc = quicTxBatchCommit(&batch, (size_t) nwrite);
 		if (rc != 0)
 		{
-			if (rc < 0)
-			{
-				qc->failed = 1;
-			}
-
-			return rc < 0 ? -1 : 0;
+			break;
 		}
+
+		sent += (size_t) nwrite;
+		if (sent >= quantum)
+		{
+			rc = quicTxBatchFlush(&batch);
+			break;
+		}
+	}
+
+	/*
+	 * Pace what follows: from what this pass sent, ngtcp2 sets when
+	 * the next packet may go, at the congestion controller's rate,
+	 * and until then writes no more than ACKs.  Its expiry includes
+	 * that instant, so the I/O loop wakes for it.  A pass sends at
+	 * most one send quantum, so a window's worth does not leave in
+	 * one burst.
+	 */
+
+	ngtcp2_conn_update_pkt_tx_time(qc->conn, ts);
+	if (rc < 0)
+	{
+		qc->failed = 1;
+		return -1;
 	}
 
 	return 0;
@@ -1545,8 +1561,10 @@ static int writeDatagrams(QuicConn *qc)
 	ngtcp2_path_storage ps;
 	ngtcp2_pkt_info	    pi;
 	ngtcp2_tstamp	    ts = quicNow();
+	size_t		    quantum = ngtcp2_conn_get_send_quantum(qc->conn);
+	size_t		    sent = 0;
 
-	for (;;)
+	while (sent < quantum)
 	{
 		DgNode	    *node;
 		ngtcp2_vec   datav;
@@ -1598,6 +1616,7 @@ static int writeDatagrams(QuicConn *qc)
 		if (nwrite > 0)
 		{
 			qc->lastTx = ts;
+			sent += (size_t) nwrite;
 		}
 
 		if (accepted)
@@ -1619,6 +1638,7 @@ static int writeDatagrams(QuicConn *qc)
 		}
 	}
 
+	ngtcp2_conn_update_pkt_tx_time(qc->conn, ts); /* As in writeConn. */
 	return 0;
 }
 
@@ -2264,11 +2284,62 @@ static void engineServiceConns(QuicSession *s)
 	}
 }
 
+/*
+ * Write out a SESS_TERM queued as the engine stops.  Pacing may hold
+ * the packet back for a moment after the last one sent, so wait for
+ * the instant ngtcp2 names, though no later than deadline: the I/O
+ * loop that would otherwise send it has ended.  Runs on the I/O
+ * thread.
+ */
+
+static void flushSessTerm(QuicConn *qc, ngtcp2_tstamp deadline)
+{
+	QuicSession  *s = qc->owner;
+	ngtcp2_tstamp now;
+	ngtcp2_tstamp until;
+	int	      queued;
+
+	for (;;)
+	{
+		if (writeConn(qc) < 0)
+		{
+			return;
+		}
+
+		pthread_mutex_lock(&s->mutex);
+		queued = qc->sigTxOff < qc->sigTxLen;
+		pthread_mutex_unlock(&s->mutex);
+		now = quicNow();
+		if (!queued || now >= deadline)
+		{
+			return;
+		}
+
+		until = ngtcp2_conn_get_expiry(qc->conn);
+		if (until > deadline)
+		{
+			until = deadline;
+		}
+
+		if (until > now)
+		{
+			microsnooze((unsigned int) ((until - now) /
+					NGTCP2_MICROSECONDS));
+		}
+
+		if (ngtcp2_conn_handle_expiry(qc->conn, quicNow()) != 0)
+		{
+			return;
+		}
+	}
+}
+
 static void *engineIo(void *parm)
 {
-	QuicSession *s = parm;
-	QuicConn    *qc;
-	QuicConn    *next;
+	QuicSession  *s = parm;
+	QuicConn     *qc;
+	QuicConn     *next;
+	ngtcp2_tstamp deadline;
 
 	while (QUIC_GET(s->running))
 	{
@@ -2395,16 +2466,18 @@ static void *engineIo(void *parm)
 
 	/*
 	 * Stopping: cleanly terminate each established session with a
-	 * SESS_TERM, flushed inline, then wake any waiters.
+	 * SESS_TERM, flushed inline (within half a second for them all),
+	 * then wake any waiters.
 	 */
 
+	deadline = quicNow() + 500 * NGTCP2_MILLISECONDS;
 	for (qc = firstConn(s); qc != NULL; qc = nextConn(s, qc))
 	{
 		if (!qc->failed && qc->sessState == QSS_ESTABLISHED &&
 				!qc->termSent)
 		{
 			oK(sendSessTerm(qc, QMSG_TERM_UNKNOWN, 0));
-			oK(writeConn(qc));
+			flushSessTerm(qc, deadline);
 			writeMemo("[i] quic: sending SESS_TERM.");
 		}
 	}

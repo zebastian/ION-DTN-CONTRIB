@@ -39,10 +39,10 @@ extern "C" {
  * its own.
  *
  * QUIC flow control bounds the window too, from the receiving end: a
- * node gives each of a peer's data streams as much credit as its own
- * octet bound, though never less than one largest bundle, and the
- * connection four times that.  A window past the default therefore
- * needs -W at both ends of the link.
+ * node gives each of a peer's data streams twice its own octet bound
+ * as credit, and the connection four times it, counting the bound as
+ * no less than one largest bundle.  A window past the default
+ * therefore needs -W at both ends of the link.
  */
 #define QUIC_TX_WINDOW	      64
 #define QUIC_TX_WINDOW_MAX    65536
