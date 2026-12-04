@@ -99,6 +99,7 @@ typedef struct QbclConn
 	int wrongNode;	/* close with QBCL_NO_ERROR: not the node dialled. */
 	int closeSent;	/* CONNECTION_CLOSE written. */
 	int sendBusy;	/* a sender thread holds it. */
+	int giveUp;	/* a sender gave it up: the I/O thread fails it. */
 
 	/*
 	 * Qubicle sends no node id on the wire, so the peer is named by
@@ -1497,7 +1498,9 @@ static int qbclEngineConnect(QbclSession *s, uvast nodeNbr, const char *host,
 	/*
 	 * Wait up to the idle timeout for the handshake, by the clock: the
 	 * I/O thread broadcasts on the condition on every pass of its
-	 * loop, so a budget counted in wake-ups would run out early.
+	 * loop, at least once a second, so a budget counted in wake-ups
+	 * would run out early, and the deadline is checked often enough
+	 * without a timed wait of our own.
 	 */
 
 	until = qbclNow() + (ngtcp2_tstamp) s->cfg.idleSec * NGTCP2_SECONDS;
@@ -1505,17 +1508,7 @@ static int qbclEngineConnect(QbclSession *s, uvast nodeNbr, const char *host,
 	while (!qc->failed && !qc->handshakeDone && !s->releasing &&
 			qbclNow() < until)
 	{
-		struct timespec tw;
-
-		clock_gettime(CLOCK_REALTIME, &tw);
-		tw.tv_nsec += 100 * 1000000L;
-		if (tw.tv_nsec >= 1000000000L)
-		{
-			tw.tv_sec += 1;
-			tw.tv_nsec -= 1000000000L;
-		}
-
-		pthread_cond_timedwait(&s->cond, &s->mutex, &tw);
+		pthread_cond_wait(&s->cond, &s->mutex);
 	}
 
 	ready = (qc->handshakeDone && !qc->failed);
@@ -1525,10 +1518,11 @@ static int qbclEngineConnect(QbclSession *s, uvast nodeNbr, const char *host,
 		/*
 		 * A handshake that timed out is given up, so that the I/O
 		 * thread reaps the connection rather than leave it to be
-		 * found, still handshaking, by the next bundle.
+		 * found, still handshaking, by the next bundle.  Only the
+		 * I/O thread sets failed, which it reads without the lock.
 		 */
 
-		qc->failed = 1;
+		qc->giveUp = 1;
 	}
 
 	qc->sendBusy = 0;
@@ -1577,6 +1571,13 @@ static void engineServiceConns(QbclSession *s)
 
 	for (qc = firstConn(s); qc != NULL; qc = nextConn(s, qc))
 	{
+		pthread_mutex_lock(&s->mutex);
+		if (qc->giveUp)
+		{
+			qc->failed = 1;
+		}
+
+		pthread_mutex_unlock(&s->mutex);
 		if (qc->failed)
 		{
 			closeFailedConn(qc);
@@ -1782,7 +1783,7 @@ static QbclConn *claimReadyConn(QbclSession *s, uvast nodeNbr, const char *host,
 	{
 		int isPeer;
 
-		if (qc->failed)
+		if (qc->failed || qc->giveUp)
 		{
 			continue;
 		}
@@ -1843,7 +1844,7 @@ static int doSend(QbclSession *s, QbclConn *qc, uvast len, QbclReadFn read,
 		 * octet it has not had acknowledged, from the ring.
 		 */
 
-		while (!qc->sendDone && !qc->failed &&
+		while (!qc->sendDone && !qc->failed && !qc->giveUp &&
 				!(qc->sendFilled < qc->sendLen &&
 						qc->sendFilled - qc->sendAcked <
 								(uint64_t) bufLen))
@@ -1851,7 +1852,7 @@ static int doSend(QbclSession *s, QbclConn *qc, uvast len, QbclReadFn read,
 			pthread_cond_wait(&s->cond, &s->mutex);
 		}
 
-		if (qc->sendDone || qc->failed)
+		if (qc->sendDone || qc->failed || qc->giveUp)
 		{
 			break;
 		}
@@ -1881,7 +1882,7 @@ static int doSend(QbclSession *s, QbclConn *qc, uvast len, QbclReadFn read,
 			 */
 
 			putErrmsg("qbcla: can't read the bundle.", NULL);
-			qc->failed = 1;
+			qc->giveUp = 1;
 			break;
 		}
 
@@ -1893,7 +1894,7 @@ static int doSend(QbclSession *s, QbclConn *qc, uvast len, QbclReadFn read,
 
 	qc->sendPending = 0;
 	qc->sendData = NULL;
-	failed = qc->failed;
+	failed = (qc->failed || qc->giveUp);
 	pthread_mutex_unlock(&s->mutex);
 	wakeIo(s);
 	return failed ? -1 : 0;
