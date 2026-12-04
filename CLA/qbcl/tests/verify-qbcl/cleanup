@@ -4,6 +4,6 @@
 pkill -9 -f "qbcla -c" 2>/dev/null
 ionstop >/dev/null 2>&1
 killm f >/dev/null 2>&1
-rm -f ion.log testfile* sendfile server.pem server.key
+rm -f ion.log testfile* sendfile
 rm -f config/verify_runtime.bprc config/verify_runtime.ipnrc
 exit 0
