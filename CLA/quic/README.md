@@ -94,6 +94,9 @@ whether `quiccla` accepted it or opened it.
   pacing: BBR sets a rate of its own; CUBIC and Reno set none, so it is the
   window per round trip times 1.25), at most one send quantum (64 KiB for
   CUBIC) at a time, rather than a congestion window's worth in one burst.
+  Not before the first RTT sample, though: until then ngtcp2 before 0.14
+  would pace on its 333 ms initial RTT and hold the handshake back (see
+  "Latency").
 - **Unreliable service (`quiccla -u`):** bundles are segmented and sent as QUIC
   DATAGRAM frames (RFC 9221), without acknowledgement; a lost segment leaves
   the transfer incomplete (dropped), as befits a best-effort service.
@@ -497,12 +500,12 @@ bench/bench-quic-impaired    throughput over a delayed, lossy link, per
 - `tests/latency-quic` — a guard on how long a bundle takes. It pings
   `bpecho` across the loopback and fails when the median round trip passes
   its limit: 10 ms on a warm session (p90 25 ms), 15 ms beside a 50 Mbit/s
-  bulk stream, 50 + 10 ms over a link netem delays 25 ms each way, and 45 ms
+  bulk stream, 50 + 10 ms over a link netem delays 25 ms each way, and 15 ms
   on a session the ping has to open (`quiccla` restarted before each). The
-  first three are about ten times what an idle desktop measures (see
-  "Latency" below), headroom for slower or busier machines; the last leaves
-  less over its 23 ms, which looks like a timer rather than work, so that a
-  second such wait fails it. `LATENCY_SCALE` multiplies every limit; a
+  limits are about ten times what an idle desktop measures (six times on a
+  new session; see "Latency" below), headroom for slower or busier
+  machines that still fails the 22 ms a new session once waited for
+  ngtcp2's pacer. `LATENCY_SCALE` multiplies every limit; a
   phase over its limit is measured again before it fails; under `vgcheck`
   it measures without applying limits. It runs itself in private
   namespaces, so it can neither stop nor be stopped by another node on the
@@ -532,14 +535,14 @@ beside a `bpdriver` bulk stream, at standard and expedited priority; and a
 link netem delays. It runs itself in private namespaces, so it cannot meet
 another ION node on the host, and netem needs no root there.
 
-A 24-thread x86-64 desktop, 100 pings a row (10 on a new session), round
+A 24-thread x86-64 desktop, 100 pings a row (20 on a new session), round
 trip p50 / p99 in ms:
 
 | scenario | quic | TCPCLv3 (`tcpcli`) |
 |----------|-----:|-------------------:|
 | idle, 64 B | 0.71 / 1.01 | 82.0 / 83.3 |
 | idle, 8 KiB | 0.73 / 0.98 | 81.9 / 83.2 |
-| new session | 23.4 / 24.6 | - |
+| new session | 2.52 / 4.32 | - |
 | beside 100 Mbit/s of 64 KiB bundles | 0.68 / 1.06 | 3.16 / 5.98 |
 | beside ~383 Mbit/s, standard | 0.84 / 1.21 | 1.37 / 2.07 |
 | beside ~383 Mbit/s, expedited | 0.78 / 1.19 | 1.51 / 2.13 |
@@ -559,12 +562,16 @@ Reading it:
   0.8 ms, so the CL adds no round trips of its own. With 1% loss a ping
   whose packet is dropped waits for QUIC's loss recovery, about 75 ms here,
   where TCP took tcpcli 300 ms or more.
-- Opening a session costs the first bundle about 22 ms, against about 3 ms
-  for TCPCLv4 over TLS (`CLA/tcpv4/README.md`, "Latency"). That is more
-  than the QUIC and TLS 1.3 handshake and `SESS_INIT` take in work on a
-  loopback, and so close to ngtcp2's 25 ms maximum ACK delay that a delayed
-  acknowledgement on the set-up path is the first suspect; it is not
-  diagnosed yet.
+- Opening a session costs the first bundle about 2 ms more, the QUIC and TLS
+  1.3 handshake and `SESS_INIT`, as TCPCLv4 over TLS pays about 3 ms
+  (`CLA/tcpv4/README.md`, "Latency"). It used to cost 22 ms: ngtcp2 before
+  0.14 (0.12.1 here) paces at the congestion window per smoothed RTT, which
+  before the first RTT sample is the 333 ms initial RTT, so the client's
+  1200-octet Initial held its next packet, the Finished with `SESS_INIT`
+  behind it, until some 27 ms after it, and the server's next flight
+  likewise. Built against such an ngtcp2, `quiccla` lets it pace only once
+  it has a sample; 0.14 and later pace at the window per millisecond until
+  then.
 - `tcpcli` loses 40 ms on every crossing of an idle link to Nagle and the
   delayed ACK (see `CLA/tcpv4/README.md`, "Latency").
 

@@ -2736,6 +2736,32 @@ session.");
 	return 0;
 }
 
+/*
+ * Have ngtcp2 pace the packets a pass sent at ts: until the instant it
+ * sets from them, it writes no more than ACKs.  ngtcp2 before 0.14 sets
+ * it at the congestion window per smoothed RTT, and before the first
+ * RTT sample that is the 333 ms initial RTT: a 1200-octet Initial held
+ * the next packet back until some 27 ms after it, the client's Finished
+ * and SESS_INIT among them, so every new session waited some 22 ms on
+ * the loopback.  ngtcp2 0.14 and later pace at the window per
+ * millisecond until they have a sample.  Here, until then, the instant
+ * is set from a time long past, so the handshake is not held back.
+ */
+
+static void pacePass(QuicConn *qc, ngtcp2_tstamp ts)
+{
+#if NGTCP2_VERSION_NUM < 0x000e00
+	ngtcp2_conn_stat cstat;
+
+	ngtcp2_conn_get_conn_stat(qc->conn, &cstat);
+	if (cstat.first_rtt_sample_ts == UINT64_MAX)
+	{
+		ts = 0;
+	}
+#endif
+	ngtcp2_conn_update_pkt_tx_time(qc->conn, ts);
+}
+
 /* Drain all packets ngtcp2 wants to send for this connection. */
 
 static int writeConn(QuicConn *qc)
@@ -2939,7 +2965,7 @@ static int writeConn(QuicConn *qc)
 	 * one burst.
 	 */
 
-	ngtcp2_conn_update_pkt_tx_time(qc->conn, ts);
+	pacePass(qc, ts);
 	if (rc < 0)
 	{
 		connFail(qc);
@@ -3040,7 +3066,7 @@ static int writeDatagrams(QuicConn *qc)
 		}
 	}
 
-	ngtcp2_conn_update_pkt_tx_time(qc->conn, ts); /* As in writeConn. */
+	pacePass(qc, ts); /* As in writeConn. */
 	return 0;
 }
 

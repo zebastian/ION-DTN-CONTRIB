@@ -34,15 +34,13 @@
 #   warm       10 ms         0.7 ms     (p90: limit 25 ms, 0.9 ms)
 #   loaded     15 ms         0.7 ms     (beside 100 Mbit/s)
 #   delayed    50 + 10 ms    50 + 0.8 ms
-#   cold       45 ms         23.4 ms
+#   cold       15 ms         2.5 ms
 #
 # The headroom is for slower machines and for busy ones, as in
 # CLA/tcpv4/tests/latency-tcpv4; the limits still sit well below the
 # failures they are there to catch - one extra round trip on the delayed
-# link costs 50 ms.  A new session costs about 22 ms more than a warm one,
-# which looks like a timer (ngtcp2's 25 ms maximum ACK delay is the first
-# suspect) rather than work, so its limit leaves less headroom than the
-# others: a second such wait, about 48 ms in all, fails it.  LATENCY_SCALE
+# link costs 50 ms, and on a new session ngtcp2 0.12's pacer once held the
+# handshake back for 22 ms (see README.md, "Latency").  LATENCY_SCALE
 # multiplies every limit, for a machine slower still.  A phase over its
 # limit is measured once more before it fails, so that one burst of load
 # elsewhere does not fail the test.
@@ -407,7 +405,7 @@ if start_node; then
             "private network namespace."
     fi
 
-    guard "on a new session" 45 - measure_cold
+    guard "on a new session" 15 - measure_cold
 fi
 
 echo "Cleaning up..."
