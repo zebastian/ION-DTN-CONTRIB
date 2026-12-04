@@ -25,6 +25,7 @@
 #include <pthread.h>
 #include <stdint.h>
 #include <sys/uio.h>
+#include <time.h>
 #include "platform.h"
 #include "sdrxn.h"
 #include "tcpv4cla.h"
@@ -99,6 +100,63 @@ extern "C" {
 #define TCPV4_SET(field, v)	__atomic_store_n(&(field), (v), __ATOMIC_RELAXED)
 #define TCPV4_BUMP(field) \
 	((void) __atomic_fetch_add(&(field), 1, __ATOMIC_RELAXED))
+#define TCPV4_ADD(field, n) \
+	((void) __atomic_fetch_add(&(field), (n), __ATOMIC_RELAXED))
+
+/*
+ * What a session carries, counted as it happens.  Each tally is a
+ * count and a byte total, kept for the whole of the session's life and
+ * only ever added to.  Senders, the session's transmit, receiver and
+ * delivery threads and the clock thread all add to them, under
+ * different locks or none, so they are updated atomically for the
+ * same reason as the second counters above (TCPV4_ADD, TCPV4_GET).
+ */
+#define TCPV4_CTR_TX_QUEUED    0  /* Bundles taken for transmission. */
+#define TCPV4_CTR_TX_SENT      1  /* Acknowledged whole, or "Completed". */
+#define TCPV4_CTR_TX_FAILED    2  /* Refused by the peer, or not written. */
+#define TCPV4_CTR_TX_UNSENT    3  /* Still queued as the session ended. */
+#define TCPV4_CTR_RX_DELIVERED 4  /* Handed to BP. */
+#define TCPV4_CTR_RX_REFUSED   5  /* Refused here; bytes taken before. */
+#define TCPV4_CTR_RX_CANCELLED 6  /* Cut short by the end of the session. */
+#define TCPV4_CTR_SEG_TX       7  /* XFER_SEGMENTs; bytes of payload. */
+#define TCPV4_CTR_SEG_RX       8
+#define TCPV4_CTR_WIRE_TX      9  /* Writes; octets before TLS. */
+#define TCPV4_CTR_WIRE_RX      10 /* Reads; octets after TLS. */
+#define TCPV4_CTR_KEEPALIVE_TX 11
+#define TCPV4_CTR_KEEPALIVE_RX 12
+#define TCPV4_CTR_REJECT_TX    13 /* MSG_REJECT. */
+#define TCPV4_CTR_REJECT_RX    14
+#define TCPV4_CTR_TALLIES      15
+
+/*
+ * XFER_REFUSE reason codes counted one by one, RFC 9174 5.2.4: Unknown
+ * through Session Terminating.  A code past those counts as Unknown.
+ */
+#define TCPV4_CTR_REASONS      7
+
+typedef struct
+{
+	uvast count;
+	uvast bytes;
+} Tcpv4Tally;
+
+typedef struct
+{
+	Tcpv4Tally tally[TCPV4_CTR_TALLIES];
+	uvast	   refusedByPeer[TCPV4_CTR_REASONS]; /* XFER_REFUSE received. */
+	uvast	   refusedByUs[TCPV4_CTR_REASONS];   /* XFER_REFUSE sent. */
+
+	/*
+	 * Time spent stalled, which says where a slow session's
+	 * bottleneck is: a sender waiting for room in the transmission
+	 * window is held up by the peer or the network, the receiver
+	 * waiting on the delivery thread is held up by BP.
+	 */
+	uvast txWaits;
+	uvast txWaitUsec;
+	uvast dlvWaits;
+	uvast dlvWaitUsec;
+} Tcpv4Counters;
 
 /*
  * TCPCL session states (the subset the engine acts on; RFC 9174 3.3
@@ -149,6 +207,8 @@ typedef struct Tcpv4Conn
 	int		  receiverDone;
 	int		  hasReceiver;
 	int		  cleanClose; /* Session ended by SESS_TERM exchange. */
+	int		  established;	   /* Set by the receiver thread. */
+	time_t		  started;	   /* When the connection was made. */
 	pthread_t	  receiver;
 
 	char peerName[TCPV4_MAX_HOST_LEN]; /* Duct name / peer address. */
@@ -275,6 +335,8 @@ typedef struct Tcpv4Conn
 	int secSinceData; /* Since any non-KEEPALIVE message either way. */
 	int secNegotiating;
 	int termSent;
+
+	Tcpv4Counters ctr; /* TCPV4_ADD/GET; see Tcpv4Counters. */
 } Tcpv4Conn;
 
 /*
@@ -482,6 +544,21 @@ void tcpv4DialOutcome(Tcpv4Conn *conn, int established);
  * (RFC 9174 6.1) rather than a bare close.
  */
 int tcpv4ConnIsBusy(Tcpv4Conn *conn);
+
+/* Add count and bytes to one of a session's tallies, TCPV4_CTR_*. */
+void tcpv4Count(Tcpv4Conn *conn, int tally, uvast count, uvast bytes);
+
+/*
+ * Count one XFER_REFUSE by its reason code: one the peer sent us when
+ * byPeer is non-zero, one we sent it otherwise.
+ */
+void tcpv4CountRefusal(Tcpv4Conn *conn, int byPeer, uint8_t reason);
+
+/*
+ * Count one wait, begun at the CLOCK_MONOTONIC time since, in a
+ * session's wait count and its total of microseconds.
+ */
+void tcpv4CountWait(const struct timespec *since, uvast *waits, uvast *usec);
 
 #ifdef __cplusplus
 }

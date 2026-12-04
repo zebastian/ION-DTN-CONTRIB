@@ -543,7 +543,10 @@ limit while BP was congested.
   mid-flight is abandoned rather than left holding what it had acquired,
   which the session after it proves; and a session whose acquisition
   windows cannot be had is turned down with "Resource Exhaustion" as it is
-  negotiated, while the daemon carries on (§6.1).
+  negotiated, while the daemon carries on (§6.1). Phases 2 and 8 to 10 also
+  check what the sessions count as they end: a transfer refused as "Not
+  Acceptable" counts as failed and one refused as "Completed" as sent, the
+  node's own refusals as refused, and a transfer cut short as cancelled.
 - `tests/bigbundle-tcpv4` — reception in bounded memory: a 4 MB bundle
   through a 64 KiB acquisition window (sixty-four windows, one acquisition)
   arrives byte for byte; a bundle past the peer's Transfer MRU never goes on
@@ -556,8 +559,9 @@ limit while BP was congested.
   50 streamed bundles, an idle period survived on KEEPALIVEs, and a graceful
   `SESS_TERM` on shutdown.
 - `tests/loopback-tcpv4-notls` — `-T none`: Enable TLS negotiated to false,
-  bundle transfer, idle session termination (`-t 8`), and re-establishment of
-  the session afterwards.
+  bundle transfer, idle session termination (`-t 8`), the counts the ended
+  sessions log (every bundle sent and delivered, none lost), and
+  re-establishment of the session afterwards.
 - `tests/latency-tcpv4` — a guard on how long a bundle takes, in plaintext
   and over TLS. It pings `bpecho` across the loopback and fails when the
   median round trip passes its limit: 10 ms on a warm session (p90 25 ms),
@@ -897,6 +901,8 @@ wording is deliberately stable:
 | Memo | Means |
 |------|-------|
 | `session established with '...'` | with the peer's node ID, whether TLS and the NODE-ID authenticated, and whether the session is `bidirectional` or `inbound only` |
+| `session ended with: ...` | the peer, its node ID and how long the session lasted; only the peer for a session that was never established |
+| `session out: ...; in: ...` | follows that line with what the session carried, bytes being bundle lengths. `out`: bundles sent, failed (refused, or not written) and left unsent at the end, and how long senders stalled waiting for window room - the peer or the network holding them up. `in`: bundles delivered to BP, refused and cancelled, and how long reception stalled waiting for BP to take what had arrived. Split into an `out` and an `in` line when counts that large would push it past the 256 octets some ION releases write of a line |
 | `got MSG_REJECT from '...'` | the peer rejected a message of ours, with the reason and the message type |
 | `ending a session whose transfers were rejected by` | that rejection named the transfer machinery, so the session is being ended (§5.1.2) |
 | `transfer refused by '...'` | with the reason, and whether the bundle counts as sent (`already completed`) or goes back to BP |

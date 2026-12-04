@@ -22,6 +22,7 @@
 #include <pthread.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <time.h>
 #include "ion.h"
 #include "tcpv4msg.h"
 #include "tcpv4sessint.h"
@@ -58,7 +59,9 @@ int tcpv4RxAllocWindows(Tcpv4Conn *conn)
 
 static int rxAwaitDelivery(Tcpv4Conn *conn)
 {
-	int bad;
+	struct timespec waitStart;
+	int		waited = 0;
+	int		bad;
 
 	/*
 	 * Only the last window of a transfer makes the delivery
@@ -72,11 +75,23 @@ static int rxAwaitDelivery(Tcpv4Conn *conn)
 	while (conn->dlvPending && conn->dlvLast && !conn->dlvStopped &&
 			!conn->dlvFailed)
 	{
+		if (!waited)
+		{
+			clock_gettime(CLOCK_MONOTONIC, &waitStart);
+			waited = 1;
+		}
+
 		pthread_cond_wait(&conn->dlvCond, &conn->dlvMutex);
 	}
 
 	bad = conn->dlvStopped || conn->dlvFailed;
 	pthread_mutex_unlock(&conn->dlvMutex);
+	if (waited)
+	{
+		tcpv4CountWait(&waitStart, &conn->ctr.dlvWaits,
+				&conn->ctr.dlvWaitUsec);
+	}
+
 	return bad ? -1 : 0;
 }
 
@@ -90,6 +105,8 @@ static int rxSendAck(Tcpv4Conn *conn, uint8_t flags, uint64_t transferId,
 
 static int rxSendRefuse(Tcpv4Conn *conn, uint8_t reason, uint64_t transferId)
 {
+	tcpv4Count(conn, TCPV4_CTR_RX_REFUSED, 1, (uvast) conn->rxLen);
+	tcpv4CountRefusal(conn, 0, reason);
 	return rxAwaitDelivery(conn) < 0 ?
 			-1 :
 			tcpv4SendXferRefuse(conn, reason, transferId);
@@ -109,12 +126,31 @@ static int rxSendRefuse(Tcpv4Conn *conn, uint8_t reason, uint64_t transferId)
 static int handOverWindow(Tcpv4Conn *conn, uint64_t transferId, uint8_t flags,
 		int last, int cancel)
 {
-	unsigned char *buf;
+	unsigned char  *buf;
+	struct timespec waitStart;
+	int		waited = 0;
+
+	/*
+	 * Waiting here is BP's backpressure reaching the peer: the
+	 * delivery thread is still acquiring the last window.
+	 */
 
 	pthread_mutex_lock(&conn->dlvMutex);
 	while (conn->dlvPending && !conn->dlvStopped && !conn->dlvFailed)
 	{
+		if (!waited)
+		{
+			clock_gettime(CLOCK_MONOTONIC, &waitStart);
+			waited = 1;
+		}
+
 		pthread_cond_wait(&conn->dlvCond, &conn->dlvMutex);
+	}
+
+	if (waited)
+	{
+		tcpv4CountWait(&waitStart, &conn->ctr.dlvWaits,
+				&conn->ctr.dlvWaitUsec);
 	}
 
 	if (conn->dlvStopped || conn->dlvFailed)
@@ -319,6 +355,8 @@ static int handleXferSegment(Tcpv4Conn *conn)
 	{
 		return -1;
 	}
+
+	tcpv4Count(conn, TCPV4_CTR_SEG_RX, 1, (uvast) seg.dataLength);
 
 	/*
 	 * RFC 9174 4.6: the peer must honour the Segment MRU we
@@ -660,6 +698,8 @@ static int handleXferRefuse(Tcpv4Conn *conn)
 		return -1;
 	}
 
+	tcpv4CountRefusal(conn, 1, refuse.reason);
+
 	pthread_mutex_lock(&conn->txMutex);
 	for (x = conn->txWindow; x != NULL; x = x->next)
 	{
@@ -789,6 +829,9 @@ void *tcpv4DeliveryThread(void *parm)
 				conn->dlvAcquiring = 0;
 				if (!failed)
 				{
+					tcpv4Count(conn, TCPV4_CTR_RX_DELIVERED,
+							1,
+							(uvast) conn->dlvAckLen);
 					failed = (tcpv4SendXferAck(conn,
 								  conn->dlvFlags,
 								  conn->dlvId,
@@ -825,6 +868,8 @@ void *tcpv4DeliveryThread(void *parm)
 	{
 		e->rx.cancel(conn->rx);
 		conn->dlvAcquiring = 0;
+		tcpv4Count(conn, TCPV4_CTR_RX_CANCELLED, 1,
+				(uvast) conn->dlvAckLen);
 	}
 
 	writeErrmsgMemos();
@@ -999,6 +1044,7 @@ int tcpv4MessageLoop(Tcpv4Conn *conn)
 			break;
 
 		case TMSG_KEEPALIVE:
+			tcpv4Count(conn, TCPV4_CTR_KEEPALIVE_RX, 1, 0);
 			break;
 
 		case TMSG_MSG_REJECT:

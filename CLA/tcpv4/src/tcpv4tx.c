@@ -115,6 +115,10 @@ Tcpv4Xfer *tcpv4TxFinished(Tcpv4Conn *conn, Tcpv4Xfer *x)
 	conn->txBytes -= x->length;
 	TCPV4_SET(conn->txActive, conn->txCount != 0);
 	pthread_cond_broadcast(&conn->txCond);
+	tcpv4Count(conn,
+			TCPV4_XFER_SUCCEEDED(x) ? TCPV4_CTR_TX_SENT :
+						  TCPV4_CTR_TX_FAILED,
+			1, (uvast) x->length);
 	return x;
 }
 
@@ -180,6 +184,10 @@ void tcpv4TxDrain(Tcpv4Conn *conn)
 		 * sent even though the session did not outlive it.
 		 */
 
+		tcpv4Count(conn,
+				TCPV4_XFER_SUCCEEDED(x) ? TCPV4_CTR_TX_SENT :
+							  TCPV4_CTR_TX_UNSENT,
+				1, (uvast) x->length);
 		e->tx.done(e->tx.user, x->bundle, TCPV4_XFER_SUCCEEDED(x));
 		MRELEASE(x);
 	}
@@ -202,6 +210,7 @@ static int sendSegments(Tcpv4Conn *conn, Tcpv4Xfer *x, const char *data,
 	int	     used = 0;
 	int	     segs = 0;
 	int	     consumed = 0;
+	int	     payload = 0; /* Of the segments in iov. */
 
 	while (consumed < len)
 	{
@@ -261,6 +270,7 @@ static int sendSegments(Tcpv4Conn *conn, Tcpv4Xfer *x, const char *data,
 		used++;
 		segs++;
 		consumed += chunk;
+		payload += chunk;
 
 		if (segs == TCPV4_TX_SEGS_PER_WRITE || consumed == len)
 		{
@@ -281,8 +291,11 @@ static int sendSegments(Tcpv4Conn *conn, Tcpv4Xfer *x, const char *data,
 			}
 
 			TCPV4_SET(conn->secSinceTx, 0);
+			tcpv4Count(conn, TCPV4_CTR_SEG_TX, (uvast) segs,
+					(uvast) payload);
 			segs = 0;
 			used = 0;
+			payload = 0;
 		}
 	}
 
@@ -564,6 +577,8 @@ static int queueXfer(Tcpv4Conn *conn, Object bundle, vast length)
 	vast		windowBytes = conn->owner->cfg.txWindowBytes;
 	Tcpv4Xfer      *x;
 	struct timespec deadline;
+	struct timespec waitStart;
+	int		waited = 0;
 	int		result = 0;
 
 	if ((uint64_t) length > conn->transferMtu)
@@ -600,6 +615,12 @@ static int queueXfer(Tcpv4Conn *conn, Object bundle, vast length)
 							conn->txBytes + length >
 									windowBytes)))
 	{
+		if (!waited)
+		{
+			clock_gettime(CLOCK_MONOTONIC, &waitStart);
+			waited = 1;
+		}
+
 		if (pthread_cond_timedwait(&conn->txCond, &conn->txMutex,
 				    &deadline) == ETIMEDOUT)
 		{
@@ -609,6 +630,12 @@ static int queueXfer(Tcpv4Conn *conn, Object bundle, vast length)
 			result = -1;
 			break;
 		}
+	}
+
+	if (waited)
+	{
+		tcpv4CountWait(&waitStart, &conn->ctr.txWaits,
+				&conn->ctr.txWaitUsec);
 	}
 
 	if (result == 0 && conn->txStopped)
@@ -624,6 +651,7 @@ static int queueXfer(Tcpv4Conn *conn, Object bundle, vast length)
 		TCPV4_SET(conn->txActive, 1);
 		TCPV4_SET(conn->secSinceData, 0);
 		pthread_cond_broadcast(&conn->txCond);
+		tcpv4Count(conn, TCPV4_CTR_TX_QUEUED, 1, (uvast) length);
 	}
 
 	pthread_mutex_unlock(&conn->txMutex);

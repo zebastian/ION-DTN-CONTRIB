@@ -43,6 +43,123 @@
 #include "tcpv4sessint.h"
 #include "tcpv4tls.h"
 
+/* Session counters */
+
+void tcpv4Count(Tcpv4Conn *conn, int tally, uvast count, uvast bytes)
+{
+	TCPV4_ADD(conn->ctr.tally[tally].count, count);
+	TCPV4_ADD(conn->ctr.tally[tally].bytes, bytes);
+}
+
+void tcpv4CountRefusal(Tcpv4Conn *conn, int byPeer, uint8_t reason)
+{
+	uvast *reasons = byPeer ? conn->ctr.refusedByPeer : conn->ctr.refusedByUs;
+
+	if (reason >= TCPV4_CTR_REASONS)
+	{
+		reason = 0; /* RFC 9174 5.2.4: treat as Unknown. */
+	}
+
+	TCPV4_BUMP(reasons[reason]);
+}
+
+void tcpv4CountWait(const struct timespec *since, uvast *waits, uvast *usec)
+{
+	struct timespec now;
+	vast		elapsed;
+
+	clock_gettime(CLOCK_MONOTONIC, &now);
+	elapsed = (vast) (now.tv_sec - since->tv_sec) * 1000000 +
+			(now.tv_nsec - since->tv_nsec) / 1000;
+	TCPV4_BUMP(*waits);
+	if (elapsed > 0)
+	{
+		TCPV4_ADD(*usec, (uvast) elapsed);
+	}
+}
+
+static uvast tallyCount(Tcpv4Conn *conn, int tally)
+{
+	return TCPV4_GET(conn->ctr.tally[tally].count);
+}
+
+static uvast tallyBytes(Tcpv4Conn *conn, int tally)
+{
+	return TCPV4_GET(conn->ctr.tally[tally].bytes);
+}
+
+/*
+ * Some ION releases build each log line, timestamp included, in 256
+ * octets and drop a longer one whole rather than cut it; this much of
+ * the line is left for the text.
+ */
+#define TCPV4_MEMO_MAX 232
+
+/*
+ * Say what a session carried as it ends, so that the log answers "what
+ * went over that session, and was it held up" without a tool.  Called
+ * once every bundle it held has been reported, so that the bundles
+ * left unsent are among the counts.  Bytes are bundle lengths; stalled
+ * is time spent waiting for room in the transmission window (out) and
+ * for BP to take what arrived (in).
+ */
+
+static void noteSessionEnd(Tcpv4Conn *conn)
+{
+	char out[192];
+	char in[192];
+	char txt[TCPV4_MEMO_MAX * 2];
+
+	if (!conn->established)
+	{
+		writeMemoNote("[i] tcpv4cla session ended with", conn->peerName);
+		return;
+	}
+
+	isprintf(txt, sizeof(txt),
+			"[i] tcpv4cla session ended with: %.64s (%.64s) after"
+			" %ld s.",
+			conn->peerName, conn->peerNodeId,
+			(long) (time(NULL) - conn->started));
+	writeMemo(txt);
+
+	isprintf(out, sizeof(out),
+			"out: " UVAST_FIELDSPEC " sent (" UVAST_FIELDSPEC
+			" bytes), " UVAST_FIELDSPEC " failed, " UVAST_FIELDSPEC
+			" unsent, " UVAST_FIELDSPEC " ms stalled",
+			tallyCount(conn, TCPV4_CTR_TX_SENT),
+			tallyBytes(conn, TCPV4_CTR_TX_SENT),
+			tallyCount(conn, TCPV4_CTR_TX_FAILED),
+			tallyCount(conn, TCPV4_CTR_TX_UNSENT),
+			TCPV4_GET(conn->ctr.txWaitUsec) / 1000);
+	isprintf(in, sizeof(in),
+			"in: " UVAST_FIELDSPEC " delivered (" UVAST_FIELDSPEC
+			" bytes), " UVAST_FIELDSPEC " refused, " UVAST_FIELDSPEC
+			" cancelled, " UVAST_FIELDSPEC " ms stalled",
+			tallyCount(conn, TCPV4_CTR_RX_DELIVERED),
+			tallyBytes(conn, TCPV4_CTR_RX_DELIVERED),
+			tallyCount(conn, TCPV4_CTR_RX_REFUSED),
+			tallyCount(conn, TCPV4_CTR_RX_CANCELLED),
+			TCPV4_GET(conn->ctr.dlvWaitUsec) / 1000);
+
+	/*
+	 * Both directions on one line, unless counts that large would
+	 * make ION drop it.
+	 */
+
+	isprintf(txt, sizeof(txt), "[i] tcpv4cla session %s; %s.", out, in);
+	if (strlen(txt) <= TCPV4_MEMO_MAX)
+	{
+		writeMemo(txt);
+		return;
+	}
+
+	isprintf(txt, sizeof(txt), "[i] tcpv4cla session %s.", out);
+	writeMemo(txt);
+	isprintf(txt, sizeof(txt), "[i] tcpv4cla session %s.", in);
+	writeMemo(txt);
+}
+
 /* Session lifecycle */
 
 static void freeConn(Tcpv4Conn *conn)
@@ -55,6 +172,10 @@ static void freeConn(Tcpv4Conn *conn)
 	 */
 
 	tcpv4TxDrain(conn);
+	if (conn->hasReceiver)
+	{
+		noteSessionEnd(conn);
+	}
 
 	if (conn->tls != NULL)
 	{
@@ -160,6 +281,8 @@ static void *receiverThread(void *parm)
 	Tcpv4Engine *e = conn->owner;
 	int	     established = (tcpv4Establish(conn) == 0);
 
+	conn->established = established;
+
 	/*
 	 * RFC 9174 4.1: the reconnection backoff advances on anything
 	 * that kept a session from being established, and resets only
@@ -245,11 +368,12 @@ static void *receiverThread(void *parm)
 	/*
 	 * The TLS session is torn down in freeConn, once this thread
 	 * has been joined: until then another thread may still be
-	 * writing a SESS_TERM through it.
+	 * writing a SESS_TERM through it.  That is also where the end
+	 * of the session is logged, once the bundles it still held
+	 * have been reported and counted.
 	 */
 
 	tcpv4ConnFail(conn);
-	writeMemoNote("[i] tcpv4cla session ended with", conn->peerName);
 
 	pthread_mutex_lock(&e->mutex);
 	conn->receiverDone = 1;
@@ -284,6 +408,7 @@ static Tcpv4Conn *startConn(Tcpv4Engine *e, int sock, int activeRole,
 	conn->activeRole = activeRole;
 	conn->state = TCS_NEGOTIATING;
 	conn->busy = busy;
+	conn->started = time(NULL);
 	conn->segmentMtu = TCPV4_DEFAULT_SEGMENT_MRU;
 
 	/*
