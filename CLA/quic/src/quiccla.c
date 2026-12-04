@@ -365,31 +365,40 @@ static void pauseSender(QuicNeighbor *nb, int seconds)
 /*
  * Drain one quic outduct, transmitting each bundle over the session to
  * the neighbour (opening one on demand, or reusing an accepted one).
- * The engine takes a copy of the bundle and does not wait for the peer
- * to acknowledge it, so this thread goes straight back to the outduct
+ * The engine reads the bundle into its transmission ring as room there
+ * allows, so a bundle may be larger than the ring, and does not wait
+ * for the peer to acknowledge it: this thread goes back to the outduct
  * and several bundles are in flight at once; xmitDone reports each.
  */
+
+/* Reads the next len octets of the bundle being sent (QuicReadFn). */
+
+static int readZco(void *ctx, unsigned char *buf, int len)
+{
+	Sdr sdr = getIonsdr();
+	int n;
+
+	CHKERR(sdr_begin_xn(sdr));
+	n = zco_transmit(sdr, ctx, len, (char *) buf);
+	if (sdr_end_xn(sdr) < 0 || n != len)
+	{
+		putErrmsg("Can't issue from ZCO.", NULL);
+		return -1;
+	}
+
+	return 0;
+}
 
 static void *senderThread(void *parm)
 {
 	QuicNeighbor   *nb = parm;
 	Sdr		sdr = getIonsdr();
-	unsigned char  *buffer;
 	Object		bundleZco;
 	BpAncillaryData ancillaryData;
 	unsigned int	bundleLength;
 	ZcoReader	reader;
-	int		bytesToSend;
 	int		refusals = 0;
 	uvast		nodeNbr = nb->nodeNbr;
-
-	buffer = MTAKE(QUICCLA_BUFSZ);
-	if (buffer == NULL)
-	{
-		putErrmsg("No memory for QUIC buffer in quiccla.", NULL);
-		ionKillMainThread("quiccla");
-		return NULL;
-	}
 
 	/*
 	 * Adopt the outduct: mark it serviced by this thread and make
@@ -422,29 +431,8 @@ static void *senderThread(void *parm)
 		bundleLength = zco_length(sdr, bundleZco);
 		sdr_exit_xn(sdr);
 
-		if (bundleLength > QUICCLA_BUFSZ)
-		{
-			putErrmsg("Bundle too big for QUIC CLA buffer.",
-					itoa(bundleLength));
-			if (bpHandleXmitFailure(bundleZco) < 0)
-			{
-				break;
-			}
-
-			continue;
-		}
-
 		zco_start_transmitting(bundleZco, &reader);
 		zco_track_file_offset(&reader);
-		CHKNULL(sdr_begin_xn(sdr));
-		bytesToSend = zco_transmit(sdr, &reader, QUICCLA_BUFSZ,
-				(char *) buffer);
-		if (sdr_end_xn(sdr) < 0 || bytesToSend < 0)
-		{
-			putErrmsg("Can't issue from ZCO.", NULL);
-			break;
-		}
-
 		/*
 		 * An outduct that no plan cites names no node; each
 		 * bundle's proximate node does.  A bundle without one
@@ -466,7 +454,8 @@ static void *senderThread(void *parm)
 
 		if (nodeNbr == 0 ||
 				quicEngineSendTo(Engine, nodeNbr, nb->host,
-						nb->port, buffer, bytesToSend,
+						nb->port, (int) bundleLength,
+						readZco, &reader,
 						ancillaryData.ordinal,
 						bundleZco) < 0)
 		{
@@ -508,7 +497,6 @@ static void *senderThread(void *parm)
 	}
 
 	nb->vduct->hasThread = 0;
-	MRELEASE(buffer);
 	return NULL;
 }
 

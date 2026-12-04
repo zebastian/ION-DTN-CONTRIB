@@ -96,20 +96,16 @@ typedef struct
 
 /*
  * One transfer in a session's transmission window, from the moment a
- * sender queues it until its outcome is reported.  ngtcp2 retransmits
- * from the frame, so the frame is held until QUIC has acknowledged all
- * of its octets; the slot itself is held until the peer's XFER_ACK, or
- * the session's end, settles the bundle.
+ * sender starts framing it into the ring until its outcome is reported:
+ * the peer's XFER_ACK, or the session's end, settles the bundle.
  */
 typedef struct
 {
-	Object	       bundle;	  /* handed back to the done callback. */
-	uint64_t       txid;	  /* its Transfer ID. */
-	unsigned char *frame;	  /* NULL once QUIC has acked all of it. */
-	int	       frameLen;  /* octets of XFER_SEGMENTs in frame. */
-	int	       frameCap;  /* octets of frame charged to the window. */
-	uint64_t       streamEnd; /* data-stream offset just past frame. */
-	int	       refused;	  /* the peer sent XFER_REFUSE for it. */
+	Object	 bundle;    /* handed back to the done callback. */
+	uint64_t txid;	    /* its Transfer ID. */
+	uint64_t streamEnd; /* data-stream offset just past it... */
+	int	 complete;  /* ...once all of it is in the ring. */
+	int	 refused;   /* the peer sent XFER_REFUSE for it. */
 } QuicTxSlot;
 
 /* What a session carried, logged as it ends. */
@@ -198,14 +194,20 @@ typedef struct QuicConn
 	/*
 	 * The transmission window: a ring of slots, each a bundle
 	 * framed as one or more XFER_SEGMENTs, numbered by sequence.
-	 * txHead is the oldest slot, txWrite the one the I/O thread is
-	 * handing to ngtcp2 (txWriteOff octets of it so far), txTail
-	 * the one the next bundle takes; txFreed is the oldest whose
-	 * frame QUIC may still need.  A sender appends at txTail and
-	 * only the I/O thread advances the others, all under the
-	 * session mutex, so a slot is never reused before its frame is
-	 * freed and its outcome reported.  The ring has cfg.txWindow
-	 * slots, taken with the connection.
+	 * txHead is the oldest slot, txTail the one the next bundle
+	 * takes; txFreed is the oldest whose octets QUIC may still
+	 * need.  A sender appends at txTail and only the I/O thread
+	 * advances the others, all under the session mutex, so a slot
+	 * is never reused before its outcome is reported.  The ring has
+	 * cfg.txWindow slots, taken with the connection.
+	 *
+	 * The frames themselves go through txRing, cfg.txWindowBytes
+	 * octets taken with the session: stream offset o of the stream
+	 * in use is at o % cfg.txWindowBytes.  A sender frames a bundle
+	 * into it as QUIC's acknowledgements (dataAcked) make room, so
+	 * a bundle may be larger than the ring; the I/O thread hands
+	 * ngtcp2 what lies between txWritten and dataQueued, and ngtcp2
+	 * retransmits from there.
 	 *
 	 * Every transfer in the window goes on one data stream,
 	 * txSlot, one after another: a receiver reassembles one
@@ -213,16 +215,16 @@ typedef struct QuicConn
 	 * of one transfer settle every transfer before it.  A bundle
 	 * for another priority stream waits until the window drains.
 	 */
-	QuicTxSlot   *tx;
-	uint64_t      txHead;
-	uint64_t      txFreed;
-	uint64_t      txWrite;
-	uint64_t      txTail;
-	int	      txWriteOff;
-	int	      txSlot;	  /* dataStreams index in use. */
-	int	      txBytes;	  /* frame octets held (frameCap). */
-	ngtcp2_tstamp txProgress; /* last settled, or window started. */
-	uint64_t      nextTxId;	  /* next outbound Transfer ID. */
+	QuicTxSlot    *tx;
+	uint64_t       txHead;
+	uint64_t       txFreed;
+	uint64_t       txTail;
+	int	       txSlot;	   /* dataStreams index in use. */
+	unsigned char *txRing;
+	uint64_t       txWritten;  /* octets of txSlot's stream in QUIC. */
+	int	       txBroken;   /* a bundle could not be read. */
+	ngtcp2_tstamp  txProgress; /* last answer, or window started. */
+	uint64_t       nextTxId;   /* next outbound Transfer ID. */
 
 	/*
 	 * Octets framed for each of our data streams and how far QUIC
@@ -660,18 +662,21 @@ static int sessTakeMemory(QuicConn *qc)
 	QuicSession *s = qc->owner;
 	char	     memo[160];
 
+	qc->txRing = MTAKE(s->cfg.txWindowBytes);
 	qc->acqBuf = MTAKE(s->cfg.acqWindow);
 	qc->rxCtx = s->rx.open(s->rx.user);
 	qc->dgCtx = s->rx.open(s->rx.user);
-	if (qc->acqBuf != NULL && qc->rxCtx != NULL && qc->dgCtx != NULL)
+	if (qc->txRing != NULL && qc->acqBuf != NULL && qc->rxCtx != NULL &&
+			qc->dgCtx != NULL)
 	{
 		return 0;
 	}
 
 	isprintf(memo, sizeof(memo),
 			"[?] quic: no memory for a session's %d-byte"
-			" acquisition window; turning the session down.",
-			s->cfg.acqWindow);
+			" transmission and %d-byte acquisition windows;"
+			" turning the session down.",
+			s->cfg.txWindowBytes, s->cfg.acqWindow);
 	writeMemo(memo);
 	return -1;
 }
@@ -1583,6 +1588,13 @@ static void txSettle(QuicConn *qc, uint64_t through, int refused,
 			qc->peerAckedTxId = through;
 		}
 
+		/*
+		 * The peer answers each segment, so a bundle larger
+		 * than a round trip carries is no sign of a dead peer.
+		 */
+
+		qc->txProgress = quicNow();
+
 		for (seq = qc->txHead; refused && seq < qc->txTail; seq++)
 		{
 			if (txAt(qc, seq)->txid == refusedTxid)
@@ -2165,6 +2177,7 @@ static int ackedOffsetCb(ngtcp2_conn *conn, int64_t stream_id, uint64_t offset,
 		{
 			pthread_mutex_lock(&qc->owner->mutex);
 			qc->dataAcked[i] = offset + datalen;
+			pthread_cond_broadcast(&qc->owner->cond); /* Ring room. */
 			pthread_mutex_unlock(&qc->owner->mutex);
 			return 0;
 		}
@@ -2445,13 +2458,17 @@ static int writeConn(QuicConn *qc)
 			streamId = QUICCL_SIG_STREAM;
 			chan = 1;
 		}
-		else if (qc->txWrite < qc->txTail && !(blocked & (1 << 2)))
+		else if (qc->txWritten < qc->dataQueued[qc->txSlot] &&
+				!(blocked & (1 << 2)))
 		{
-			QuicTxSlot *x = txAt(qc, qc->txWrite);
+			/* As far as the queued octets or the ring's end. */
 
-			curData = x->frame;
-			curOff = qc->txWriteOff;
-			curLen = x->frameLen;
+			uint64_t ring = (uint64_t) s->cfg.txWindowBytes;
+			uint64_t pos = qc->txWritten % ring;
+			uint64_t n = qc->dataQueued[qc->txSlot] - qc->txWritten;
+
+			curData = qc->txRing + pos;
+			curLen = (int) (n < ring - pos ? n : ring - pos);
 			streamId = qc->dataStreams[qc->txSlot];
 			chan = 2;
 		}
@@ -2526,12 +2543,7 @@ static int writeConn(QuicConn *qc)
 			}
 			else if (chan == 2)
 			{
-				qc->txWriteOff += (int) pdatalen;
-				if (qc->txWriteOff >= curLen)
-				{
-					qc->txWrite++; /* Frame all in QUIC. */
-					qc->txWriteOff = 0;
-				}
+				qc->txWritten += (uint64_t) pdatalen;
 			}
 
 			pthread_mutex_unlock(&s->mutex);
@@ -2798,6 +2810,11 @@ static void freeConn(QuicConn *qc)
 		MRELEASE(qc->acqBuf);
 	}
 
+	if (qc->txRing)
+	{
+		MRELEASE(qc->txRing);
+	}
+
 	if (qc->sigTx)
 	{
 		MRELEASE(qc->sigTx);
@@ -2836,11 +2853,6 @@ static void freeConn(QuicConn *qc)
 	while (qc->txHead < qc->txTail)
 	{
 		QuicTxSlot *x = txAt(qc, qc->txHead);
-
-		if (x->frame)
-		{
-			MRELEASE(x->frame);
-		}
 
 		qc->txHead++;
 		if (x->txid < qc->peerAckedTxId && !x->refused)
@@ -3343,18 +3355,22 @@ static void txRetire(QuicConn *qc)
 	ngtcp2_tstamp now;
 
 	pthread_mutex_lock(&s->mutex);
-	while (qc->txFreed < qc->txWrite)
+	while (qc->txFreed < qc->txTail)
 	{
 		x = txAt(qc, qc->txFreed);
-		if (qc->dataAcked[qc->txSlot] < x->streamEnd)
+		if (!x->complete || qc->dataAcked[qc->txSlot] < x->streamEnd)
 		{
 			break;
 		}
 
-		MRELEASE(x->frame);
-		x->frame = NULL;
-		qc->txBytes -= x->frameCap;
 		qc->txFreed++;
+	}
+
+	if (qc->txBroken && !qc->failed)
+	{
+		writeMemo("[?] quic: a bundle could not be read for sending; "
+			  "ending the session.");
+		qc->failed = 1;
 	}
 
 	idle = s->cfg.idleSec > 0 ? s->cfg.idleSec : QUIC_DEFAULT_IDLE_SEC;
@@ -3758,9 +3774,8 @@ static void wakeIo(QuicSession *s)
 }
 
 /*
- * The number of XFER_SEGMENTs a bundle of len octets is framed as
- * (segmented to the peer's Segment MRU), and the size of the buffer
- * frameBundle allocates for them.
+ * The number of XFER_SEGMENTs a bundle of len octets is framed as,
+ * segmented to the peer's Segment MRU.
  */
 
 static uint64_t frameSegMru(const QuicConn *qc)
@@ -3768,50 +3783,103 @@ static uint64_t frameSegMru(const QuicConn *qc)
 	return qc->peerSegmentMru ? qc->peerSegmentMru : QUICCLA_BUFSZ;
 }
 
-static int frameSegments(const QuicConn *qc, int len)
+static uint64_t frameSegments(const QuicConn *qc, uint64_t len)
 {
 	uint64_t segMru = frameSegMru(qc);
-	int	 nSeg = (int) (((uint64_t) len + segMru - 1) / segMru);
+	uint64_t nSeg = (len + segMru - 1) / segMru;
 
 	return nSeg < 1 ? 1 : nSeg; /* A zero-length bundle gets one. */
 }
 
-static int frameCap(const QuicConn *qc, int len)
+/* A QuicReadFn reading from memory: a segment's header. */
+
+static int readMem(void *ctx, unsigned char *buf, int len)
 {
-	return len + frameSegments(qc, len) * 40; /* Header is < 40. */
+	const unsigned char **src = ctx;
+
+	memcpy(buf, *src, (size_t) len);
+	*src += len;
+	return 0;
 }
 
 /*
- * Frame one bundle as one or more reliable XFER_SEGMENTs into a newly
- * allocated buffer of frameCap octets; *outLen receives the total
- * length.  Returns NULL on failure.
+ * Frame len octets, read with read, into the transmission ring; wait
+ * for QUIC to acknowledge what the ring holds whenever it is full.  Only this sender adds to the ring
+ * (it holds sendBusy), and only it reads or writes the octets past
+ * dataQueued, so they are copied with the mutex released.  Returns 0,
+ * or -1 when the session failed or the bundle could not be read.
  */
 
-static unsigned char *frameBundle(QuicConn *qc, const unsigned char *bundle,
-		int len, int *outLen)
+static int txFill(QuicConn *qc, int slot, QuicReadFn read, void *readCtx,
+		uint64_t len)
 {
-	uint64_t       segMru = frameSegMru(qc);
-	uint64_t       txid = qc->nextTxId++;
-	int	       nSeg = frameSegments(qc, len);
-	int	       cap = frameCap(qc, len);
-	int	       pos = 0;
-	int	       segId;
-	int	       remaining = len;
-	const uint8_t *src = bundle;
-	unsigned char *framed;
+	QuicSession *s = qc->owner;
+	uint64_t     ring = (uint64_t) s->cfg.txWindowBytes;
+	uint64_t     pos;
+	uint64_t     n;
 
-	framed = MTAKE(cap);
-	if (framed == NULL)
+	while (len > 0)
 	{
-		return NULL;
+		pthread_mutex_lock(&s->mutex);
+		while (!qc->failed && !s->releasing &&
+				qc->dataQueued[slot] - qc->dataAcked[slot] >= ring)
+		{
+			pthread_cond_wait(&s->cond, &s->mutex);
+		}
+
+		n = ring - (qc->dataQueued[slot] - qc->dataAcked[slot]);
+		pos = qc->dataQueued[slot] % ring;
+		pthread_mutex_unlock(&s->mutex);
+		if (qc->failed || s->releasing)
+		{
+			return -1;
+		}
+
+		if (n > ring - pos)
+		{
+			n = ring - pos; /* As far as the ring's end. */
+		}
+
+		if (n > len)
+		{
+			n = len;
+		}
+
+		if (read(readCtx, qc->txRing + pos, (int) n) < 0)
+		{
+			return -1;
+		}
+
+		pthread_mutex_lock(&s->mutex);
+		qc->dataQueued[slot] += n;
+		pthread_mutex_unlock(&s->mutex);
+		wakeIo(s);
+		len -= n;
 	}
+
+	return 0;
+}
+
+/*
+ * Frame one bundle of len octets, read from the bundle a ring's room at
+ * a time, as one or more reliable XFER_SEGMENTs with Transfer ID txid.
+ */
+
+static int frameBundle(QuicConn *qc, int slot, uint64_t txid, uint64_t len,
+		QuicReadFn read, void *readCtx)
+{
+	uint64_t	     segMru = frameSegMru(qc);
+	uint64_t	     nSeg = frameSegments(qc, len);
+	uint64_t	     remaining = len;
+	uint64_t	     segId;
+	unsigned char	     hdrBuf[64]; /* A header takes < 40. */
+	const unsigned char *src;
 
 	for (segId = 0; segId < nSeg; segId++)
 	{
 		QuicXferSegment seg;
-		int thisLen = (uint64_t) remaining > segMru ? (int) segMru :
-							      remaining;
-		int hdr;
+		uint64_t thisLen = remaining > segMru ? segMru : remaining;
+		int	 hdr;
 
 		memset(&seg, 0, sizeof(seg));
 		if (segId == 0)
@@ -3827,26 +3895,21 @@ static unsigned char *frameBundle(QuicConn *qc, const unsigned char *bundle,
 		seg.segmentId = (uint16_t) segId;
 		seg.totalSegments = (uint16_t) nSeg;
 		seg.transferId = txid;
-		seg.segmentLength = (uint64_t) thisLen;
-		seg.bundleLength = (uint64_t) len;
+		seg.segmentLength = thisLen;
+		seg.bundleLength = len;
 		seg.serviceMode = QMSG_SVC_RELIABLE;
-
-		hdr = quicMsgEncodeXferSegmentHdr(framed + pos, cap - pos, &seg);
-		if (hdr < 0)
+		hdr = quicMsgEncodeXferSegmentHdr(hdrBuf, sizeof(hdrBuf), &seg);
+		src = hdrBuf;
+		if (hdr < 0 || txFill(qc, slot, readMem, &src, (uint64_t) hdr) < 0 ||
+				txFill(qc, slot, read, readCtx, thisLen) < 0)
 		{
-			MRELEASE(framed);
-			return NULL;
+			return -1;
 		}
 
-		pos += hdr;
-		memcpy(framed + pos, src, thisLen);
-		pos += thisLen;
-		src += thisLen;
 		remaining -= thisLen;
 	}
 
-	*outLen = pos;
-	return framed;
+	return 0;
 }
 
 /*
@@ -3890,20 +3953,26 @@ static int priorityIndex(int ordinal)
  * success (all datagrams handed to QUIC), -1 on failure.
  */
 
-static int quicClientSendDatagram(QuicSession *s, QuicConn *qc,
-		const unsigned char *bundle, int len)
+static int quicClientSendDatagram(QuicSession *s, QuicConn *qc, int len,
+		QuicReadFn read, void *readCtx)
 {
-	int	       nSeg = (len + QUIC_DG_SEG - 1) / QUIC_DG_SEG;
-	uint64_t       txid = qc->nextTxId++;
-	int	       remaining = len;
-	const uint8_t *src = bundle;
-	DgNode	      *head = NULL;
-	DgNode	      *tail = NULL;
-	int	       i;
+	int	 nSeg = (len + QUIC_DG_SEG - 1) / QUIC_DG_SEG;
+	uint64_t txid = qc->nextTxId++;
+	int	 remaining = len;
+	DgNode	*head = NULL;
+	DgNode	*tail = NULL;
+	int	 i;
 
 	if (nSeg < 1)
 	{
 		nSeg = 1;
+	}
+
+	if (nSeg > 65535)
+	{
+		writeMemo("[?] quic: bundle too large for the unreliable "
+			  "service's 16-bit segment numbers.");
+		return -1;
 	}
 
 	for (i = 0; i < nSeg; i++)
@@ -3943,8 +4012,13 @@ static int quicClientSendDatagram(QuicSession *s, QuicConn *qc,
 			break;
 		}
 
-		memcpy(node->data + hdr, src, thisLen);
 		node->len = hdr + thisLen;
+		if (read(readCtx, node->data + hdr, thisLen) < 0)
+		{
+			MRELEASE(node);
+			break;
+		}
+
 		if (tail)
 		{
 			tail->next = node;
@@ -3955,7 +4029,6 @@ static int quicClientSendDatagram(QuicSession *s, QuicConn *qc,
 		}
 
 		tail = node;
-		src += thisLen;
 		remaining -= thisLen;
 	}
 
@@ -4041,13 +4114,12 @@ static QuicConn *claimReadyConn(QuicSession *s, uvast nodeNbr, int *exists)
 }
 
 /*
- * Whether the window has room for a frame of cap octets bound for data
- * stream slot.  An empty window takes any frame; otherwise it must go
- * on the stream the window is using and fit both bounds.  Called with
- * the session mutex held.
+ * Whether the window may take a bundle bound for data stream slot.  An
+ * empty window takes any; otherwise it must go on the stream the window
+ * is using and find a free slot.  Called with the session mutex held.
  */
 
-static int txHasRoom(const QuicConn *qc, int slot, int cap)
+static int txHasRoom(const QuicConn *qc, int slot)
 {
 	if (qc->txTail == qc->txHead)
 	{
@@ -4055,40 +4127,32 @@ static int txHasRoom(const QuicConn *qc, int slot, int cap)
 	}
 
 	return qc->txTail - qc->txHead < (uint64_t) qc->owner->cfg.txWindow &&
-			slot == qc->txSlot &&
-			qc->txBytes + cap <= qc->owner->cfg.txWindowBytes;
+			slot == qc->txSlot;
 }
 
 /*
  * Queue one bundle on a claimed connection as reliable XFER_SEGMENT(s)
- * on the priority-appropriate data stream, waiting only for room in
- * the transmission window.  The I/O thread (the only thread that may
- * touch the non-thread-safe ngtcp2_conn) writes it out behind the
- * bundles before it, and reports it to the done callback once the peer
- * settles it or the session ends: a bundle is sent only once the peer
- * acknowledges its END segment, and goes back to BP if the connection
- * fails first.  Returns 0 when queued, -1 when not (the bundle is then
- * still the caller's).
+ * on the priority-appropriate data stream, framing it into the
+ * transmission ring as room there allows.  The I/O thread (the only
+ * thread that may touch the non-thread-safe ngtcp2_conn) writes it out
+ * behind the bundles before it, and reports it to the done callback
+ * once the peer settles it or the session ends: a bundle is sent only
+ * once the peer acknowledges its END segment, and goes back to BP if
+ * the connection fails first.  Returns 0 when queued, -1 when not (the
+ * bundle is then still the caller's).
  */
 
-static int enqueueXfer(QuicSession *s, QuicConn *qc, const unsigned char *bundle,
-		int len, int ordinal, Object bundleObj)
+static int enqueueXfer(QuicSession *s, QuicConn *qc, int len, QuicReadFn read,
+		void *readCtx, int ordinal, Object bundleObj)
 {
-	int	       slot = priorityIndex(ordinal);
-	int	       cap = frameCap(qc, len);
-	int	       flen;
-	int64_t	       streamId;
-	unsigned char *framed;
-	QuicTxSlot    *x;
-
-	/*
-	 * Only the I/O thread takes from the window, and only this
-	 * sender adds to it (it holds sendBusy), so the room found here
-	 * is still there once the bundle is framed.
-	 */
+	int	    slot = priorityIndex(ordinal);
+	int64_t	    streamId;
+	uint64_t    txid;
+	int	    rc;
+	QuicTxSlot *x;
 
 	pthread_mutex_lock(&s->mutex);
-	while (!qc->failed && !s->releasing && !txHasRoom(qc, slot, cap))
+	while (!qc->failed && !s->releasing && !txHasRoom(qc, slot))
 	{
 		pthread_cond_wait(&s->cond, &s->mutex);
 	}
@@ -4099,38 +4163,23 @@ static int enqueueXfer(QuicSession *s, QuicConn *qc, const unsigned char *bundle
 		return -1;
 	}
 
-	pthread_mutex_unlock(&s->mutex);
-
-	framed = frameBundle(qc, bundle, len, &flen);
-	if (framed == NULL)
-	{
-		return -1;
-	}
-
-	pthread_mutex_lock(&s->mutex);
-	if (qc->failed)
-	{
-		pthread_mutex_unlock(&s->mutex);
-		MRELEASE(framed);
-		return -1;
-	}
-
 	if (qc->txTail == qc->txHead)
 	{
 		qc->txSlot = slot;
+		qc->txWritten = qc->dataQueued[slot];
 		qc->txProgress = quicNow();
 	}
 
+	/*
+	 * The slot is the engine's from here on: it reports the bundle
+	 * whatever becomes of the framing.
+	 */
+
+	txid = qc->nextTxId++;
 	x = txAt(qc, qc->txTail);
 	memset(x, 0, sizeof(*x));
 	x->bundle = bundleObj;
-	x->txid = qc->nextTxId - 1; /* The one frameBundle took. */
-	x->frame = framed;
-	x->frameLen = flen;
-	x->frameCap = cap;
-	qc->dataQueued[slot] += (uint64_t) flen;
-	x->streamEnd = qc->dataQueued[slot];
-	qc->txBytes += cap;
+	x->txid = txid;
 	qc->txTail++;
 	streamId = qc->dataStreams[slot];
 	pthread_mutex_unlock(&s->mutex);
@@ -4146,6 +4195,19 @@ static int enqueueXfer(QuicSession *s, QuicConn *qc, const unsigned char *bundle
 		qc->lastSentStream = streamId;
 	}
 
+	rc = frameBundle(qc, slot, txid, (uint64_t) len, read, readCtx);
+	pthread_mutex_lock(&s->mutex);
+	if (rc == 0)
+	{
+		x->streamEnd = qc->dataQueued[slot];
+		x->complete = 1;
+	}
+	else if (!qc->failed && !s->releasing)
+	{
+		qc->txBroken = 1; /* Half a transfer is on the stream. */
+	}
+
+	pthread_mutex_unlock(&s->mutex);
 	wakeIo(s);
 	return 0;
 }
@@ -4248,7 +4310,7 @@ static void noteDial(QuicSession *s, uvast nodeNbr, int established)
 }
 
 int quicEngineSendTo(QuicSession *s, uvast nodeNbr, const char *host, int port,
-		const unsigned char *bundle, int len, int ordinal,
+		int len, QuicReadFn read, void *readCtx, int ordinal,
 		Object bundleObj)
 {
 	QuicConn *qc;
@@ -4306,8 +4368,9 @@ int quicEngineSendTo(QuicSession *s, uvast nodeNbr, const char *host, int port,
 	}
 
 	rc = s->cfg.unreliable ?
-			quicClientSendDatagram(s, qc, bundle, len) :
-			enqueueXfer(s, qc, bundle, len, ordinal, bundleObj);
+			quicClientSendDatagram(s, qc, len, read, readCtx) :
+			enqueueXfer(s, qc, len, read, readCtx, ordinal,
+					bundleObj);
 
 	pthread_mutex_lock(&s->mutex);
 	if (rc == 0 && s->cfg.unreliable)

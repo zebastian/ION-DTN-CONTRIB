@@ -166,11 +166,13 @@ address cannot hold every slot with handshakes it never completes.
 
 =item B<-W> I<count>[:I<bytes>]
 
-Transmission window: how many transfers, and how many octets of their
-frames, may await acknowledgement on one session at once (default
-64:262144).  A session carries about one window per round trip, so for a
-fast or long link size I<bytes> to its bandwidth-delay product.  The frames
-are held in ION working memory.  A node gives a peer's data streams
+Transmission window: how many transfers may await acknowledgement on one
+session at once, and the octets of the ring their frames go through
+(default 64:262144).  A session carries about one window per round trip,
+so for a fast or long link size I<bytes> to its bandwidth-delay product.
+The ring is taken from ION working memory as the session is set up; a
+bundle is framed into it as QUIC acknowledges what it held, so a bundle
+may be larger than the ring.  A node gives a peer's data streams
 flow-control credit from its own window, so a window past the default needs
 B<-W> at both ends.
 

@@ -26,7 +26,7 @@ extern "C" {
 
 #define QUIC_DEFAULT_PORT     4560	   /* draft-caini-dtn-quiccl. */
 #define QUIC_ALPN	      "quicclav1"  /* ALPN protocol id (QUICCLv1). */
-#define QUICCLA_BUFSZ	      (256 * 1024) /* Max bundle handled. */
+#define QUICCLA_BUFSZ	      (256 * 1024) /* Default sizes. */
 #define QUIC_LEN_PREFIX	      4		   /* uint32 BE per bundle. */
 #define QUIC_DEFAULT_IDLE_SEC 30
 

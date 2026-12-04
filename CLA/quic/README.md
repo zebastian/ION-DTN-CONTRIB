@@ -45,12 +45,13 @@ whether `quiccla` accepted it or opened it.
   to one of four priority streams (4 = expedited, 8 = normal, 12 = bulk,
   16 = no priority) by the bundle's ECOS ordinal.
 - **Transmission window:** the sender does not wait for one bundle's
-  `XFER_ACK` before it sends the next. Up to 64 transfers, holding at most
-  256 KiB of frames between them, may await acknowledgement on a session at
-  once (`-W` changes both), sent one after another on one data stream; a
-  bundle for another priority stream waits until the window drains. A frame
-  is freed as soon as QUIC has acknowledged its octets, and an `XFER_ACK` of
-  a transfer settles every transfer before it. A session that settles
+  `XFER_ACK` before it sends the next. Up to 64 transfers may await
+  acknowledgement on a session at once, sent one after another on one data
+  stream through a transmission ring of 256 KiB (`-W` changes both); a
+  bundle for another priority stream waits until the window drains. A
+  sender frames a bundle into the ring as QUIC acknowledges what it held,
+  so a bundle may be larger than the ring, and an `XFER_ACK` of a transfer
+  settles every transfer before it. A session that settles
   nothing for twice the idle timeout is ended, and its bundles go back to
   ION. An `XFER_REFUSE` hands the refused bundle back to ION, to be offered
   again, unless its reason is "Completed": the peer has the bundle already,
@@ -318,10 +319,9 @@ own `-W` octets as credit, and the connection four times them (counting
 them as no less than 256 KiB), so give both ends the same `-W`. The memory
 this takes, per session:
 
-- ION working memory: the frames, at most the `-W` octets (or one largest
-  bundle, if that is more), plus 48 bytes per transfer slot; and the `-M`
-  acquisition window with two of ION's acquisition areas, taken as the
-  session is set up.
+- ION working memory: the `-W` octets of the transmission ring and the
+  `-M` acquisition window with two of ION's acquisition areas, taken as
+  the session is set up, plus 32 bytes per transfer slot.
 - Heap, in ngtcp2: whatever arrives out of order, at most the connection's
   credit, four times the `-W` octets, held only until the gap is filled.
 
@@ -392,9 +392,10 @@ bench/bench-quic-impaired    throughput over a delayed, lossy link, per
   encode back to exactly the octets it consumed. A failing input is left in
   `fuzz-artifacts/` and fails the target.
 - `tests/loopback-quic` — reliable service: single- and multi-segment
-  transfers, multiple streamed bundles, priority-to-stream routing
-  (a high-ordinal bundle must use stream 4), and graceful SESS_TERM; then,
-  if the loopback interface has `::1`, a bundle over the duct `[::1]:port`.
+  transfers, a 3 MB bundle (larger than any buffer), multiple streamed
+  bundles, priority-to-stream routing (a high-ordinal bundle must use
+  stream 4), and graceful SESS_TERM; then, if the loopback interface has
+  `::1`, a bundle over the duct `[::1]:port`.
 - `tests/loopback-quic-dgram` — unreliable service over multiple datagrams.
 - `tests/interop-unibo-bp` — live cross-project interop against a Unibo-BP
   node (picoquic/OpenSSL). Two phases, each using a single QUIC connection to

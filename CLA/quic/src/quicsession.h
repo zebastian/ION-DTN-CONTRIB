@@ -55,6 +55,12 @@ typedef struct
 typedef void (*QuicXmitCb)(void *user, Object bundle, int succeeded);
 
 /*
+ * Reads the next len octets of the bundle being sent into buf, on the
+ * sender's thread.  Returns 0, or -1 when they cannot be read.
+ */
+typedef int (*QuicReadFn)(void *ctx, unsigned char *buf, int len);
+
+/*
  * Start the QUICCL engine: bind a UDP socket to cfg->host:cfg->port, load
  * TLS credentials, and spawn the internal I/O thread.  The engine accepts
  * inbound connections and can initiate outbound ones on that socket;
@@ -74,16 +80,17 @@ QuicSession *quicEngineStart(const QuicClaConfig *cfg, const QuicRxOps *rx,
  * is more urgent), or as QUIC datagrams when the unreliable service is
  * configured.
  *
- * The octets are copied, and the call returns as soon as the bundle has
- * a place in the session's transmission window: it waits only for room
- * there, not for the peer's acknowledgement, so that several bundles
- * are in flight at once.  Returns 0 when the bundle was taken, in which
+ * The len octets of the bundle are read with read, a ring's room at a
+ * time, into the session's transmission ring, so a bundle may be larger
+ * than the ring.  The call returns as soon as all of them are there: it
+ * waits for QUIC to acknowledge what the ring held, but not for the
+ * peer's XFER_ACK, so that several bundles are in flight at once.  Returns 0 when the bundle was taken, in which
  * case its outcome is reported to done with bundle as given; -1 when it
  * was not, in which case the caller still owns it and done is never
  * called.
  */
 int quicEngineSendTo(QuicSession *s, uvast nodeNbr, const char *host, int port,
-		const unsigned char *bundle, int len, int ordinal,
+		int len, QuicReadFn read, void *readCtx, int ordinal,
 		Object bundleObj);
 
 /*
