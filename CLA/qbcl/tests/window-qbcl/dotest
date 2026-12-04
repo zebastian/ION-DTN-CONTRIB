@@ -182,6 +182,7 @@ took=$(count_run 200 1024 60)
 if [ -z "$took" ]; then
     fail "200 bundles did not arrive within 60 s."
     grep "qbcl" ion.log | tail -5 | sed 's/^/      | /'
+    grep -h "bundles received" counter.out | sed 's/^/      | /'
 elif [ "$APPLY" -eq 0 ] || [ "$took" -lt 5000 ]; then
     echo "  PASS: 200 bundles in $took ms (stop-and-wait needs 10000)."
 else
