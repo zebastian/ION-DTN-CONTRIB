@@ -481,6 +481,21 @@ static int handshakeDoneCb(ngtcp2_conn *conn, void *user_data)
 	return 0;
 }
 
+/*
+ * Mark a connection failed, to be closed and reaped.  Only the I/O
+ * thread fails a connection, but senders and the connect thread read
+ * the flag under the session mutex, waiting on the condition, so it is
+ * set under the mutex too and they are woken.
+ */
+
+static void connFail(QuicConn *qc)
+{
+	pthread_mutex_lock(&qc->owner->mutex);
+	qc->failed = 1;
+	pthread_cond_broadcast(&qc->owner->cond);
+	pthread_mutex_unlock(&qc->owner->mutex);
+}
+
 /* QUICCL session layer */
 
 /*
@@ -2834,7 +2849,7 @@ static int writeConn(QuicConn *qc)
 			writeMemoNote("[?] quic: writev_stream failed",
 					(char *) (uintptr_t) ngtcp2_strerror((int)
 									nwrite));
-			qc->failed = 1;
+			connFail(qc);
 			return -1;
 		}
 
@@ -2904,7 +2919,7 @@ static int writeConn(QuicConn *qc)
 	ngtcp2_conn_update_pkt_tx_time(qc->conn, ts);
 	if (rc < 0)
 	{
-		qc->failed = 1;
+		connFail(qc);
 		return -1;
 	}
 
@@ -2973,7 +2988,7 @@ static int writeDatagrams(QuicConn *qc)
 				break;
 			}
 
-			qc->failed = 1;
+			connFail(qc);
 			return -1;
 		}
 
@@ -3045,7 +3060,7 @@ static int feedConn(QuicConn *qc, const uint8_t *pkt, size_t pktlen)
 				ngtcp2_strerror(rc), (int) ccerr->type,
 				(unsigned long long) ccerr->error_code);
 		writeMemoNote("[?] quic: read_pkt failed", note);
-		qc->failed = 1;
+		connFail(qc);
 		return -1;
 	}
 
@@ -3302,7 +3317,7 @@ static void perConnBringup(QuicConn *qc)
 
 		if (ngtcp2_conn_open_bidi_stream(qc->conn, &sid, qc) != 0)
 		{
-			qc->failed = 1;
+			connFail(qc);
 			return;
 		}
 
@@ -3314,7 +3329,7 @@ static void perConnBringup(QuicConn *qc)
 
 		if (sendSessInit(qc) < 0)
 		{
-			qc->failed = 1;
+			connFail(qc);
 			return;
 		}
 	}
@@ -3327,7 +3342,7 @@ static void perConnBringup(QuicConn *qc)
 			if (ngtcp2_conn_open_bidi_stream(qc->conn,
 					    &qc->dataStreams[i], qc) != 0)
 			{
-				qc->failed = 1;
+				connFail(qc);
 				return;
 			}
 		}
@@ -3774,7 +3789,7 @@ static void engineServiceConns(QuicSession *s)
 
 		if (rxCollect(qc) < 0)
 		{
-			qc->failed = 1;
+			connFail(qc);
 			continue;
 		}
 
@@ -3879,7 +3894,7 @@ static void closeConn(QuicConn *qc)
 	}
 
 	qc->closeSent = 1;
-	qc->failed = 1;
+	connFail(qc);
 }
 
 /*
@@ -4107,11 +4122,11 @@ static void *engineIo(void *parm)
 				if (rv != 0)
 				{
 					qc->silent = rv == NGTCP2_ERR_IDLE_CLOSE;
-					qc->failed = 1;
+					connFail(qc);
 				}
 				else if (rxCollect(qc) < 0)
 				{
-					qc->failed = 1;
+					connFail(qc);
 				}
 				else
 				{
@@ -4224,6 +4239,7 @@ static int txFill(QuicConn *qc, int slot, QuicReadFn read, void *readCtx,
 	uint64_t     ring = (uint64_t) s->cfg.txWindowBytes;
 	uint64_t     pos;
 	uint64_t     n;
+	int	     gone;
 
 	while (len > 0)
 	{
@@ -4236,8 +4252,9 @@ static int txFill(QuicConn *qc, int slot, QuicReadFn read, void *readCtx,
 
 		n = ring - (qc->dataQueued[slot] - qc->dataAcked[slot]);
 		pos = qc->dataQueued[slot] % ring;
+		gone = qc->failed || s->releasing;
 		pthread_mutex_unlock(&s->mutex);
-		if (qc->failed || s->releasing)
+		if (gone)
 		{
 			return -1;
 		}
@@ -4369,6 +4386,7 @@ static int quicClientSendDatagram(QuicSession *s, QuicConn *qc, int len,
 	DgNode	*head = NULL;
 	DgNode	*tail = NULL;
 	int	 i;
+	int	 rc;
 
 	if (nSeg < 1)
 	{
@@ -4461,8 +4479,9 @@ static int quicClientSendDatagram(QuicSession *s, QuicConn *qc, int len,
 		pthread_cond_wait(&s->cond, &s->mutex);
 	}
 
+	rc = qc->failed ? -1 : 0;
 	pthread_mutex_unlock(&s->mutex);
-	return qc->failed ? -1 : 0;
+	return rc;
 }
 
 /*
