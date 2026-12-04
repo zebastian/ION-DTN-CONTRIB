@@ -1,0 +1,223 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 Sebastian Jennen
+#
+# Transmission window test for the Qubicle CLA (qbcla).
+#
+# A single ION node sends to itself over QUIC, through netem on the
+# loopback interface:
+#
+#   1. delayed   every packet is held 25 ms, from before the session
+#                starts, as on a real link, so a round trip takes 50 ms.
+#                200 small bundles must arrive within 5 s.  A sender that
+#                waits for each bundle's stream to be acknowledged before
+#                it starts the next moves one bundle per round trip, and
+#                needs 10 s at the very least; only bundles in flight side
+#                by side, each on a stream of its own, make it in time.
+#   2. lossy     the same delay and 2% of the packets lost: a 1 MB bundle,
+#                which wraps the transmit ring many times, and 100 small
+#                ones alongside it must all arrive, the large one intact,
+#                as QUIC retransmits what was lost from the ring.
+#
+# The test runs itself in private user, PID, network, IPC and mount
+# namespaces when the kernel allows, so that netem needs no privilege and
+# delays nothing but its own loopback.  Where it cannot, or tc cannot
+# install netem, it skips.
+#
+# Under misc/valgrind/vgcheck the tools slow everything many times over,
+# and the test runs without the capabilities netem needs: the phases still
+# run there, unimpaired, for coverage, and print what they measure, but
+# the time limit is not applied.
+#
+# Requires openssl, tc and the standard bp test tools.
+
+# Tear ION down on every exit path, a skip or a failure included.
+trap 'killm f >/dev/null 2>&1' EXIT
+
+QBCL_PORT="${QBCL_PORT:-4678}"
+QBCLDUCT="127.0.0.1:${QBCL_PORT}"
+CONFIGDIR="./config"
+
+# Into private namespaces first, unless this already is the inner run or
+# vgcheck has put the test in namespaces of its own.
+if [ -z "${WINDOW_INNER:-}" ] && [ -z "${VGCHECK_LOGDIR:-}" ] \
+        && command -v unshare >/dev/null 2>&1 \
+        && unshare --user --map-current-user --net --ipc true \
+            >/dev/null 2>&1; then
+    export WINDOW_INNER=1
+    # The inner shell expands $0 and $@ itself.
+    # shellcheck disable=SC2016
+    exec unshare --user --map-current-user --keep-caps --pid --fork \
+        --mount-proc --net --ipc --mount --propagation private -- \
+        sh -c 'mount -t tmpfs tmpfs /dev/shm && ip link set lo up &&
+            exec "$0" "$@"' "$PWD/dotest" "$@"
+fi
+
+echo "########################################"
+echo
+pwd | sed "s/\/.*\///" | xargs echo "NAME: "
+echo
+echo "PURPOSE: Testing the Qubicle CLA's transmission window (bundles in"
+echo "         flight side by side over a delayed and a lossy link)."
+echo
+echo "########################################"
+
+FAIL=0
+fail() { echo "FAILURE: $1"; FAIL=1; }
+
+for t in qbcla openssl tc bpsendfile bprecvfile bpdriver bpcounter; do
+    if ! command -v "$t" >/dev/null 2>&1; then
+        echo "SKIP: '$t' not found."
+        exit 2
+    fi
+done
+
+APPLY=1
+if [ -n "${VGCHECK_LOGDIR:-}" ]; then
+    APPLY=0
+    echo "Under vgcheck: measuring only, limits not applied."
+fi
+
+# The induct's command is an SDR string of at most 255 characters, which a
+# deep checkout's absolute paths would overrun; qbcla runs here, so the
+# plain names do.
+CERT="server.pem"
+KEY="server.key"
+
+# impair <netem parameters>: change how the loopback is impaired, where
+# netem can be had.
+impair()
+{
+    [ "$NETEM" -eq 1 ] && tc qdisc change dev lo root netem "$@"
+}
+
+clear_netem()
+{
+    tc qdisc del dev lo root >/dev/null 2>&1
+}
+
+NETEM=1
+if ! tc qdisc add dev lo root netem delay 25ms >/dev/null 2>&1; then
+    if [ "$APPLY" -eq 1 ]; then
+        echo "SKIP: cannot install netem on lo (no namespace, no privilege)."
+        exit 2
+    fi
+    NETEM=0
+    echo "No netem: the link is not impaired."
+fi
+
+echo "Killing old ION..."
+./cleanup
+sleep 1
+
+echo "Generating self-signed certificate (Node ID ipn:1.0)..."
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
+    -keyout "$KEY" -out "$CERT" -days 1 -nodes -subj "/CN=localhost" \
+    -addext "subjectAltName=otherName:1.3.6.1.5.5.7.8.11;IA5:ipn:1.0" \
+    >/dev/null 2>&1
+if [ ! -f "$CERT" ] || [ ! -f "$KEY" ]; then
+    echo "SKIP: could not generate a certificate."
+    exit 2
+fi
+
+sed -e "s|QBCLDUCT|${QBCLDUCT}|g" -e "s|CERT|${CERT}|g" -e "s|KEY|${KEY}|g" \
+    -e "s|QBCLOPTS||g" \
+    "${CONFIGDIR}/window.bprc" > "${CONFIGDIR}/window_runtime.bprc"
+sed -e "s|QBCLDUCT|${QBCLDUCT}|g" \
+    "${CONFIGDIR}/window.ipnrc" > "${CONFIGDIR}/window_runtime.ipnrc"
+
+echo "Starting ION..."
+ionadmin "${CONFIGDIR}/window.ionrc" >/dev/null
+sleep 1
+bpadmin "${CONFIGDIR}/window_runtime.bprc" >/dev/null
+
+i=0
+until grep -q "qbcla is running" ion.log 2>/dev/null; do
+    i=$((i + 1))
+    if [ "$i" -ge 50 ]; then
+        echo "ERROR: Qubicle CLA daemon did not start."
+        tail -20 ion.log 2>/dev/null
+        exit 1
+    fi
+    sleep 0.2
+done
+
+# now_ms: the time in milliseconds.
+now_ms()
+{
+    echo $(($(date +%s%N) / 1000000))
+}
+
+# count_run <bundles> <size> <limit_s>: send <bundles> bundles of <size>
+# octets to ipn:1.2 and wait up to <limit_s> seconds for all of them;
+# prints the milliseconds it took, or nothing if they did not all arrive.
+count_run()
+{
+    rm -f counter.out
+    bpcounter ipn:1.2 "$1" > counter.out 2>&1 &
+    _cr_cp=$!
+    sleep 1
+    _cr_start=$(now_ms)
+    bpdriver "$1" ipn:1.1 ipn:1.2 "-$2" >/dev/null 2>&1
+    _cr_i=0
+    while kill -0 "$_cr_cp" 2>/dev/null; do
+        _cr_i=$((_cr_i + 1))
+        [ "$_cr_i" -ge $(($3 * 10)) ] && break
+        sleep 0.1
+    done
+    _cr_took=$(($(now_ms) - _cr_start))
+    kill -INT "$_cr_cp" 2>/dev/null
+    wait "$_cr_cp" 2>/dev/null
+    if grep -q "bundles received: $1" counter.out; then
+        echo "$_cr_took"
+    fi
+}
+
+# Set the session up first, so that the handshake is not timed.
+count_run 5 1024 20 >/dev/null
+
+# --- Phase 1: a delayed link -------------------------------------------
+echo "Phase 1: 200 bundles over a 50 ms round trip..."
+took=$(count_run 200 1024 60)
+if [ -z "$took" ]; then
+    fail "200 bundles did not arrive within 60 s."
+    grep "qbcl" ion.log | tail -5 | sed 's/^/      | /'
+elif [ "$APPLY" -eq 0 ] || [ "$took" -lt 5000 ]; then
+    echo "  PASS: 200 bundles in $took ms (stop-and-wait needs 10000)."
+else
+    fail "200 bundles took $took ms, more than 5000: not in flight together."
+fi
+
+# --- Phase 2: a lossy link ---------------------------------------------
+echo "Phase 2: a 1 MB bundle and 100 small ones, 2% of packets lost..."
+head -c 1000000 /dev/urandom > bigfile
+rm -f testfile*
+bprecvfile ipn:1.3 & RP=$!
+sleep 1
+impair delay 25ms loss 2%
+bpsendfile ipn:1.1 ipn:1.3 bigfile
+took=$(count_run 100 1024 120)
+i=0
+until [ -f testfile1 ] && cmp -s bigfile testfile1; do
+    i=$((i + 1))
+    [ "$i" -ge 240 ] && break
+    sleep 0.5
+done
+clear_netem
+if [ -n "$took" ]; then
+    echo "  PASS: 100 small bundles arrived ($took ms)."
+else
+    fail "100 small bundles did not arrive within 120 s."
+fi
+if [ -f testfile1 ] && cmp -s bigfile testfile1; then
+    echo "  PASS: the 1 MB bundle arrived intact."
+else
+    fail "the 1 MB bundle did not arrive intact."
+    grep "qbcl" ion.log | tail -5 | sed 's/^/      | /'
+fi
+kill $RP 2>/dev/null; wait $RP 2>/dev/null
+
+echo "Cleaning up..."
+./cleanup
+
+exit $FAIL

@@ -98,6 +98,54 @@ int qbclParseMru(const char *arg, uint64_t *mru, int *window)
 	return 0;
 }
 
+int qbclParseWindow(const char *arg, int *count, int *bytes)
+{
+	char *end;
+	long  n;
+	long  b = -1;
+
+	if (arg == NULL || *arg < '0' || *arg > '9')
+	{
+		return -1;
+	}
+
+	errno = 0;
+	n = strtol(arg, &end, 10);
+	if (errno != 0 || n < 1 || n > QBCL_MAX_TX_WINDOW)
+	{
+		return -1;
+	}
+
+	if (*end == ':')
+	{
+		arg = end + 1;
+		if (*arg < '0' || *arg > '9')
+		{
+			return -1;
+		}
+
+		errno = 0;
+		b = strtol(arg, &end, 10);
+		if (errno != 0 || b < QBCL_MIN_TX_BYTES || b > QBCL_MAX_TX_BYTES)
+		{
+			return -1;
+		}
+	}
+
+	if (*end != '\0')
+	{
+		return -1;
+	}
+
+	*count = (int) n;
+	if (b > 0)
+	{
+		*bytes = (int) b;
+	}
+
+	return 0;
+}
+
 uint64_t qbclNodeFromEid(const char *eid)
 {
 	const char	  *digits;

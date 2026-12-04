@@ -40,7 +40,8 @@ side by side on different ports.
 | Unreliable service (QUIC datagrams with BTP-U) | **not implemented** |
 | Stream priorities | not used (the draft permits, does not require) |
 | Transfer cancellation (STOP_SENDING) | not sent; a peer's reset of a stream fails that transfer |
-| Multiple bundles in flight | one at a time per sender (stop-and-wait) |
+| Multiple bundles in flight | up to `-W count` per connection (default 16), each on a stream of its own |
+| A transfer that never completes | a connection whose transfers make no progress for the idle time (`-t`) is closed with `QBCL_NO_ERROR`, its bundles back to ION |
 
 Later revisions of the draft (-03, November 2026) change the wire format: a
 stream carries a CBOR sequence of definite-length byte strings, one bundle
@@ -126,8 +127,33 @@ openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
 **Stream credit.**  A QUIC stream limit is a budget for the lifetime of the
 connection, not a concurrency limit, and each bundle spends one stream.  The
 receiver hands a stream's credit back (MAX_STREAMS) as soon as that stream's
-FIN completes its bundle, which is what lets a connection carry more than
-`QBCL_MAX_RX_STREAMS` (16) bundles.
+FIN completes its bundle, which is what lets a connection carry more bundles
+than the `-W count` (16 by default) it lets a peer have open at once.
+
+**Transmission window.**  A sender does not wait for one bundle to be
+acknowledged before it starts the next: each bundle goes on a stream of its
+own as soon as it has a place in the connection's window, so a connection
+carries about one window per round trip rather than one bundle.
+`-W count[:bytes]` sizes the window: `count` bundles at once (default 16), on
+a transmit ring of `bytes` octets (default 262144) that every bundle in
+flight passes through.  A bundle is read out of its ZCO into the ring as the
+ring has room and stays there until the peer has acknowledged it, since QUIC
+retransmits from it; the ring therefore bounds the octets awaiting
+acknowledgement, and a bundle larger than the ring streams through it.  ION
+is told a bundle was sent once its whole stream is acknowledged, and that it
+was not if the stream or the connection ends first.  `count` also bounds the
+streams a peer may have open to this node at once, so a window past the
+default needs `-W` at both ends.  Size `bytes` to the link's bandwidth-delay
+product: 1 Gbit/s at 50 ms is about 6 MiB.
+
+**Stalls.**  QUIC ends a connection on which nothing at all arrives for the
+idle time (`-t`, 30 s by default).  A peer can keep a connection alive and
+still take no bundle - one whose acquisition waits for ZCO space that never
+frees, say, never extends a stream's flow-control credit - and then a bundle
+in flight would hold its place in the window for good.  So a connection whose
+transfers have made no progress for the idle time (no octet acknowledged, no
+stream opened, no bundle settled) is closed with `QBCL_NO_ERROR`, and its
+bundles go back to ION.
 
 **Outages.**  Dials to a node back off as RFC 9174 4.1 has TCPCLv4 do: each
 failed dial doubles the wait before the next, randomized and at most 60 s, and
@@ -138,12 +164,13 @@ It logs the first failure of an outage only.  A session the peer opens carries
 bundles as soon as it is up.
 
 **Bundle size.**  No bundle is held whole.  A sender reads a bundle out of
-its ZCO into a buffer of one window (64 KiB by default) as the peer
-acknowledges what the buffer held - QUIC may retransmit any octet not yet
-acknowledged, from that buffer - and each inbound stream gathers octets into a
-window before handing them to ION's acquisition (`bpContinueAcq`).  A
-connection holds 16 windows, one per inbound stream it may have open, from the
-moment it is set up.  The largest bundle accepted (the MRU) defaults to the
+its ZCO into the connection's transmit ring as the peer acknowledges what the
+ring held - QUIC may retransmit any octet not yet acknowledged, from the
+ring - and each inbound stream gathers octets into a window (64 KiB by
+default) before handing them to ION's acquisition (`bpContinueAcq`).  A
+connection holds its ring and `-W count` windows, one per inbound stream it
+may have open, from the moment it is set up: by default 256 KiB and
+16 x 64 KiB, 1.25 MiB of ION working memory per connection.  The largest bundle accepted (the MRU) defaults to the
 node's reception ZCO budget; a peer that sends more than that on one stream is
 closed with `QBCL_PROTOCOL_ERROR`.  `-M mru[:window]` sets both.
 
@@ -190,6 +217,18 @@ Expect the delivered share to stay at 100% however hard the link is impaired -
 a bundle is retransmitted until it is acknowledged. What impairment costs
 Qubicle is rate, not delivery.
 
+Over a 50 ms round trip (netem on the loopback of a private network
+namespace, in place before the session starts), one node sending to itself
+with `bpdriver`/`bpcounter`:
+
+| sender | 1 KiB bundles/s | 64 KiB bundles/s (Mbit/s) |
+|--------|-----------------|---------------------------|
+| stop-and-wait (before `-W`) | 18 | 9 (4.8) |
+| `-W 16:262144` (default) | 293 | 36 (19) |
+| `-W 64:4194304` | 1063 | 413 (216) |
+
+Unimpaired, the same node carries 431 64 KiB bundles a second.
+
 ## Testing
 
 ```
@@ -228,5 +267,14 @@ Qubicle is rate, not delivery.
   which node 3 must see.
 - `tests/deliver-qbcl` - two nodes; node 3 has 1 MB of inbound heap and 1 MB
   of inbound file space, and node 1 sends it a 3 MB bundle, so node 3's
-  acquisition waits for space that never frees.  A bundle node 3 then sends
-  node 1 must arrive, and node 3 must still stop when asked to.
+  acquisition waits for space that never frees.  Node 1 must end the session
+  once its transfer has not moved for the idle time (`-t 6`), and node 3 see
+  the close; a bundle node 3 then sends node 1 must arrive, and node 3 must
+  still stop when asked to.
+- `tests/window-qbcl` - one node sending to itself through netem on the
+  loopback of private namespaces: over a 50 ms round trip, 200 small bundles
+  must arrive within 5 s, which a sender with one bundle in flight cannot do
+  in less than 10 s; with 2% of the packets lost as well, a 1 MB bundle and
+  100 small ones must all arrive, the large one intact.  Under vgcheck, which
+  runs the test without the capabilities netem needs, the phases run
+  unimpaired and the time limit is not applied.

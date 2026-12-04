@@ -9,7 +9,10 @@
 # for space that never frees.  That wait must hold up that bundle's
 # stream only: node 3's engine must go on serving its connections, so
 # that a bundle node 3 then sends to node 1 arrives, and node 3 still
-# stops when asked to.
+# stops when asked to.  Node 1, for its part, must not wait for that
+# bundle's acknowledgement for good: once its transfers have not moved
+# for the idle time (-t 6), it ends the session, and node 3 sees the
+# close.
 #
 # Requires openssl plus the standard bp test tools.
 #
@@ -127,11 +130,39 @@ done
 
 echo "Node 1 sends node 3 a 3 MB bundle, more than node 3 has room for..."
 head -c 3000000 /dev/urandom > node1/hugefile
+start=$(date +%s)
 (cd node1 && bpsendfile ipn:1.1 ipn:3.2 hugefile >/dev/null 2>&1)
-sleep 6
 
-# --- 1: node 3's engine goes on serving ------------------------------
-echo "1: node 3 sends node 1 a bundle while that acquisition waits..."
+# --- 1: node 1 gives the stalled transfer up ---------------------------
+echo "1: node 1 ends the session once the transfer has not moved for 6 s..."
+STALL="no bundle to node 3 has moved for 6 s; ending the session"
+i=0
+until grep -q "$STALL" node1/ion.log 2>/dev/null; do
+    i=$((i + 1))
+    [ "$i" -ge 60 ] && break
+    sleep 0.5
+done
+took=$(($(date +%s) - start))
+if grep -q "$STALL" node1/ion.log 2>/dev/null; then
+    pass "node 1 ended the stalled session (${took} s after the send)."
+else
+    fail "node 1 did not end the stalled session within 30 s."
+    grep "qbcl" node1/ion.log | tail -4 | sed 's/^/      | /'
+fi
+i=0
+until grep -q "peer closed the session" node3/ion.log 2>/dev/null; do
+    i=$((i + 1))
+    [ "$i" -ge 10 ] && break
+    sleep 0.5
+done
+if grep -q "peer closed the session" node3/ion.log 2>/dev/null; then
+    pass "node 3 saw the session closed."
+else
+    fail "node 3 saw no close."
+fi
+
+# --- 2: node 3's engine goes on serving ------------------------------
+echo "2: node 3 sends node 1 a bundle while that acquisition waits..."
 (cd node1 && exec bpcounter ipn:1.2 1 > counter.out 2>&1) &
 CP=$!
 sleep 1
@@ -153,8 +184,8 @@ else
     grep "qbcl" node3/ion.log | tail -6 | sed 's/^/      | /'
 fi
 
-# --- 2: node 3 still stops ---------------------------------------------
-echo "2: node 3 stops while the acquisition waits..."
+# --- 3: node 3 still stops ---------------------------------------------
+echo "3: node 3 stops while the acquisition waits..."
 start=$(date +%s)
 (cd node3 && ionstop >/dev/null 2>&1)
 took=$(($(date +%s) - start))

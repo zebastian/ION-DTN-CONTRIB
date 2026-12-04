@@ -83,7 +83,6 @@ typedef struct QbclNeighbor
 
 static QbclSession    *Engine;
 static ReceiverParms   Rx;
-static int	       TxWindow; /* A sender's buffer, octets. */
 static QbclNeighbor   *Neighbors;
 static pthread_mutex_t NeighborsMutex = PTHREAD_MUTEX_INITIALIZER;
 static volatile int    Running;
@@ -108,6 +107,9 @@ static void interruptThread(int signum)
  *   -r <bytes>     UDP socket receive buffer (SO_RCVBUF; 0 = OS default)
  *   -w <bytes>     UDP socket send buffer (SO_SNDBUF; 0 = OS default)
  *   -t <seconds>   idle timeout (default 30)
+ *   -M <mru>[:<window>]  largest bundle accepted, and acquisition window
+ *   -W <count>[:<bytes>]  bundles in flight on one connection, and the
+ *                  octets of its transmit ring (default 16:262144)
  *
  * Scans the options in argv[1..argc-2]; ION appends the duct name as the
  * final argument (the host), which the caller consumes.
@@ -120,6 +122,8 @@ int parseQbclArgs(int argc, char *argv[], QbclConfig *cfg)
 	cfg->port = QBCL_DEFAULT_PORT;
 	cfg->idleSec = QBCL_DEFAULT_IDLE_SEC;
 	cfg->window = QBCL_DEFAULT_WINDOW;
+	cfg->txWindow = QBCL_TX_WINDOW;
+	cfg->txWindowBytes = QBCL_TX_WINDOW_BYTES;
 	istrcpy(cfg->alpn, QBCL_ALPN, QBCL_MAX_ALPN_LEN);
 
 	for (i = 1; i < argc - 1; i++)
@@ -167,6 +171,16 @@ int parseQbclArgs(int argc, char *argv[], QbclConfig *cfg)
 			if (qbclParseMru(argv[++i], &cfg->mru, &cfg->window) < 0)
 			{
 				putErrmsg("qbcla: bad -M mru[:window].", argv[i]);
+				return -1;
+			}
+		}
+		else if (strcmp(argv[i], "-W") == 0 && i + 1 < argc)
+		{
+			if (qbclParseWindow(argv[++i], &cfg->txWindow,
+					    &cfg->txWindowBytes) < 0)
+			{
+				putErrmsg("qbcla: bad -W count[:bytes].",
+						argv[i]);
 				return -1;
 			}
 		}
@@ -281,6 +295,33 @@ static void rxClose(void *c)
 	MRELEASE(ctx);
 }
 
+/*
+ * Report one bundle's outcome to BP, once the engine has settled it: on
+ * the engine's I/O thread when the peer has acknowledged the bundle's
+ * whole stream or the stream or connection ended first, or on the thread
+ * that stops the engine for what was still in flight.
+ */
+
+static void xmitDone(Object bundleZco, int succeeded)
+{
+	if (succeeded)
+	{
+		if (bpHandleXmitSuccess(bundleZco) < 0)
+		{
+			putErrmsg("qbcla can't handle xmit success.", NULL);
+			ionKillMainThread("qbcla");
+		}
+
+		return;
+	}
+
+	if (bpHandleXmitFailure(bundleZco) < 0)
+	{
+		putErrmsg("qbcla can't handle xmit failure.", NULL);
+		ionKillMainThread("qbcla");
+	}
+}
+
 /* Read the next part of a bundle out of its ZCO. */
 
 static int readZco(void *c, unsigned char *buf, int len)
@@ -326,15 +367,12 @@ static void resolveMru(QbclConfig *cfg)
 	}
 
 	isprintf(txt, sizeof(txt),
-			"[i] qbcla: MRU " UVAST_FIELDSPEC ", window %d bytes.",
-			(uvast) cfg->mru, cfg->window);
+			"[i] qbcla: MRU " UVAST_FIELDSPEC ", window %d bytes, %d \
+bundles in flight in %d bytes.",
+			(uvast) cfg->mru, cfg->window, cfg->txWindow,
+			cfg->txWindowBytes);
 	writeMemo(txt);
 }
-
-/*
- * Drain one qbcl outduct, transmitting each bundle over the connection to
- * the outduct's endpoint (opening one on demand).
- */
 
 /*
  * Wait seconds before the next bundle, or less if the outduct is stopped
@@ -354,24 +392,24 @@ static void pauseSender(QbclNeighbor *nb, int seconds)
 	}
 }
 
+/*
+ * Drain one qbcl outduct, transmitting each bundle over the connection to
+ * the outduct's endpoint (opening one on demand).  The engine reads the
+ * bundle into the connection's transmit ring and does not wait for the
+ * peer to acknowledge it, so this thread goes straight back to the
+ * outduct and several bundles are in flight at once; xmitDone reports
+ * each.
+ */
+
 static void *senderThread(void *parm)
 {
 	QbclNeighbor   *nb = parm;
 	Sdr		sdr = getIonsdr();
-	unsigned char  *buffer;
 	Object		bundleZco;
 	BpAncillaryData ancillaryData;
 	unsigned int	bundleLength;
 	ZcoSource	src;
 	int		refusals = 0;
-
-	buffer = MTAKE(TxWindow);
-	if (buffer == NULL)
-	{
-		putErrmsg("No memory for Qubicle buffer in qbcla.", NULL);
-		ionKillMainThread("qbcla");
-		return NULL;
-	}
 
 	/*
 	 * Adopt the outduct: mark it serviced by this thread and make sure
@@ -405,17 +443,17 @@ static void *senderThread(void *parm)
 		sdr_exit_xn(sdr);
 
 		/*
-		 * The bundle is read out of its ZCO a bufferful at a time,
-		 * as the peer acknowledges what the buffer held, so a
-		 * bundle of any size is sent from a buffer of fixed size.
+		 * The bundle is read out of its ZCO into the connection's
+		 * transmit ring as the peer acknowledges what the ring
+		 * held, so a bundle of any size is sent from a ring of
+		 * fixed size.
 		 */
 
 		src.sdr = sdr;
 		zco_start_transmitting(bundleZco, &src.reader);
 		zco_track_file_offset(&src.reader);
 		if (qbclEngineSendTo(Engine, nb->nodeNbr, nb->host, nb->port,
-				    bundleLength, readZco, &src, buffer,
-				    TxWindow) < 0)
+				    bundleZco, bundleLength, readZco, &src) < 0)
 		{
 			/*
 			 * No session took the bundle, so it goes back to
@@ -449,18 +487,10 @@ static void *senderThread(void *parm)
 		}
 
 		refusals = 0;
-
-		if (bpHandleXmitSuccess(bundleZco) < 0)
-		{
-			putErrmsg("Can't handle xmit success.", NULL);
-			break;
-		}
-
 		sm_TaskYield();
 	}
 
 	nb->vduct->hasThread = 0;
-	MRELEASE(buffer);
 	return NULL;
 }
 
@@ -633,7 +663,8 @@ int main(int argc, char *argv[])
 	if (ductName == NULL)
 	{
 		PUTS("Usage: qbcla -c cert -k key [-C cafile] [-n] [-A alpn] "
-		     "[-t idlesec] <host[:port]>");
+		     "[-t idlesec] [-M mru[:window]] [-W count[:bytes]] "
+		     "[-r bytes] [-w bytes] <host[:port]>");
 		return 0;
 	}
 
@@ -685,14 +716,13 @@ int main(int argc, char *argv[])
 	}
 
 	resolveMru(&cfg);
-	TxWindow = cfg.window;
 	rxOps.open = rxOpen;
 	rxOps.append = rxAppend;
 	rxOps.end = rxEnd;
 	rxOps.cancel = rxCancel;
 	rxOps.close = rxClose;
 	rxOps.user = &Rx;
-	Engine = qbclEngineStart(&cfg, &rxOps);
+	Engine = qbclEngineStart(&cfg, &rxOps, xmitDone);
 	if (Engine == NULL)
 	{
 		putErrmsg("qbcla: can't start QUIC engine.", NULL);

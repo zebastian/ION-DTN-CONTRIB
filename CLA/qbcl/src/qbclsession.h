@@ -16,6 +16,7 @@
 
 #include "platform.h"
 #include "qbcla.h"
+#include "sdrxn.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -51,25 +52,36 @@ typedef struct
 typedef int (*QbclReadFn)(void *ctx, unsigned char *buf, int len);
 
 /*
- * Bind the UDP socket named by cfg and start the I/O thread.  Returns
- * NULL on failure.
+ * Reports the outcome of a bundle qbclEngineSendTo took: succeeded is 1
+ * once the peer has acknowledged its whole stream, 0 when the stream or
+ * the connection ended first.  Runs on the engine's I/O thread, or on
+ * the thread that stops the engine, once for every bundle taken.
  */
-QbclSession *qbclEngineStart(const QbclConfig *cfg, const QbclRxOps *rx);
+typedef void (*QbclXmitFn)(Object bundle, int succeeded);
+
+/*
+ * Bind the UDP socket named by cfg and start the I/O thread.  The
+ * outcome of each bundle sent is reported to done.  Returns NULL on
+ * failure.
+ */
+QbclSession *qbclEngineStart(const QbclConfig *cfg, const QbclRxOps *rx,
+		QbclXmitFn done);
 
 /*
  * Send one bundle to node nodeNbr, which the egress plan places at
  * host:port.  Any live connection whose peer certificate identified it as
  * nodeNbr is used, whether this node opened it or accepted it; failing
- * that a connection to host:port is opened.  Blocks until QUIC has
- * acknowledged the whole stream (the point at which the draft deems the
- * transfer complete).  The bundle, len octets, is read with read(ctx)
- * into buf, bufLen octets at a time, as the peer acknowledges what
- * buf held before.  Returns 0 on success, -1 on failure (the bundle
- * should be re-queued).
+ * that a connection to host:port is opened.  The bundle, len octets, is
+ * read with read(ctx) into the connection's transmit ring as the ring has
+ * room, on a stream of its own.  The call returns once the last octet is
+ * in the ring, without waiting for the peer to acknowledge them, so that
+ * several bundles are in flight at once; it waits only for a place in
+ * the connection's window and for room in its ring.  Returns 0 when the
+ * bundle was taken, whose outcome is then reported to done with bundle
+ * as given; -1 when it was not, when the caller still owns it.
  */
 int qbclEngineSendTo(QbclSession *s, uvast nodeNbr, const char *host, int port,
-		uvast len, QbclReadFn read, void *ctx, unsigned char *buf,
-		int bufLen);
+		Object bundle, uvast len, QbclReadFn read, void *ctx);
 
 /*
  * Close every connection with QBCL_NO_ERROR, stop the I/O thread and

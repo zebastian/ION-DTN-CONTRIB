@@ -63,6 +63,19 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t len)
 		}
 	}
 
+	{
+		int count = 0;
+		int bytes = 0;
+
+		if (qbclParseWindow(text, &count, &bytes) == 0)
+		{
+			assert(count >= 1 && count <= QBCL_MAX_TX_WINDOW);
+			assert(bytes == 0 ||
+					(bytes >= QBCL_MIN_TX_BYTES &&
+							bytes <= QBCL_MAX_TX_BYTES));
+		}
+	}
+
 	free(text);
 	return 0;
 }

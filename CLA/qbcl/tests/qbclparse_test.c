@@ -83,6 +83,35 @@ static void test_parse_mru(void)
 	assert(mru == 7 && window == 9);
 }
 
+static void test_parse_window(void)
+{
+	int count = 7;
+	int bytes = 9;
+
+	assert(qbclParseWindow("16", &count, &bytes) == 0);
+	assert(count == 16 && bytes == 9);
+	assert(qbclParseWindow("1:1024", &count, &bytes) == 0);
+	assert(count == 1 && bytes == 1024);
+	assert(qbclParseWindow("1024:1073741824", &count, &bytes) == 0);
+	assert(count == 1024 && bytes == 1073741824);
+
+	count = 7;
+	bytes = 9;
+	assert(qbclParseWindow("0", &count, &bytes) < 0);
+	assert(qbclParseWindow("1025", &count, &bytes) < 0);
+	assert(qbclParseWindow("16:1023", &count, &bytes) < 0);
+	assert(qbclParseWindow("16:1073741825", &count, &bytes) < 0);
+	assert(qbclParseWindow("16:", &count, &bytes) < 0);
+	assert(qbclParseWindow("16:-4096", &count, &bytes) < 0);
+	assert(qbclParseWindow("16x", &count, &bytes) < 0);
+	assert(qbclParseWindow("-16", &count, &bytes) < 0);
+	assert(qbclParseWindow(" 16", &count, &bytes) < 0);
+	assert(qbclParseWindow("", &count, &bytes) < 0);
+	assert(qbclParseWindow("99999999999999999999", &count, &bytes) < 0);
+	assert(qbclParseWindow(NULL, &count, &bytes) < 0);
+	assert(count == 7 && bytes == 9);
+}
+
 static void test_ia5_string(void)
 {
 	static const unsigned char shortForm[] = { 0x16, 0x07, 'i', 'p', 'n',
@@ -116,6 +145,7 @@ int main(void)
 	test_duct_name();
 	test_node_from_eid();
 	test_parse_mru();
+	test_parse_window();
 	test_ia5_string();
 	return 0;
 }

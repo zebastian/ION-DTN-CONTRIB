@@ -39,12 +39,6 @@
 #include "qbcludp.h"
 
 /*
- * Concurrent inbound bundle streams a peer may have open at once; each
- * holds at most one bundle, so this bounds inbound buffering.
- */
-#define QBCL_MAX_RX_STREAMS 16
-
-/*
  * One inbound bundle under way, on one unidirectional stream.  Its octets
  * are gathered into buf, a window of the configured size, and handed to
  * the engine's delivery thread each time the window fills and when the
@@ -53,14 +47,15 @@
  * goes on serving every connection.  The stream's flow-control window is
  * buf, and it is extended by what was delivered once the delivery thread
  * is done with buf, so the peer never sends more than buf holds.  A
- * connection has QBCL_MAX_RX_STREAMS of these, windows and reception
- * contexts included, from the moment it is set up.
+ * connection has one of these for each stream a peer may have open at
+ * once (-W count), windows and reception contexts included, from the
+ * moment it is set up.
  */
 
-#define RX_FILLING	    0 /* the I/O thread fills buf. */
-#define RX_QUEUED	    1 /* buf awaits the delivery thread. */
-#define RX_DELIVERING	    2 /* the delivery thread holds buf. */
-#define RX_DELIVERED	    3 /* done: the I/O thread takes buf back. */
+#define RX_FILLING    0 /* the I/O thread fills buf. */
+#define RX_QUEUED     1 /* buf awaits the delivery thread. */
+#define RX_DELIVERING 2 /* the delivery thread holds buf. */
+#define RX_DELIVERED  3 /* done: the I/O thread takes buf back. */
 
 typedef struct QbclRxStream
 {
@@ -79,6 +74,35 @@ typedef struct QbclRxStream
 	uint64_t	     total;   /* octets of the bundle so far. */
 	void		    *acq;     /* reception context. */
 } QbclRxStream;
+
+/*
+ * One outbound bundle, on a unidirectional stream of its own.  Its octets
+ * pass through the connection's transmit ring: the sender reads them in
+ * as the ring has room, and they stay there until the peer has
+ * acknowledged them, since ngtcp2 may retransmit any octet it has not had
+ * acknowledged, and does so from the ring.  The bundles of a connection
+ * follow one another in its ring, so a bundle's octets are reused only
+ * once every older bundle's have been acknowledged.  A connection has
+ * -W count of these, and its ring, from the moment it is set up.  All of
+ * it is read and written under the mutex.
+ */
+
+typedef struct
+{
+	int	 inUse;
+	int	 filling;   /* the sender still reads it, and owns it. */
+	int	 fin;	    /* FIN serialized. */
+	int	 cancelled; /* the peer ended the stream early. */
+	int	 blocked;   /* flow-controlled, this writeConn pass. */
+	int64_t	 stream;    /* -1 until opened. */
+	uint64_t seq;	    /* order in which it was queued. */
+	uint64_t len;
+	uint64_t base;	    /* ring offset of its first octet. */
+	uint64_t filled;    /* octets read into the ring. */
+	uint64_t off;	    /* octets handed to ngtcp2. */
+	uint64_t acked;	    /* octets acknowledged, in order. */
+	Object	 bundle;    /* reported to the engine's done. */
+} QbclTxSlot;
 
 typedef struct QbclConn
 {
@@ -119,23 +143,21 @@ typedef struct QbclConn
 	char  peerEid[QBCL_MAX_EID_LEN];
 
 	/*
-	 * The one outbound bundle in flight, on a stream of its own.
-	 * sendData points into the sender thread's buffer, which stays
-	 * valid until the transfer completes: ngtcp2 keeps the octets it
-	 * has not yet had acknowledged and may retransmit from them.
+	 * The bundles in flight, and the ring their octets pass through.
+	 * txProgress is when a transfer last made progress - was queued
+	 * into an idle window, given its stream, had octets acknowledged or
+	 * settled - and a connection whose transfers make none for the idle
+	 * time is stalled: its peer keeps it alive but takes no bundle.
 	 */
-	const unsigned char *sendData;	 /* ring of sendCap octets. */
-	int		     sendCap;
-	uint64_t	     sendLen;
-	uint64_t	     sendFilled; /* octets read into the ring. */
-	uint64_t	     sendOff;	 /* octets handed to ngtcp2. */
-	int64_t		     sendStream; /* -1 until the stream is opened. */
-	uint64_t	     sendAcked;	 /* octets acknowledged by the peer. */
-	int		     sendFin;	 /* FIN serialized. */
-	int		     sendPending;
-	int		     sendDone;	 /* whole stream acknowledged. */
+	QbclTxSlot    *tx;
+	unsigned char *txRing;
+	uint64_t       txHead;	/* octets ever read into the ring. */
+	uint64_t       txSeq;	/* transfers ever queued. */
+	int	       txBusy;	/* slots in use. */
+	ngtcp2_tstamp  txProgress;
+	int	       stalled; /* close with QBCL_NO_ERROR. */
 
-	QbclRxStream rx[QBCL_MAX_RX_STREAMS];
+	QbclRxStream *rx;	/* one per inbound stream (-W count). */
 } QbclConn;
 
 /*
@@ -186,6 +208,7 @@ struct QbclSession
 	QbclDial    *dials;	/* Per node, under the mutex. */
 	unsigned int randState; /* Backoff randomization (4.1). */
 	QbclRxOps    rxOps;
+	QbclXmitFn   xmitDone;
 };
 
 /* Shared state */
@@ -194,7 +217,7 @@ struct QbclSession
  * One I/O thread drives every connection, while sender threads claim
  * connections, publish the ones they dial and wait on them.  So every
  * read and write of the connection list, and of the fields a sender
- * reads (failed, handshakeDone, peerNode, sendBusy and the send
+ * reads (failed, handshakeDone, peerNode, sendBusy and the transmit
  * state), is made under s->mutex - by the I/O thread too, when it
  * writes them; it alone writes most of them, so its own reads need no
  * lock.  The work a walk does on a connection is not made under the
@@ -280,7 +303,7 @@ static QbclRxStream *rxSlot(QbclConn *qc, int64_t id, int claim)
 	QbclRxStream *rxs;
 	int	      i;
 
-	for (i = 0; i < QBCL_MAX_RX_STREAMS; i++)
+	for (i = 0; i < qc->owner->cfg.txWindow; i++)
 	{
 		if (qc->rx[i].inUse && qc->rx[i].id == id)
 		{
@@ -293,7 +316,7 @@ static QbclRxStream *rxSlot(QbclConn *qc, int64_t id, int claim)
 		return NULL;
 	}
 
-	for (i = 0; i < QBCL_MAX_RX_STREAMS; i++)
+	for (i = 0; i < qc->owner->cfg.txWindow; i++)
 	{
 		rxs = &qc->rx[i];
 		if (!rxs->inUse)
@@ -381,7 +404,7 @@ static int rxRetract(QbclSession *s, QbclConn *qc)
 		pp = &(*pp)->nextReady;
 	}
 
-	for (i = 0; i < QBCL_MAX_RX_STREAMS; i++)
+	for (i = 0; i < s->cfg.txWindow; i++)
 	{
 		if (qc->rx[i].inUse && qc->rx[i].state == RX_DELIVERING)
 		{
@@ -406,7 +429,7 @@ static void rxTakeBack(QbclConn *qc)
 	int	      i;
 	int	      done;
 
-	for (i = 0; i < QBCL_MAX_RX_STREAMS; i++)
+	for (i = 0; i < s->cfg.txWindow; i++)
 	{
 		rxs = &qc->rx[i];
 		pthread_mutex_lock(&s->mutex);
@@ -436,8 +459,8 @@ static void rxTakeBack(QbclConn *qc)
 			 * The stream is spent, so let the peer open another
 			 * in its place.  A stream limit is a budget for the
 			 * lifetime of the connection, not for concurrency,
-			 * so without this the peer could only ever send
-			 * QBCL_MAX_RX_STREAMS bundles.
+			 * so without this the peer could only ever send as
+			 * many bundles as -W count.
 			 */
 
 			if (rxs->jobFin)
@@ -517,16 +540,32 @@ static void *engineDeliver(void *parm)
 }
 
 /*
- * Give a connection its reception windows and contexts, when it is set
- * up, so that what it holds does not grow with what the peer sends.
+ * Give a connection its reception windows and contexts, and its transmit
+ * slots and ring, when it is set up, so that what it holds does not grow
+ * with what is sent either way.
  */
 
 static int allocRx(QbclConn *qc)
 {
 	QbclSession *s = qc->owner;
+	size_t	     size;
 	int	     i;
 
-	for (i = 0; i < QBCL_MAX_RX_STREAMS; i++)
+	size = sizeof(QbclTxSlot) * (size_t) s->cfg.txWindow;
+	qc->tx = MTAKE(size);
+	qc->txRing = MTAKE(s->cfg.txWindowBytes);
+	size = sizeof(QbclRxStream) * (size_t) s->cfg.txWindow;
+	qc->rx = MTAKE(size);
+	if (qc->tx == NULL || qc->txRing == NULL || qc->rx == NULL)
+	{
+		putErrmsg("qbcla: no memory for a connection's window.",
+				itoa(s->cfg.txWindowBytes));
+		return -1;
+	}
+
+	memset(qc->tx, 0, sizeof(QbclTxSlot) * (size_t) s->cfg.txWindow);
+	memset(qc->rx, 0, size);
+	for (i = 0; i < s->cfg.txWindow; i++)
 	{
 		qc->rx[i].buf = MTAKE(s->cfg.window);
 		if (qc->rx[i].buf == NULL)
@@ -552,7 +591,24 @@ static void freeRx(QbclConn *qc)
 	QbclSession *s = qc->owner;
 	int	     i;
 
-	for (i = 0; i < QBCL_MAX_RX_STREAMS; i++)
+	if (qc->tx != NULL)
+	{
+		MRELEASE(qc->tx);
+		qc->tx = NULL;
+	}
+
+	if (qc->txRing != NULL)
+	{
+		MRELEASE(qc->txRing);
+		qc->txRing = NULL;
+	}
+
+	if (qc->rx == NULL)
+	{
+		return;
+	}
+
+	for (i = 0; i < s->cfg.txWindow; i++)
 	{
 		if (qc->rx[i].inUse)
 		{
@@ -571,6 +627,9 @@ static void freeRx(QbclConn *qc)
 			qc->rx[i].buf = NULL;
 		}
 	}
+
+	MRELEASE(qc->rx);
+	qc->rx = NULL;
 }
 
 /* ngtcp2 callbacks */
@@ -755,8 +814,10 @@ static int recvStreamDataCb(ngtcp2_conn *conn, uint32_t flags,
 }
 
 /*
- * The peer has acknowledged octets of the bundle we are sending; the
- * transfer is complete once the whole stream is acknowledged.
+ * The peer has acknowledged octets of a bundle we are sending, which
+ * ngtcp2 reports in order; the transfer is complete once the whole
+ * stream is acknowledged.  A stream's user data is its transfer's slot,
+ * which a stream that has ended may no longer hold.
  */
 
 static int ackedOffsetCb(ngtcp2_conn *conn, int64_t stream_id, uint64_t offset,
@@ -764,15 +825,19 @@ static int ackedOffsetCb(ngtcp2_conn *conn, int64_t stream_id, uint64_t offset,
 {
 	QbclConn    *qc = user_data;
 	QbclSession *s = qc->owner;
+	QbclTxSlot  *slot = stream_user_data;
 
 	(void) conn;
 	(void) offset;
-	(void) stream_user_data;
 
 	pthread_mutex_lock(&s->mutex);
-	if (qc->sendPending && stream_id == qc->sendStream)
+	if (slot != NULL && slot->inUse && slot->stream == stream_id)
 	{
-		qc->sendAcked += datalen;
+		slot->acked += datalen;
+		if (datalen > 0)
+		{
+			qc->txProgress = qbclNow();
+		}
 	}
 
 	pthread_mutex_unlock(&s->mutex);
@@ -798,7 +863,7 @@ static int streamOpenCb(ngtcp2_conn *conn, int64_t stream_id, void *user_data)
  * partial bundle and return the credit the FIN path would have returned.
  * Our own stream ending means the bundle was carried (a clean close
  * implies every octet and the FIN were acknowledged) unless the peer
- * cancelled it, which fails the transfer.
+ * cancelled it, which fails that transfer alone.
  */
 
 static int streamCloseCb(ngtcp2_conn *conn, uint32_t flags, int64_t stream_id,
@@ -808,7 +873,6 @@ static int streamCloseCb(ngtcp2_conn *conn, uint32_t flags, int64_t stream_id,
 	QbclSession *s = qc->owner;
 
 	(void) app_error_code;
-	(void) stream_user_data;
 
 	if (!ngtcp2_conn_is_local_stream(conn, stream_id))
 	{
@@ -832,15 +896,19 @@ static int streamCloseCb(ngtcp2_conn *conn, uint32_t flags, int64_t stream_id,
 	}
 
 	pthread_mutex_lock(&s->mutex);
-	if (qc->sendPending && stream_id == qc->sendStream)
 	{
-		if (flags & NGTCP2_STREAM_CLOSE_FLAG_APP_ERROR_CODE_SET)
+		QbclTxSlot *slot = stream_user_data;
+
+		if (slot != NULL && slot->inUse && slot->stream == stream_id)
 		{
-			qc->failed = 1; /* Peer cancelled the transfer. */
-		}
-		else
-		{
-			qc->sendAcked = qc->sendLen;
+			if (flags & NGTCP2_STREAM_CLOSE_FLAG_APP_ERROR_CODE_SET)
+			{
+				slot->cancelled = 1;
+			}
+			else
+			{
+				slot->acked = slot->len;
+			}
 		}
 	}
 
@@ -883,19 +951,20 @@ static void setCallbacks(ngtcp2_callbacks *cb, int isServer)
 
 /*
  * Bundles travel on unidirectional streams only, so no bidirectional
- * stream is ever opened.  One stream's flow-control window admits the
- * largest bundle the CLA handles, and the connection window admits
- * several such streams at once.
+ * stream is ever opened.  A peer may have as many streams open at once
+ * as -W count, each with one acquisition window of flow-control credit,
+ * and the connection's credit is all of those windows.
  */
 
 static void defaultTransportParams(const QbclConfig *cfg,
 		ngtcp2_transport_params		    *params)
 {
 	ngtcp2_transport_params_default(params);
-	params->initial_max_streams_uni = QBCL_MAX_RX_STREAMS;
+	params->initial_max_streams_uni = (uint64_t) cfg->txWindow;
 	params->initial_max_streams_bidi = 0;
 	params->initial_max_stream_data_uni = (uint64_t) cfg->window;
-	params->initial_max_data = (uint64_t) cfg->window * QBCL_MAX_RX_STREAMS;
+	params->initial_max_data =
+			(uint64_t) cfg->window * (uint64_t) cfg->txWindow;
 	params->max_idle_timeout = (ngtcp2_tstamp) cfg->idleSec * NGTCP2_SECONDS;
 }
 
@@ -917,9 +986,45 @@ static int setupTls(QbclSession *s, QbclConn *qc, int isServer)
 /* Packet I/O */
 
 /*
+ * The transfer whose octets go out next: the oldest that has a stream,
+ * octets read in and not yet written, and is not flow-controlled.  cur
+ * is the one chosen last, which stays the choice until it has nothing
+ * to write, so that the slots are not searched for every packet.  Called
+ * with the mutex.
+ */
+
+static QbclTxSlot *txNextData(QbclConn *qc, QbclTxSlot *cur)
+{
+	QbclTxSlot *slot;
+	QbclTxSlot *best = NULL;
+	int	    i;
+
+	if (cur != NULL && cur->inUse && cur->stream >= 0 && !cur->fin &&
+			!cur->blocked && !cur->cancelled &&
+			cur->off < cur->filled)
+	{
+		return cur;
+	}
+
+	for (i = 0; i < qc->owner->cfg.txWindow; i++)
+	{
+		slot = &qc->tx[i];
+		if (slot->inUse && slot->stream >= 0 && !slot->fin &&
+				!slot->blocked && !slot->cancelled &&
+				slot->off < slot->filled &&
+				(best == NULL || slot->seq < best->seq))
+		{
+			best = slot;
+		}
+	}
+
+	return best;
+}
+
+/*
  * Drain all packets ngtcp2 wants to send for this connection, offering it
- * the bundle in flight (if any) until the whole bundle plus FIN has been
- * serialized.  Runs on the I/O thread.
+ * the octets of the bundles in flight, oldest first, until each bundle
+ * plus FIN has been serialized.  Runs on the I/O thread.
  */
 
 static int writeConn(QbclConn *qc)
@@ -928,11 +1033,18 @@ static int writeConn(QbclConn *qc)
 	QbclTxBatch	    batch;
 	ngtcp2_path_storage ps;
 	ngtcp2_pkt_info	    pi;
-	int		    blocked = 0; /* stream is flow-controlled. */
+	QbclTxSlot	   *cur = NULL;
+	int		    i;
 
 	qbclTxBatchInit(&batch, s->fd, &s->useGso,
 			(struct sockaddr *) &qc->remote, qc->remoteLen);
+	pthread_mutex_lock(&s->mutex);
+	for (i = 0; i < s->cfg.txWindow; i++)
+	{
+		qc->tx[i].blocked = 0;
+	}
 
+	pthread_mutex_unlock(&s->mutex);
 	for (;;)
 	{
 		ngtcp2_vec    datav;
@@ -943,6 +1055,7 @@ static int writeConn(QbclConn *qc)
 		ngtcp2_ssize  pdatalen = -1;
 		ngtcp2_ssize  nwrite;
 		ngtcp2_tstamp ts = qbclNow();
+		size_t	      cap = (size_t) s->cfg.txWindowBytes;
 		int	      rc;
 
 		ngtcp2_path_storage_init(&ps, (struct sockaddr *) &qc->local,
@@ -950,12 +1063,12 @@ static int writeConn(QbclConn *qc)
 				qc->remoteLen, NULL);
 
 		pthread_mutex_lock(&s->mutex);
-		if (!blocked && qc->sendPending && qc->sendStream >= 0 &&
-				!qc->sendFin && qc->sendOff < qc->sendFilled)
+		cur = txNextData(qc, cur);
+		if (cur != NULL)
 		{
-			size_t at = (size_t) (qc->sendOff %
-					(uint64_t) qc->sendCap);
-			size_t run = (size_t) (qc->sendFilled - qc->sendOff);
+			size_t at = (size_t) ((cur->base + cur->off) %
+					(uint64_t) cap);
+			size_t run = (size_t) (cur->filled - cur->off);
 
 			/*
 			 * The octets read into the ring and not yet
@@ -963,13 +1076,13 @@ static int writeConn(QbclConn *qc)
 			 * is written on the next pass, from the start.
 			 */
 
-			if (run > (size_t) qc->sendCap - at)
+			if (run > cap - at)
 			{
-				run = (size_t) qc->sendCap - at;
+				run = cap - at;
 			}
 
-			streamId = qc->sendStream;
-			datav.base = (uint8_t *) (uintptr_t) qc->sendData + at;
+			streamId = cur->stream;
+			datav.base = qc->txRing + at;
 			datav.len = run;
 			pv = &datav;
 			pvcnt = 1;
@@ -980,7 +1093,7 @@ static int writeConn(QbclConn *qc)
 			 * sets it on the frame that takes that octet.
 			 */
 
-			if (qc->sendOff + run == qc->sendLen)
+			if (cur->off + run == cur->len)
 			{
 				flags = NGTCP2_WRITE_STREAM_FLAG_FIN;
 			}
@@ -1012,12 +1125,18 @@ static int writeConn(QbclConn *qc)
 		{
 			/*
 			 * The peer's flow-control window is full; keep
-			 * sending the connection's other frames and offer
-			 * the bundle again on a later pass, once the peer
-			 * has enlarged the window.
+			 * sending the connection's other bundles and
+			 * frames, and offer this one again on a later
+			 * pass, once the peer has enlarged the window.
 			 */
 
-			blocked = 1;
+			if (cur != NULL)
+			{
+				pthread_mutex_lock(&s->mutex);
+				cur->blocked = 1;
+				pthread_mutex_unlock(&s->mutex);
+			}
+
 			continue;
 		}
 
@@ -1030,18 +1149,18 @@ static int writeConn(QbclConn *qc)
 			return -1;
 		}
 
-		if (pdatalen >= 0)
+		if (pdatalen >= 0 && cur != NULL)
 		{
 			pthread_mutex_lock(&s->mutex);
-			qc->sendOff += (uint64_t) pdatalen;
-			if (qc->sendOff >= qc->sendLen)
+			cur->off += (uint64_t) pdatalen;
+			if (cur->off >= cur->len)
 			{
 				/*
 				 * All the octets given were serialized,
 				 * so ngtcp2 set FIN on the frame.
 				 */
 
-				qc->sendFin = 1;
+				cur->fin = 1;
 			}
 
 			pthread_mutex_unlock(&s->mutex);
@@ -1119,7 +1238,7 @@ static void closeFailedConn(QbclConn *qc)
 	{
 		closeConn(qc, QBCL_PROTOCOL_ERROR);
 	}
-	else if (qc->wrongNode)
+	else if (qc->wrongNode || qc->stalled)
 	{
 		closeConn(qc, QBCL_NO_ERROR);
 	}
@@ -1217,16 +1336,20 @@ static int   serverFeedPacket(void *user, const uint8_t *pkt, size_t len);
 static void  removeConn(QbclSession *s, QbclConn *dead);
 
 /*
- * Open the stream for the bundle awaiting transmission, once the
+ * Open a stream for each bundle awaiting one, oldest first, once the
  * handshake is done.  A peer that is momentarily out of stream credit
- * simply leaves the bundle pending until it grants more.
+ * simply leaves the bundles pending until it grants more.  Each stream's
+ * user data is its transfer's slot.
  */
 
 static void perConnBringup(QbclConn *qc)
 {
 	QbclSession *s = qc->owner;
+	QbclTxSlot  *slot;
+	QbclTxSlot  *next;
 	int64_t	     sid;
 	int	     rc;
+	int	     i;
 
 	if (!qc->handshakeDone)
 	{
@@ -1234,23 +1357,44 @@ static void perConnBringup(QbclConn *qc)
 	}
 
 	pthread_mutex_lock(&s->mutex);
-	if (qc->sendPending && qc->sendStream < 0)
+	for (;;)
 	{
-		rc = ngtcp2_conn_open_uni_stream(qc->conn, &sid, qc);
-		if (rc == 0)
+		next = NULL;
+		for (i = 0; i < s->cfg.txWindow; i++)
 		{
-			qc->sendStream = sid;
+			slot = &qc->tx[i];
+			if (slot->inUse && slot->stream < 0 && !slot->cancelled &&
+					(next == NULL || slot->seq < next->seq))
+			{
+				next = slot;
+			}
 		}
-		else if (rc != NGTCP2_ERR_STREAM_ID_BLOCKED)
+
+		if (next == NULL)
 		{
-			qc->failed = 1;
+			break;
 		}
+
+		rc = ngtcp2_conn_open_uni_stream(qc->conn, &sid, next);
+		if (rc != 0)
+		{
+			if (rc != NGTCP2_ERR_STREAM_ID_BLOCKED)
+			{
+				qc->failed = 1;
+			}
+
+			break;
+		}
+
+		next->stream = sid;
+		qc->txProgress = qbclNow();
 	}
 
 	pthread_mutex_unlock(&s->mutex);
 }
 
-QbclSession *qbclEngineStart(const QbclConfig *cfg, const QbclRxOps *rx)
+QbclSession *qbclEngineStart(const QbclConfig *cfg, const QbclRxOps *rx,
+		QbclXmitFn done)
 {
 	QbclSession	*s;
 	struct addrinfo	 hints;
@@ -1273,6 +1417,7 @@ QbclSession *qbclEngineStart(const QbclConfig *cfg, const QbclRxOps *rx)
 	memset(s, 0, sizeof(*s));
 	s->cfg = *cfg;
 	s->rxOps = *rx;
+	s->xmitDone = done;
 	s->fd = -1;
 	s->wakePipe[0] = s->wakePipe[1] = -1;
 	pthread_mutex_init(&s->mutex, NULL);
@@ -1414,7 +1559,6 @@ static int qbclEngineConnect(QbclSession *s, uvast nodeNbr, const char *host,
 	memset(qc, 0, sizeof(*qc));
 	qc->owner = s;
 	qc->clientRole = 1;
-	qc->sendStream = -1;
 	if (allocRx(qc) < 0)
 	{
 		freeConn(qc);
@@ -1544,30 +1688,100 @@ static int qbclEngineConnect(QbclSession *s, uvast nodeNbr, const char *host,
 	return 0;
 }
 
-/* Mark completed transfers and wake any waiting sender/connect threads. */
+/* Wake any waiting sender/connect threads. */
 
 static void engineWakeWaiters(QbclSession *s)
 {
-	QbclConn *qc;
-
 	pthread_mutex_lock(&s->mutex);
-	for (qc = s->conns; qc != NULL; qc = qc->next)
-	{
-		if (qc->sendPending && qc->sendFin && qc->sendAcked >= qc->sendLen)
-		{
-			qc->sendDone = 1;
-		}
-	}
-
 	pthread_cond_broadcast(&s->cond);
 	pthread_mutex_unlock(&s->mutex);
 }
 
-/* Service every connection once: bring-up, close-out, and flush. */
+/*
+ * Report the transfers of a connection that are settled: those whose
+ * whole stream the peer has acknowledged, and those the peer ended
+ * early, which failed; with failAll, also every other one the sender is
+ * done with, since the connection has ended.  A transfer still being
+ * read in belongs to its sender, which a connection that has ended
+ * fails.  Each slot is freed before its bundle is reported, outside the
+ * lock: the report waits for ION's SDR.  Runs on the I/O thread, or once
+ * it has ended on the thread that stops the engine.
+ */
+
+static void settleTransfers(QbclConn *qc, int failAll)
+{
+	QbclSession *s = qc->owner;
+	QbclTxSlot  *slot;
+	Object	     bundle;
+	int	     report;
+	int	     ok;
+	int	     i;
+
+	for (i = 0; i < s->cfg.txWindow; i++)
+	{
+		report = 0;
+		ok = 0;
+		pthread_mutex_lock(&s->mutex);
+		slot = &qc->tx[i];
+		if (slot->inUse && !slot->filling)
+		{
+			if (slot->fin && slot->acked >= slot->len)
+			{
+				report = ok = 1;
+			}
+			else if (slot->cancelled || failAll)
+			{
+				report = 1;
+			}
+		}
+
+		if (report)
+		{
+			bundle = slot->bundle;
+			slot->inUse = 0;
+			qc->txBusy--;
+			qc->txProgress = qbclNow();
+		}
+
+		pthread_mutex_unlock(&s->mutex);
+		if (report)
+		{
+			s->xmitDone(bundle, ok);
+		}
+	}
+}
+
+/*
+ * Whether a connection's transfers have made no progress for the idle
+ * time.  QUIC ends a connection on which nothing at all arrives for that
+ * long; this ends one on which packets still arrive but bundles do not
+ * move, such as one whose peer keeps it alive but never extends the
+ * flow-control credit of a stream, so that a bundle in flight is never
+ * acknowledged and would hold its place in the window for good.
+ */
+
+static int connStalled(QbclConn *qc, ngtcp2_tstamp now)
+{
+	QbclSession *s = qc->owner;
+	int	     stalled;
+
+	pthread_mutex_lock(&s->mutex);
+	stalled = (qc->txBusy > 0 &&
+			now - qc->txProgress > (ngtcp2_tstamp) s->cfg.idleSec *
+							NGTCP2_SECONDS);
+	pthread_mutex_unlock(&s->mutex);
+	return stalled;
+}
+
+/*
+ * Service every connection once: settle transfers, bring-up, close-out,
+ * and flush.
+ */
 
 static void engineServiceConns(QbclSession *s)
 {
 	QbclConn *qc;
+	char	  memoBuf[200];
 
 	for (qc = firstConn(s); qc != NULL; qc = nextConn(s, qc))
 	{
@@ -1578,6 +1792,21 @@ static void engineServiceConns(QbclSession *s)
 		}
 
 		pthread_mutex_unlock(&s->mutex);
+		if (!qc->failed && connStalled(qc, qbclNow()))
+		{
+			isprintf(memoBuf, sizeof(memoBuf),
+					"[?] qbcl: no bundle to node " UVAST_FIELDSPEC
+					" has moved for %d s; ending the session.",
+					qc->peerNode != 0 ? qc->peerNode :
+							    qc->expectNode,
+					s->cfg.idleSec);
+			writeMemo(memoBuf);
+			pthread_mutex_lock(&s->mutex);
+			qc->stalled = 1;
+			qc->failed = 1;
+			pthread_mutex_unlock(&s->mutex);
+		}
+
 		if (qc->failed)
 		{
 			closeFailedConn(qc);
@@ -1585,6 +1814,7 @@ static void engineServiceConns(QbclSession *s)
 		}
 
 		rxTakeBack(qc);
+		settleTransfers(qc, 0);
 		perConnBringup(qc);
 		oK(writeConn(qc));
 	}
@@ -1714,6 +1944,7 @@ static void *engineIo(void *parm)
 			if (reap)
 			{
 				closeFailedConn(qc);
+				settleTransfers(qc, 1);
 				engineWakeWaiters(s);
 				removeConn(s, qc);
 			}
@@ -1808,70 +2039,118 @@ static QbclConn *claimReadyConn(QbclSession *s, uvast nodeNbr, const char *host,
 }
 
 /*
- * Hand one bundle to the I/O thread (the only thread that may touch the
- * non-thread-safe ngtcp2 connection) and block until the peer has
- * acknowledged the whole stream.  Waiting for the acknowledgement is what
- * the draft deems transfer completion, and it also keeps the caller's
- * buffer valid for as long as ngtcp2 may retransmit from it.
+ * The octets of the transmit ring that hold what the peer has yet to
+ * acknowledge, from the oldest such octet of any transfer to the last
+ * one read in.  Called with the mutex.
  */
 
-static int doSend(QbclSession *s, QbclConn *qc, uvast len, QbclReadFn read,
-		void *ctx, unsigned char *buf, int bufLen)
+static uint64_t txRingUsed(QbclConn *qc)
 {
-	int failed;
+	QbclTxSlot *slot;
+	uint64_t    tail = qc->txHead;
+	int	    i;
+
+	for (i = 0; i < qc->owner->cfg.txWindow; i++)
+	{
+		slot = &qc->tx[i];
+		if (slot->inUse && !slot->cancelled &&
+				slot->base + slot->acked < tail)
+		{
+			tail = slot->base + slot->acked;
+		}
+	}
+
+	return qc->txHead - tail;
+}
+
+/*
+ * Hand one bundle to the I/O thread (the only thread that may touch the
+ * non-thread-safe ngtcp2 connection): take a slot in the connection's
+ * window and read the bundle into its ring, as the ring has room, and
+ * return once the last octet is in.  The I/O thread reports the outcome
+ * from then on, when the peer has acknowledged the whole stream - which
+ * the draft deems transfer completion - or the stream or the connection
+ * has ended.  A wait for a slot or for room ends when the connection
+ * does, which a stall ends too, or when the senders are released.
+ */
+
+static int queueTransfer(QbclSession *s, QbclConn *qc, Object bundle, uvast len,
+		QbclReadFn read, void *ctx)
+{
+	QbclTxSlot *slot = NULL;
+	uint64_t    cap = (uint64_t) s->cfg.txWindowBytes;
+	int	    i;
 
 	pthread_mutex_lock(&s->mutex);
-	qc->sendData = buf;
-	qc->sendCap = bufLen;
-	qc->sendLen = len;
-	qc->sendFilled = 0;
-	qc->sendOff = 0;
-	qc->sendAcked = 0;
-	qc->sendStream = -1;
-	qc->sendFin = 0;
-	qc->sendDone = 0;
-	qc->sendPending = 1;
-	for (;;)
+	while (slot == NULL)
+	{
+		if (qc->failed || qc->giveUp || s->releasing)
+		{
+			pthread_mutex_unlock(&s->mutex);
+			return -1;
+		}
+
+		for (i = 0; i < s->cfg.txWindow; i++)
+		{
+			if (!qc->tx[i].inUse)
+			{
+				slot = &qc->tx[i];
+				break;
+			}
+		}
+
+		if (slot == NULL)
+		{
+			pthread_cond_wait(&s->cond, &s->mutex);
+		}
+	}
+
+	memset(slot, 0, sizeof(*slot));
+	slot->inUse = 1;
+	slot->filling = 1;
+	slot->stream = -1;
+	slot->seq = qc->txSeq++;
+	slot->len = len;
+	slot->base = qc->txHead;
+	slot->bundle = bundle;
+	if (qc->txBusy++ == 0)
+	{
+		qc->txProgress = qbclNow();
+	}
+
+	while (slot->filled < slot->len)
 	{
 		uint64_t at;
 		uint64_t room;
 		uint64_t want;
 		int	 got;
 
-		/*
-		 * Read more of the bundle into the ring as the peer
-		 * acknowledges what it held: ngtcp2 may retransmit any
-		 * octet it has not had acknowledged, from the ring.
-		 */
-
-		while (!qc->sendDone && !qc->failed && !qc->giveUp &&
-				!(qc->sendFilled < qc->sendLen &&
-						qc->sendFilled - qc->sendAcked <
-								(uint64_t) bufLen))
+		while (!qc->failed && !qc->giveUp && !s->releasing &&
+				!slot->cancelled && txRingUsed(qc) >= cap)
 		{
 			pthread_cond_wait(&s->cond, &s->mutex);
 		}
 
-		if (qc->sendDone || qc->failed || qc->giveUp)
+		if (qc->failed || qc->giveUp || s->releasing || slot->cancelled)
 		{
 			break;
 		}
 
-		at = qc->sendFilled % (uint64_t) bufLen;
-		room = (uint64_t) bufLen - (qc->sendFilled - qc->sendAcked);
-		want = qc->sendLen - qc->sendFilled;
+		at = qc->txHead % cap;
+		room = cap - txRingUsed(qc);
+		want = slot->len - slot->filled;
 		if (want > room)
 		{
 			want = room;
 		}
 
-		if (want > (uint64_t) bufLen - at)
+		if (want > cap - at)
 		{
-			want = (uint64_t) bufLen - at;
+			want = cap - at;
 		}
 
 		pthread_mutex_unlock(&s->mutex);
-		got = read(ctx, buf + at, (int) want);
+		got = read(ctx, qc->txRing + at, (int) want);
 		pthread_mutex_lock(&s->mutex);
 		if (got <= 0)
 		{
@@ -1886,18 +2165,41 @@ static int doSend(QbclSession *s, QbclConn *qc, uvast len, QbclReadFn read,
 			break;
 		}
 
-		qc->sendFilled += (uint64_t) got;
+		slot->filled += (uint64_t) got;
+		qc->txHead += (uint64_t) got;
+		if (slot->filled == slot->len)
+		{
+			slot->filling = 0; /* The I/O thread reports it. */
+		}
+
 		pthread_mutex_unlock(&s->mutex);
 		wakeIo(s);
 		pthread_mutex_lock(&s->mutex);
 	}
 
-	qc->sendPending = 0;
-	qc->sendData = NULL;
-	failed = (qc->failed || qc->giveUp);
+	if (slot->filling)
+	{
+		/*
+		 * Not all of it was read in, so it is not taken: free its
+		 * slot, and end the connection, which is what tells the peer
+		 * to discard what it has of the bundle, unless the peer has
+		 * ended the stream itself.
+		 */
+
+		if (!slot->cancelled)
+		{
+			qc->giveUp = 1;
+		}
+
+		slot->inUse = 0;
+		qc->txBusy--;
+		pthread_mutex_unlock(&s->mutex);
+		wakeIo(s);
+		return -1;
+	}
+
 	pthread_mutex_unlock(&s->mutex);
-	wakeIo(s);
-	return failed ? -1 : 0;
+	return 0;
 }
 
 /* Reconnection backoff */
@@ -1995,8 +2297,7 @@ static void noteDial(QbclSession *s, uvast nodeNbr, int established)
 }
 
 int qbclEngineSendTo(QbclSession *s, uvast nodeNbr, const char *host, int port,
-		uvast len, QbclReadFn read, void *ctx, unsigned char *buf,
-		int bufLen)
+		Object bundle, uvast len, QbclReadFn read, void *ctx)
 {
 	QbclConn *qc;
 	int	  exists;
@@ -2059,7 +2360,7 @@ int qbclEngineSendTo(QbclSession *s, uvast nodeNbr, const char *host, int port,
 		dialed = 1;
 	}
 
-	rc = doSend(s, qc, len, read, ctx, buf, bufLen);
+	rc = queueTransfer(s, qc, bundle, len, read, ctx);
 
 	pthread_mutex_lock(&s->mutex);
 	qc->sendBusy = 0;
@@ -2123,9 +2424,15 @@ void qbclEngineStop(QbclSession *s)
 		s->hasDeliverThread = 0;
 	}
 
+	/*
+	 * Bundles still in flight go back to BP: the I/O thread, which
+	 * reports them otherwise, has ended.
+	 */
+
 	for (qc = s->conns; qc != NULL; qc = next)
 	{
 		next = qc->next;
+		settleTransfers(qc, 1);
 		freeConn(qc);
 	}
 
@@ -2196,7 +2503,6 @@ static QbclConn *acceptConn(QbclSession *s, const uint8_t *pkt, size_t pktlen,
 
 	memset(qc, 0, sizeof(*qc));
 	qc->owner = s;
-	qc->sendStream = -1;
 	if (allocRx(qc) < 0)
 	{
 		freeConn(qc);

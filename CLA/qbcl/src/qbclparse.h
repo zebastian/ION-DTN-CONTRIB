@@ -48,6 +48,21 @@ uint64_t qbclNodeFromEid(const char *eid);
  */
 int qbclParseMru(const char *arg, uint64_t *mru, int *window);
 
+/* The bounds of -W count[:bytes]. */
+#define QBCL_MAX_TX_WINDOW 1024
+#define QBCL_MIN_TX_BYTES  1024
+#define QBCL_MAX_TX_BYTES  (1 << 30)
+
+/*
+ * Parse the -W argument "count[:bytes]": how many bundles may be in
+ * flight on one connection at once, 1 to QBCL_MAX_TX_WINDOW, and
+ * optionally the octets of the transmit ring they share,
+ * QBCL_MIN_TX_BYTES to QBCL_MAX_TX_BYTES.  *bytes is left alone when
+ * none is given.  Returns 0, or -1 on a malformed argument (nothing is
+ * stored).
+ */
+int qbclParseWindow(const char *arg, int *count, int *bytes);
+
 /*
  * Unwrap the IA5String (tag 0x16) that holds the node ID in a
  * BundleEID otherName (RFC 9174 4.4.2.1), given the raw DER of the

@@ -5,8 +5,8 @@ qbcla - DTN Qubicle (QUIC) convergence layer task
 =head1 SYNOPSIS
 
 B<qbcla> B<-c> I<cert> B<-k> I<key> [B<-C> I<cafile>] [B<-n>] [B<-A> I<alpn>]
-[B<-M> I<mru>[:I<window>]] [B<-r> I<bytes>] [B<-w> I<bytes>] [B<-t> I<idlesec>]
-I<host>[:I<port>]
+[B<-M> I<mru>[:I<window>]] [B<-W> I<count>[:I<bytes>]] [B<-r> I<bytes>]
+[B<-w> I<bytes>] [B<-t> I<idlesec>] I<host>[:I<port>]
 
 =head1 DESCRIPTION
 
@@ -22,8 +22,9 @@ B<qbcla> binds a UDP socket to I<host>:I<port> (default port 4570) and accepts
 QUIC connections, injecting the bundles they carry into ION.  It also drains
 each "qbcl" outduct, each outduct name being the peer's I<host>[:I<port>],
 opening a connection to that endpoint on demand and reusing it for subsequent
-bundles.  A bundle is deemed transmitted once QUIC has acknowledged its whole
-stream.
+bundles.  Several bundles are in flight on a connection at once, each on a
+stream of its own (see B<-W>).  A bundle is deemed transmitted once QUIC has
+acknowledged its whole stream.
 
 Qubicle sends no node identifier on the wire, so the node at the far end is
 identified by the Node ID in its certificate: the BundleEID otherName of
@@ -100,19 +101,35 @@ one on a stream is closed with C<QBCL_PROTOCOL_ERROR>.  0 means no limit.  The
 default is what ION will accept: the reception ZCO budget of the node (heap,
 file and bulk), logged at start-up.
 
-I<window> is how much of a bundle is held at once (default 65536, at least
-1024): a sender reads a bundle out of its ZCO into a buffer of this size as
-the peer acknowledges what it held, and each inbound stream gathers octets
-into one of this size before handing them to ION's acquisition, so bundles of
-any size pass through fixed buffers.  It is also each inbound stream's QUIC
-flow-control window.  Each connection holds 16 windows (one per inbound
-stream it may have open) from the moment it is set up, and each sender one.
+I<window> is how much of an inbound bundle is held at once (default 65536, at
+least 1024): each inbound stream gathers octets into a window of this size
+before handing them to ION's acquisition, so bundles of any size pass through
+fixed buffers.  It is also each inbound stream's QUIC flow-control window.
+Each connection holds one window for each inbound stream it may have open
+(the I<count> of B<-W>) from the moment it is set up.
+
+=item B<-W> I<count>[:I<bytes>]
+
+The transmission window of each connection: how many bundles may be in
+flight on it at once, each on a stream of its own (I<count>, 1 to 1024,
+default 16), and the octets of the transmit ring they pass through (I<bytes>,
+1024 to 1073741824, default 262144).  A bundle is read out of its ZCO into
+the ring as the ring has room, and stays there until the peer has
+acknowledged it; a bundle larger than the ring streams through it.  A
+connection carries about one window per round trip, so size I<bytes> to the
+link's bandwidth-delay product.  I<count> is also how many streams a peer may
+have open to this node at once, so a window past the default needs B<-W> at
+both ends.  A connection holds its ring and I<count> windows of B<-M> from the
+moment it is set up: 1.25 MiB of ION working memory by default.
 
 =item B<-t> I<idlesec>
 
 QUIC idle timeout (the C<max_idle_timeout> transport parameter) in seconds,
 from 2 to 86400, default 30.  An idle connection is kept alive with QUIC PING
-at half this interval.
+at half this interval.  A connection whose bundles in flight have made no
+progress for this long - none of their octets acknowledged, none given a
+stream, none settled - is stalled: it is closed with C<QBCL_NO_ERROR>, and its
+bundles go back to ION.
 
 =back
 
