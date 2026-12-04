@@ -36,8 +36,8 @@ extern "C" {
  * Apply socket-buffer sizing and best-effort UDP GSO/GRO offload to a
  * freshly created UDP socket.  GSO needs no socket option (it is a
  * per-sendmsg cmsg); GRO is enabled here if the kernel supports it.
- * *useGso is set when UDP_SEGMENT is available; *useGro is set when the
- * kernel accepts UDP_GRO.
+ * *useGso is set when UDP_SEGMENT is available and the environment does
+ * not say QUICCLA_GSO=0; *useGro is set when the kernel accepts UDP_GRO.
  */
 void quicUdpApplyOpts(int fd, int rcvBufSize, int sndBufSize, int *useGso,
 		int *useGro);

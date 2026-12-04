@@ -15,6 +15,7 @@
 #include <netdb.h>
 #include <netinet/udp.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/types.h>
@@ -44,7 +45,20 @@ void quicUdpApplyOpts(int fd, int rcvBufSize, int sndBufSize, int *useGso,
 	}
 
 #ifdef UDP_SEGMENT
-	*useGso = 1;
+	/*
+	 * QUICCLA_GSO=0 sends every packet in a datagram of its own.  A
+	 * capture on the loopback sees a train of packets sent in one GSO
+	 * send as a single datagram, which Wireshark takes for one QUIC
+	 * packet and cannot decrypt.  The variable is read as the engine
+	 * starts, before its threads do, and nothing in quiccla sets the
+	 * environment, so getenv is safe here (misc/analyze's baseline).
+	 */
+
+	{
+		const char *gso = getenv("QUICCLA_GSO");
+
+		*useGso = (gso == NULL || strcmp(gso, "0") != 0);
+	}
 #endif
 #ifdef UDP_GRO
 	v = 1;

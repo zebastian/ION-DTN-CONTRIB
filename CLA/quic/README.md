@@ -510,7 +510,9 @@ bench/bench-quic-impaired    throughput over a delayed, lossy link, per
 - `tests/dissect-quic` — captures a loopback session, decrypts it with the
   `SSLKEYLOGFILE` key log, and checks that the `quiccl-wireshark` dissector
   decodes the QUICCL messages. SKIPs without `tshark`, capture privilege, or
-  the dissector plugin (see below).
+  the dissector plugin (see below). It runs `quiccla` with `QUICCLA_GSO=0`,
+  so that every packet, `SESS_INIT`'s included, can be decrypted, and checks
+  for `SESS_INIT` as well as `XFER_SEGMENT`.
 
 ## Benchmarking
 
@@ -641,7 +643,7 @@ capture a decryptable session, export the variable before starting ION (so the
 spawned `quiccla` inherits it) and capture UDP on the quic port:
 
 ```
-export SSLKEYLOGFILE=/tmp/quic.keys
+export SSLKEYLOGFILE=/tmp/quic.keys QUICCLA_GSO=0
 # start the node / run a test, then capture, e.g.:
 dumpcap -i lo -f 'udp port 4560' -w /tmp/quic.pcap
 ```
@@ -651,6 +653,15 @@ Point Wireshark at the key log (*Edit > Preferences > Protocols > TLS >
 `tshark -o tls.keylog_file:/tmp/quic.keys -r /tmp/quic.pcap`; the QUIC frames
 then decrypt and the dissector labels the SESS_INIT / XFER_SEGMENT / XFER_ACK
 messages.
+
+Without `QUICCLA_GSO=0` a capture on the loopback loses packets to the
+dissector: `quiccla` hands the kernel trains of packets in one UDP GSO
+send, and a capture on `lo` sees each train as one datagram, which
+Wireshark takes for a single QUIC packet and cannot decrypt. With the
+variable set, every packet goes in a datagram of its own (see
+`quiccla(1)`, "ENVIRONMENT"). Turning the interface's UDP segmentation
+offload off (`ethtool -K lo tx-udp-segmentation off`, as root) does as
+well, and is what a capture on any interface with the offload on needs.
 
 ## Verified by inspection
 

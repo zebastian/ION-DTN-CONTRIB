@@ -13,6 +13,12 @@
 # SKIPs (exit 2) unless tshark, a usable capture path (the wireshark group, or
 # a sudo rule for dumpcap), and the quiccl dissector plugin are all available.
 #
+# quiccla runs with QUICCLA_GSO=0, every packet in a datagram of its own: a
+# train of packets sent in one UDP GSO send reaches a capture on the loopback
+# as one datagram, which tshark takes for a single QUIC packet and cannot
+# decrypt, so that whatever the train carried - SESS_INIT, and under load
+# the bundle's XFER_SEGMENT - would be lost to the dissector.
+#
 
 # Tear ION down on every exit path, a skip or a failure included.
 trap 'killm f >/dev/null 2>&1' EXIT
@@ -28,6 +34,8 @@ KEY="server.key"
 PCAP="$(pwd)/quic.pcapng"
 SSLKEYLOGFILE="$(pwd)/quic.keys"
 export SSLKEYLOGFILE
+QUICCLA_GSO=0
+export QUICCLA_GSO
 
 echo "########################################"
 echo
@@ -113,13 +121,24 @@ sed -e "s|QUICDUCT|${QUICDUCT}|g" -e "s|CERT|${CERT}|g" -e "s|KEY|${KEY}|g" \
 sed -e "s|QUICDUCT|${QUICDUCT}|g" \
     "${CONFIGDIR}/dissect.ipnrc" > "${CONFIGDIR}/dissect_runtime.ipnrc"
 
-# Start the capture first so the QUIC handshake is recorded; -a duration is a
-# backstop in case the kill below does not reach dumpcap.
+# Start the capture first so the QUIC handshake is recorded, and wait until
+# dumpcap says it is capturing; -a duration is a backstop in case the kill
+# below does not reach dumpcap.
 echo "Starting capture on lo (udp port ${QUIC_PORT})..."
-$CAP -i lo -q -f "udp port ${QUIC_PORT}" -a duration:40 -w - \
+$CAP -i lo -q -f "udp port ${QUIC_PORT}" -a duration:60 -w - \
     > "$PCAP" 2>capture.err &
 CAP_PID=$!
-sleep 2
+_cap_i=0
+while ! grep -q "^Capturing on" capture.err 2>/dev/null; do
+    _cap_i=$((_cap_i + 1))
+    if [ "$_cap_i" -gt 100 ] || ! kill -0 "$CAP_PID" 2>/dev/null; then
+        echo "ERROR: the capture did not start."
+        sed 's/^/    /' capture.err 2>/dev/null
+        kill "$CAP_PID" 2>/dev/null
+        exit 1
+    fi
+    sleep 0.2
+done
 
 echo "Starting ION..."
 ionadmin "${CONFIGDIR}/dissect.ionrc"
@@ -181,8 +200,23 @@ else
     fail "dissector produced no XFER_SEGMENT."
     echo "    keylog lines: $(wc -l < "$SSLKEYLOGFILE" 2>/dev/null)"
     echo "    pcap bytes:   $(wc -c < "$PCAP" 2>/dev/null)"
+    # A short-header packet with no frames is one tshark could not decrypt,
+    # such as a train of packets (see above).
+    echo "    undecrypted short-header datagrams: $(tshark -r "$PCAP" \
+        -o tls.keylog_file:"$SSLKEYLOGFILE" -Y 'quic.header_form == 0 &&
+        !quic.frame' 2>/dev/null | wc -l)"
     echo "    tshark stderr:"
     sed 's/^/      /' tshark.err 2>/dev/null | tail -5
+fi
+
+# With every packet in a datagram of its own, SESS_INIT (type 1), which
+# leaves with the handshake's last packets, decrypts as well.
+if [ "$MODE" = live ]; then
+    if echo " ${TYPES} " | grep -q ' 1 '; then
+        echo "  PASS: dissector decoded SESS_INIT on stream 0."
+    else
+        fail "dissector produced no SESS_INIT."
+    fi
 fi
 
 echo "Cleaning up..."
