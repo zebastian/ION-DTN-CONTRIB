@@ -31,6 +31,7 @@
 #include <sys/types.h>
 #include <time.h>
 #include <unistd.h>
+#include "contribnum.h"
 #include "ion.h"
 #include "platform_sm.h"
 #include "qbcla.h"
@@ -162,6 +163,26 @@ typedef struct QbclConn
 	int	       idled;	 /* close with QBCL_NO_ERROR, "idle". */
 
 	QbclRxStream *rx;	 /* one per inbound stream (-W count). */
+
+	/*
+	 * What the session carried, logged as it ends.  Out: bundles whose
+	 * stream the peer acknowledged whole, and their octets; those that
+	 * failed as the session ended; those whose stream the peer ended
+	 * early, refusing them.  In: bundles handed to ION whole, and their
+	 * octets; those whose stream ended before its FIN, or that the
+	 * session ended part way.  Out is counted under the mutex, as a
+	 * transfer settles or as its sender gives it up part read; in, by
+	 * the I/O thread alone.  Read once the session is reaped, when no
+	 * sender holds it any more.
+	 */
+	uvast	      outBundles;
+	uvast	      outOctets;
+	uvast	      outFailed;
+	uvast	      outRefused;
+	uvast	      inBundles;
+	uvast	      inOctets;
+	uvast	      inCancelled;
+	ngtcp2_tstamp upSince; /* when the handshake was done. */
 } QbclConn;
 
 /*
@@ -347,6 +368,7 @@ static void rxRelease(QbclConn *qc, QbclRxStream *rxs)
 	if (rxs->total > 0)
 	{
 		qc->owner->rxOps.cancel(rxs->acq);
+		qc->inCancelled++;
 	}
 
 	rxs->inUse = 0;
@@ -470,6 +492,8 @@ static void rxTakeBack(QbclConn *qc)
 
 			if (rxs->jobFin)
 			{
+				qc->inBundles++;
+				qc->inOctets += (uvast) rxs->total;
 				rxs->total = 0; /* Delivered: no cancel. */
 			}
 
@@ -781,6 +805,7 @@ session.",
 		return 0;
 	}
 
+	qc->upSince = qbclNow();
 	pthread_mutex_lock(&s->mutex);
 	qc->handshakeDone = 1;
 	pthread_mutex_unlock(&s->mutex);
@@ -1866,6 +1891,62 @@ static void engineWakeWaiters(QbclSession *s)
 
 static void noteDial(QbclSession *s, uvast nodeNbr, int established);
 
+/*
+ * Log what a session carried, as it ends, once its last bundles are
+ * reported.  A session that was never up carried nothing, and is not
+ * logged.  A bundle still coming in is given up with the session.
+ */
+
+static void logSessionEnd(QbclConn *qc)
+{
+	char  memoBuf[320];
+	char  peer[QBCL_MAX_HOST_LEN + 8];
+	char  host[QBCL_MAX_HOST_LEN];
+	char  port[8];
+	uvast cut = qc->inCancelled;
+	int   portNbr;
+	int   i;
+
+	if (qc->upSince == 0)
+	{
+		return;
+	}
+
+	for (i = 0; i < qc->owner->cfg.txWindow; i++)
+	{
+		if (qc->rx[i].inUse && qc->rx[i].total > 0)
+		{
+			cut++;
+		}
+	}
+
+	if (getnameinfo((struct sockaddr *) &qc->remote, qc->remoteLen, host,
+			    sizeof(host), port, sizeof(port),
+			    NI_NUMERICHOST | NI_NUMERICSERV) != 0 ||
+			contribParseInt(port, 0, 65535, &portNbr) < 0)
+	{
+		istrcpy(peer, "?", sizeof(peer));
+	}
+	else
+	{
+		qbclHostPort(peer, sizeof(peer), host, portNbr);
+	}
+
+	isprintf(memoBuf, sizeof(memoBuf),
+			"[i] qbcl: session with node " UVAST_FIELDSPEC
+			" at %s ended after %lu s: out " UVAST_FIELDSPEC
+			" bundles (" UVAST_FIELDSPEC
+			" octets), " UVAST_FIELDSPEC " failed, " UVAST_FIELDSPEC
+			" refused; in " UVAST_FIELDSPEC " bundles (" UVAST_FIELDSPEC
+			" octets), " UVAST_FIELDSPEC " cancelled.",
+			qc->peerNode != 0 ? qc->peerNode : qc->expectNode, peer,
+			(unsigned long) ((qbclNow() - qc->upSince) /
+					NGTCP2_SECONDS),
+			qc->outBundles, qc->outOctets, qc->outFailed,
+			qc->outRefused, qc->inBundles, qc->inOctets, cut);
+	writeMemo(memoBuf);
+}
+
 static void settleTransfers(QbclConn *qc, int failAll)
 {
 	QbclSession *s = qc->owner;
@@ -1895,6 +1976,20 @@ static void settleTransfers(QbclConn *qc, int failAll)
 
 		if (report)
 		{
+			if (ok)
+			{
+				qc->outBundles++;
+				qc->outOctets += (uvast) slot->len;
+			}
+			else if (slot->cancelled)
+			{
+				qc->outRefused++;
+			}
+			else
+			{
+				qc->outFailed++;
+			}
+
 			bundle = slot->bundle;
 			slot->inUse = 0;
 			qc->txBusy--;
@@ -2183,6 +2278,7 @@ static void *engineIo(void *parm)
 
 				closeFailedConn(qc);
 				settleTransfers(qc, 1);
+				logSessionEnd(qc);
 				engineWakeWaiters(s);
 				removeConn(s, qc);
 			}
@@ -2424,9 +2520,14 @@ static int queueTransfer(QbclSession *s, QbclConn *qc, Object bundle, uvast len,
 		 * ended the stream itself.
 		 */
 
-		if (!slot->cancelled)
+		if (slot->cancelled)
+		{
+			qc->outRefused++;
+		}
+		else
 		{
 			qc->giveUp = 1;
+			qc->outFailed++;
 		}
 
 		slot->inUse = 0;
@@ -2677,6 +2778,7 @@ void qbclEngineStop(QbclSession *s)
 	{
 		next = qc->next;
 		settleTransfers(qc, 1);
+		logSessionEnd(qc);
 		freeConn(qc);
 	}
 

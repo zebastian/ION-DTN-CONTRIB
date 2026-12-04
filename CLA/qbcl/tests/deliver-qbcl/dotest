@@ -12,7 +12,7 @@
 # stops when asked to.  Node 1, for its part, must not wait for that
 # bundle's acknowledgement for good: once its transfers have not moved
 # for the idle time (-t 6), it ends the session, and node 3 sees the
-# close.
+# close; node 1 logs the session's bundle as failed as it ends.
 #
 # Requires openssl plus the standard bp test tools.
 #
@@ -159,6 +159,14 @@ if grep -q "peer closed the session" node3/ion.log 2>/dev/null; then
     pass "node 3 saw the session closed."
 else
     fail "node 3 saw no close."
+fi
+FAILED="session with node 3 at 127.0.0.1:${PORT3} ended after [0-9]* s: out 0"
+FAILED="$FAILED bundles (0 octets), 1 failed, 0 refused"
+if grep -q "$FAILED" node1/ion.log 2>/dev/null; then
+    pass "node 1 counted the bundle as failed as the session ended."
+else
+    fail "node 1 did not count the bundle as failed."
+    grep "ended after" node1/ion.log | sed 's/^/      | /'
 fi
 
 # --- 2: node 3's engine goes on serving ------------------------------

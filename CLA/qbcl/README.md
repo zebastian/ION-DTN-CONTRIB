@@ -181,6 +181,23 @@ holding it - with `QBCL_NO_ERROR` and the reason phrase `idle`, which the
 peer logs.  The default, 0, never does.  The next bundle for the node dials
 a new session at once: one that carried bundles leaves no backoff behind.
 
+**What a session carried.**  As a session ends, once its last bundles are
+reported to ION, one line says what it carried:
+
+```
+[i] qbcl: session with node 2 at 10.0.0.2:4570 ended after 61 s: out 120
+bundles (7864320 octets), 0 failed, 0 refused; in 37 bundles (2424832
+octets), 0 cancelled.
+```
+
+(one line in the log).  `out` counts the bundles whose whole stream the peer
+acknowledged, and their octets; those that failed because the session ended
+first, which went back to ION, part read or whole; and those whose stream
+the peer ended early, refusing them.  `in` counts the bundles handed to ION whole, and their
+octets, and those given up part way: their stream ended before its FIN, or
+the session did.  Octets are bundle lengths.  A session that never came up
+carried nothing and is not logged.
+
 **Session limit.**  Every connection holds its windows and ring from the
 moment it is set up, so `-L count` (default 64, at most 1024) bounds the
 connections open at once, either way, and with them the working memory they
@@ -306,8 +323,8 @@ Unimpaired, the same node carries 431 64 KiB bundles a second.
 - `tests/deliver-qbcl` - two nodes; node 3 has 1 MB of inbound heap and 1 MB
   of inbound file space, and node 1 sends it a 3 MB bundle, so node 3's
   acquisition waits for space that never frees.  Node 1 must end the session
-  once its transfer has not moved for the idle time (`-t 6`), and node 3 see
-  the close; a bundle node 3 then sends node 1 must arrive, and node 3 must
+  once its transfer has not moved for the idle time (`-t 6`), node 3 see
+  the close, and node 1 log the bundle as failed as the session ends; a bundle node 3 then sends node 1 must arrive, and node 3 must
   still stop when asked to.
 - `tests/window-qbcl` - one node sending to itself through netem on the
   loopback of private namespaces: over a 50 ms round trip, 200 small bundles
@@ -320,7 +337,9 @@ Unimpaired, the same node carries 431 64 KiB bundles a second.
   that carries nothing must be closed with `QBCL_NO_ERROR`, reason `idle`;
   a bundle a second for 8 s must all go over the one session the node
   dials, which must end once they stop, and a bundle after that must arrive
-  over a new one; without `-I`, a session that carries nothing stays up.
+  over a new one; the end lines of the session's two ends must mirror each
+  other, what one sent the other took in, none failed, refused or
+  cancelled.  Without `-I`, a session that carries nothing stays up.
 - `tests/ipv6-qbcl` - one node over the IPv6 loopback, where it has `::1`:
   with the induct, outduct and plan all naming `[::1]:4680`, qbcla must come
   up and 20 bundles arrive, the peer named by its certificate; and with the
