@@ -1,0 +1,11 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 Sebastian Jennen
+pkill -9 -f "bpcounter" 2>/dev/null
+pkill -9 -f "qbclpeer" 2>/dev/null
+ionstop >/dev/null 2>&1
+pkill -9 -f "qbcla -c" 2>/dev/null
+killm f >/dev/null 2>&1
+rm -f ion.log ./*.out server.pem server.key bpdriverAduFile
+rm -f config/idle_runtime.bprc config/idle_runtime.ipnrc
+exit 0

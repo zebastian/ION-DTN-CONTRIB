@@ -111,6 +111,8 @@ static void interruptThread(int signum)
  *   -W <count>[:<bytes>]  bundles in flight on one connection, and the
  *                  octets of its transmit ring (default 16:262144)
  *   -L <count>     connections open at once (default 64)
+ *   -I <seconds>   end a session that carries no bundle for this long
+ *                  (default 0: never)
  *
  * Scans the options in argv[1..argc-2]; ION appends the duct name as the
  * final argument (the host), which the caller consumes.
@@ -193,6 +195,15 @@ int parseQbclArgs(int argc, char *argv[], QbclConfig *cfg)
 			{
 				putErrmsg("qbcla: bad -L session limit.",
 						argv[i]);
+				return -1;
+			}
+		}
+		else if (strcmp(argv[i], "-I") == 0 && i + 1 < argc)
+		{
+			if (contribParseInt(argv[++i], 0, 86400,
+					    &cfg->sessIdleSec) < 0)
+			{
+				putErrmsg("qbcla: bad -I seconds.", argv[i]);
 				return -1;
 			}
 		}
@@ -676,7 +687,8 @@ int main(int argc, char *argv[])
 	{
 		PUTS("Usage: qbcla -c cert -k key [-C cafile] [-n] [-A alpn] "
 		     "[-t idlesec] [-M mru[:window]] [-W count[:bytes]] "
-		     "[-L count] [-r bytes] [-w bytes] <host[:port]>");
+		     "[-L count] [-I idlesec] [-r bytes] [-w bytes] "
+		     "<host[:port]>");
 		return 0;
 	}
 

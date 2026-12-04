@@ -6,7 +6,8 @@ qbcla - DTN Qubicle (QUIC) convergence layer task
 
 B<qbcla> B<-c> I<cert> B<-k> I<key> [B<-C> I<cafile>] [B<-n>] [B<-A> I<alpn>]
 [B<-M> I<mru>[:I<window>]] [B<-W> I<count>[:I<bytes>]] [B<-r> I<bytes>]
-[B<-w> I<bytes>] [B<-t> I<idlesec>] [B<-L> I<count>] I<host>[:I<port>]
+[B<-w> I<bytes>] [B<-t> I<idlesec>] [B<-L> I<count>] [B<-I> I<seconds>]
+I<host>[:I<port>]
 
 =head1 DESCRIPTION
 
@@ -148,6 +149,14 @@ state kept, by QUIC's CONNECTION_REFUSED.  At most 4 handshakes from one
 address may be under way at once; a fifth is refused the same way.  A session
 this node dialled that ends before it has carried a bundle counts as a
 failed dial, so a busy peer is dialled again only after the backoff.
+
+=item B<-I> I<seconds>
+
+End a session that has carried no bundle either way for this long, from 0 to
+86400, default 0: never.  Keepalives do not count: the QUIC PINGs that keep a
+session alive (see B<-t>) would otherwise hold it up for as long as both
+nodes run.  The session is closed with C<QBCL_NO_ERROR> and the reason phrase
+C<idle>, and the next bundle for the node dials a new one.
 
 =back
 

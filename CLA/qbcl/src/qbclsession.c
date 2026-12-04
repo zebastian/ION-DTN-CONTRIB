@@ -153,13 +153,15 @@ typedef struct QbclConn
 	 */
 	QbclTxSlot    *tx;
 	unsigned char *txRing;
-	uint64_t       txHead;	/* octets ever read into the ring. */
-	uint64_t       txSeq;	/* transfers ever queued. */
-	int	       txBusy;	/* slots in use. */
+	uint64_t       txHead;	 /* octets ever read into the ring. */
+	uint64_t       txSeq;	 /* transfers ever queued. */
+	int	       txBusy;	 /* slots in use. */
 	ngtcp2_tstamp  txProgress;
-	int	       stalled; /* close with QBCL_NO_ERROR. */
+	int	       stalled;	 /* close with QBCL_NO_ERROR. */
+	ngtcp2_tstamp  lastXfer; /* a bundle last in flight either way (-I). */
+	int	       idled;	 /* close with QBCL_NO_ERROR, "idle". */
 
-	QbclRxStream *rx;	/* one per inbound stream (-W count). */
+	QbclRxStream *rx;	 /* one per inbound stream (-W count). */
 } QbclConn;
 
 /*
@@ -1290,6 +1292,10 @@ static void closeFailedConn(QbclConn *qc)
 	{
 		closeConn(qc, QBCL_NO_ERROR, QBCL_BUSY_REASON);
 	}
+	else if (qc->idled)
+	{
+		closeConn(qc, QBCL_NO_ERROR, QBCL_IDLE_REASON);
+	}
 	else if (qc->wrongNode || qc->stalled)
 	{
 		closeConn(qc, QBCL_NO_ERROR, NULL);
@@ -1937,6 +1943,49 @@ static int connStalled(QbclConn *qc, ngtcp2_tstamp now)
 }
 
 /*
+ * -I: whether a session has carried no bundle either way for that long:
+ * none in flight out, none coming in.  Its keepalives alone would hold
+ * it up for as long as both nodes run.  A session a sender holds is not
+ * idle, so a bundle about to be queued on it is not lost with it; once
+ * failed is set under the lock, no sender takes the session.
+ */
+
+static int connIdle(QbclConn *qc, ngtcp2_tstamp now)
+{
+	QbclSession *s = qc->owner;
+	int	     busy;
+	int	     idle = 0;
+	int	     i;
+
+	if (s->cfg.sessIdleSec == 0 || !qc->handshakeDone)
+	{
+		return 0;
+	}
+
+	busy = (qc->lastXfer == 0);
+	for (i = 0; i < s->cfg.txWindow && !busy; i++)
+	{
+		busy = qc->rx[i].inUse;
+	}
+
+	pthread_mutex_lock(&s->mutex);
+	if (busy || qc->txBusy > 0 || qc->sendBusy)
+	{
+		qc->lastXfer = now;
+	}
+	else if (now - qc->lastXfer >=
+			(ngtcp2_tstamp) s->cfg.sessIdleSec * NGTCP2_SECONDS)
+	{
+		qc->idled = 1;
+		qc->failed = 1;
+		idle = 1;
+	}
+
+	pthread_mutex_unlock(&s->mutex);
+	return idle;
+}
+
+/*
  * Service every connection once: settle transfers, bring-up, close-out,
  * and flush.
  */
@@ -1968,6 +2017,17 @@ static void engineServiceConns(QbclSession *s)
 			qc->stalled = 1;
 			qc->failed = 1;
 			pthread_mutex_unlock(&s->mutex);
+		}
+
+		if (!qc->failed && connIdle(qc, qbclNow()))
+		{
+			isprintf(memoBuf, sizeof(memoBuf),
+					"[i] qbcl: ending a session with node " UVAST_FIELDSPEC
+					" that has carried no bundle for %d s.",
+					qc->peerNode != 0 ? qc->peerNode :
+							    qc->expectNode,
+					s->cfg.sessIdleSec);
+			writeMemo(memoBuf);
 		}
 
 		if (qc->failed)

@@ -42,6 +42,7 @@ side by side on different ports.
 | Transfer cancellation (STOP_SENDING) | not sent; a peer's reset of a stream fails that transfer |
 | Multiple bundles in flight | up to `-W count` per connection (default 16), each on a stream of its own |
 | Session limit (the draft has none, and no "busy" close code) | `-L` (default 64) bounds the connections open at once: a session past it is closed with `QBCL_NO_ERROR`, reason phrase `busy`, once its handshake is done; 8 past that, a connection is refused before any handshake with QUIC's CONNECTION_REFUSED (RFC 9000 5.2.2); at most 4 handshakes at once from one address |
+| Idle sessions (the draft leaves them to QUIC's idle timeout, which keepalives defeat) | `-I` ends a session that has carried no bundle either way for that long (default 0: never), with `QBCL_NO_ERROR`, reason phrase `idle` |
 | A transfer that never completes | a connection whose transfers make no progress for the idle time (`-t`) is closed with `QBCL_NO_ERROR`, its bundles back to ION |
 
 Later revisions of the draft (-03, November 2026) change the wire format: a
@@ -171,6 +172,14 @@ back to ION, and its outduct's sender waits before taking the next one: 1 s
 after the first failure, a second longer after each further one, at most 5 s.
 It logs the first failure of an outage only.  A session the peer opens carries
 bundles as soon as it is up.
+
+**Idle sessions.**  A session is kept alive with QUIC PING at half the
+idle timeout (`-t`), so it stays up for as long as both nodes run, whether
+it carries bundles or not.  `-I seconds` ends one that has carried no bundle
+either way for that long - none in flight out, none coming in, no sender
+holding it - with `QBCL_NO_ERROR` and the reason phrase `idle`, which the
+peer logs.  The default, 0, never does.  The next bundle for the node dials
+a new session at once: one that carried bundles leaves no backoff behind.
 
 **Session limit.**  Every connection holds its windows and ring from the
 moment it is set up, so `-L count` (default 64, at most 1024) bounds the
@@ -307,6 +316,11 @@ Unimpaired, the same node carries 431 64 KiB bundles a second.
   100 small ones must all arrive, the large one intact.  Under vgcheck, which
   runs the test without the capabilities netem needs, the phases run
   unimpaired and the time limit is not applied.
+- `tests/idle-qbcl` - one node and `tests/qbclpeer`: with `-I 3`, a session
+  that carries nothing must be closed with `QBCL_NO_ERROR`, reason `idle`;
+  a bundle a second for 8 s must all go over the one session the node
+  dials, which must end once they stop, and a bundle after that must arrive
+  over a new one; without `-I`, a session that carries nothing stays up.
 - `tests/ipv6-qbcl` - one node over the IPv6 loopback, where it has `::1`:
   with the induct, outduct and plan all naming `[::1]:4680`, qbcla must come
   up and 20 bundles arrive, the peer named by its certificate; and with the

@@ -78,6 +78,9 @@ extern "C" {
 #define QBCL_PEER_NEGOTIATING 4
 #define QBCL_BUSY_REASON      "busy"
 
+/* -I: the reason phrase of the close that ends an idle session. */
+#define QBCL_IDLE_REASON      "idle"
+
 /* Qubicle application error codes, for QUIC CONNECTION_CLOSE. */
 #define QBCL_NO_ERROR	      0x00
 #define QBCL_PROTOCOL_ERROR   0x01
@@ -109,6 +112,7 @@ typedef struct
 	int	 txWindow;	/* -W count: bundles in flight, each way. */
 	int	 txWindowBytes; /* -W bytes: the transmit ring. */
 	int	 maxSessions;	/* -L: connections open at once. */
+	int	 sessIdleSec; /* -I: end a session idle this long; 0: never. */
 } QbclConfig;
 
 /*
