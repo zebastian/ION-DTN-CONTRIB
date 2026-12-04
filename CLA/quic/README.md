@@ -41,9 +41,9 @@ whether `quiccla` accepted it or opened it.
   nothing for twice the idle timeout is ended, and its bundles go back to
   ION. An `XFER_REFUSE` hands the refused bundle back to ION.
 - **Pacing:** packets leave at the congestion controller's rate (ngtcp2's
-  pacing; CUBIC sets no rate of its own, so it is the window per round trip
-  times 1.25), at most one send quantum (64 KiB for CUBIC) at a time, rather
-  than a congestion window's worth in one burst.
+  pacing: BBR sets a rate of its own; CUBIC and Reno set none, so it is the
+  window per round trip times 1.25), at most one send quantum (64 KiB for
+  CUBIC) at a time, rather than a congestion window's worth in one burst.
 - **Unreliable service (`quiccla -u`):** bundles are segmented and sent as QUIC
   DATAGRAM frames (RFC 9221), without acknowledgement; a lost segment leaves
   the transfer incomplete (dropped), as befits a best-effort service.
@@ -109,7 +109,8 @@ Flags (on the `quiccla` induct command): `-c`/`-k` cert/key, `-C` CA file,
 `-n` no-verify, `-A` ALPN, `-t` idle timeout (s), `-u` unreliable (datagram)
 service, `-r`/`-w` UDP socket receive/send buffer sizes in bytes
 (`SO_RCVBUF`/`SO_SNDBUF`; 0 = OS default), `-W count[:bytes]` transmission
-window (default `64:262144`).
+window (default `64:262144`), `-G reno|cubic|bbr` congestion control
+(default `cubic`).
 
 `-W` bounds how many transfers, and how many octets of their frames, may
 await acknowledgement on one session at once. A session carries about one
@@ -128,6 +129,14 @@ this takes, per session:
 
 `-W 1024:8388608`, for instance, takes up to 8 MiB of working memory per
 session, so check it against `wmSize` and the number of peers.
+
+`-G` chooses every session's congestion control among ngtcp2's: `cubic`
+(the default), `reno` or `bbr`. With ngtcp2 0.x `bbr` is BBR v2; ngtcp2 1.0
+dropped v1 and kept the v2 line, under the name BBR. Loss-based CUBIC and
+Reno read every lost packet as congestion, so the random loss of a radio
+link holds them far below its rate, while BBR paces at the bandwidth it
+measures. The congestion control governs what a node sends, so a link that
+needs `bbr` both ways needs it at both ends.
 
 On Linux the datapath uses UDP GSO (segmentation offload) on transmit and GRO
 on receive when the kernel supports them, coalescing many QUIC packets into a

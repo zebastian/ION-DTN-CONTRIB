@@ -1317,6 +1317,31 @@ static void setCallbacks(ngtcp2_callbacks *cb, int isServer)
 }
 
 /*
+ * The congestion controller -G chose.  ngtcp2 before 1.0 had BBR v1
+ * and v2 side by side, as BBR and BBR2; 1.0 dropped v1 and kept the v2
+ * line, under the name BBR, so -G bbr takes v2 either way.
+ */
+
+static ngtcp2_cc_algo ccAlgo(const QuicClaConfig *cfg)
+{
+	switch (cfg->ccAlgo)
+	{
+	case QUIC_CC_RENO:
+		return NGTCP2_CC_ALGO_RENO;
+
+	case QUIC_CC_BBR:
+#if NGTCP2_VERSION_NUM < 0x010000
+		return NGTCP2_CC_ALGO_BBR2;
+#else
+		return NGTCP2_CC_ALGO_BBR;
+#endif
+
+	default:
+		return NGTCP2_CC_ALGO_CUBIC;
+	}
+}
+
+/*
  * Flow-control credit, sized from our own transmission window (the -W
  * octets, though never less than one largest bundle), so that a peer
  * with the same -W can fill its window.  We consume what arrives at
@@ -2146,6 +2171,7 @@ static int quicEngineConnect(QuicSession *s, uvast nodeNbr, const char *host,
 
 	ngtcp2_settings_default(&settings);
 	settings.initial_ts = quicNow();
+	settings.cc_algo = ccAlgo(&s->cfg);
 	defaultTransportParams(&s->cfg, &params);
 	setCallbacks(&callbacks, 0);
 	ngtcp2_path_storage_init(&ps, (struct sockaddr *) &qc->local,
@@ -3264,6 +3290,7 @@ static QuicConn *acceptConn(QuicSession *s, const uint8_t *pkt, size_t pktlen,
 
 	ngtcp2_settings_default(&settings);
 	settings.initial_ts = quicNow();
+	settings.cc_algo = ccAlgo(&s->cfg);
 	defaultTransportParams(&s->cfg, &params);
 	params.original_dcid = hd.dcid;
 #if NGTCP2_VERSION_NUM >= 0x010000

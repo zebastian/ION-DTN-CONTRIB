@@ -4,7 +4,7 @@ a scheme ipn 'ipnfw' 'ipnadminep'
 a endpoint ipn:1.1 q
 a endpoint ipn:1.2 q
 a protocol quic 1400 100
-a induct  quic QUICDUCT 'quiccla -c CERT -k KEY -S 2000 -n'
+a induct  quic QUICDUCT 'quiccla -c CERT -k KEY -S 2000 -n -G bbr'
 a outduct quic QUICDUCT ''
 r 'ipnadmin config/loopback_runtime.ipnrc'
 s

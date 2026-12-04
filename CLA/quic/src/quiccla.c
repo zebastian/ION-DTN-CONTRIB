@@ -463,12 +463,15 @@ int main(int argc, char *argv[])
 	{
 		PUTS("Usage: quiccla -c cert -k key [-C cafile] [-n] [-u] "
 		     "[-A alpn] [-t idlesec] [-W count[:bytes]] "
-		     "<host[:port]>");
+		     "[-G reno|cubic|bbr] <host[:port]>");
 		PUTS("  -W bounds the transfers awaiting acknowledgment on "
 		     "one session, by count and by octets of their frames "
 		     "held in working memory (default 64:262144); a link "
 		     "carries about one window per round trip, and a "
 		     "window past the default needs -W at both ends.");
+		PUTS("  -G chooses the congestion control (default cubic); "
+		     "on a link whose losses are noise rather than "
+		     "congestion, bbr keeps far more of its rate.");
 		return 0;
 	}
 
@@ -542,8 +545,10 @@ int main(int argc, char *argv[])
 	{
 		char txt[1024];
 
-		isprintf(txt, sizeof(txt), "[i] quiccla is running, duct '%s'.",
-				ductName);
+		isprintf(txt, sizeof(txt),
+				"[i] quiccla is running, duct '%s', congestion "
+				"control %s.",
+				ductName, quicCcName(cfg.ccAlgo));
 		writeMemo(txt);
 	}
 

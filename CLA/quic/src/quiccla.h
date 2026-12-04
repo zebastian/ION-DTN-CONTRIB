@@ -50,6 +50,16 @@ extern "C" {
 #define QUIC_TX_BYTES_MAX     (1 << 30)
 
 /*
+ * The congestion controllers -G chooses among, ngtcp2's: CUBIC, the
+ * default, and Reno read every lost packet as congestion, while BBR
+ * paces at the bandwidth it measures, so it keeps far more of a link
+ * whose losses are noise rather than congestion.
+ */
+#define QUIC_CC_CUBIC	      0
+#define QUIC_CC_RENO	      1
+#define QUIC_CC_BBR	      2
+
+/*
  * Each failed dial to a node doubles the wait before the next one, up
  * to this cap (seconds), as RFC 9174 4.1 has TCPCLv4 do.
  */
@@ -88,6 +98,9 @@ typedef struct
 	/* -W: transfers awaiting XFER_ACK, and octets of their frames. */
 	int txWindow;
 	int txWindowBytes;
+
+	/* -G: the congestion controller, a QUIC_CC_ value. */
+	int ccAlgo;
 } QuicClaConfig;
 
 /*
@@ -177,6 +190,44 @@ static inline int parseQuicTxWindow(const char *arg, QuicClaConfig *cfg)
 }
 
 /*
+ * The name -G gives a congestion controller, a QUIC_CC_ value.
+ */
+static inline const char *quicCcName(int ccAlgo)
+{
+	switch (ccAlgo)
+	{
+	case QUIC_CC_RENO:
+		return "reno";
+
+	case QUIC_CC_BBR:
+		return "bbr";
+
+	default:
+		return "cubic";
+	}
+}
+
+/*
+ * Parse -G's congestion controller: reno, cubic or bbr.  Returns 0, or
+ * -1.
+ */
+static inline int parseQuicCc(const char *arg, QuicClaConfig *cfg)
+{
+	int cc;
+
+	for (cc = QUIC_CC_CUBIC; cc <= QUIC_CC_BBR; cc++)
+	{
+		if (strcmp(arg, quicCcName(cc)) == 0)
+		{
+			cfg->ccAlgo = cc;
+			return 0;
+		}
+	}
+
+	return -1;
+}
+
+/*
  * Parse optional command-line arguments.
  *
  *   -c <certfile>  certificate (PEM)               [required]
@@ -206,6 +257,7 @@ static inline int parseQuicArgs(int argc, char *argv[], QuicClaConfig *cfg)
 	cfg->idleSec = QUIC_DEFAULT_IDLE_SEC;
 	cfg->txWindow = QUIC_TX_WINDOW;
 	cfg->txWindowBytes = QUIC_TX_WINDOW_BYTES;
+	cfg->ccAlgo = QUIC_CC_CUBIC;
 	istrcpy(cfg->alpn, QUIC_ALPN, QUIC_MAX_ALPN_LEN);
 
 	for (i = 1; i < argc - 1; i++)
@@ -259,6 +311,15 @@ static inline int parseQuicArgs(int argc, char *argv[], QuicClaConfig *cfg)
 			if (parseQuicTxWindow(argv[++i], cfg) < 0)
 			{
 				putErrmsg("quiccla: bad -W window.", argv[i]);
+				return -1;
+			}
+		}
+		else if (strcmp(argv[i], "-G") == 0 && i + 1 < argc)
+		{
+			if (parseQuicCc(argv[++i], cfg) < 0)
+			{
+				putErrmsg("quiccla: bad -G congestion control.",
+						argv[i]);
 				return -1;
 			}
 		}

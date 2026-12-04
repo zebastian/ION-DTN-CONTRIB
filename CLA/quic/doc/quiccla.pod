@@ -6,6 +6,7 @@ quiccla - DTN QUIC convergence layer task
 
 B<quiccla> B<-c> I<cert> B<-k> I<key> [B<-C> I<cafile>] [B<-n>] [B<-u>]
 [B<-A> I<alpn>] [B<-r> I<bytes>] [B<-w> I<bytes>] [B<-t> I<idlesec>]
+[B<-W> I<count>[:I<bytes>]] [B<-G> B<reno>|B<cubic>|B<bbr>]
 I<host>[:I<port>]
 
 =head1 DESCRIPTION
@@ -84,6 +85,24 @@ operating-system default.
 =item B<-t> I<idlesec>
 
 QUIC idle timeout in seconds (default 30).
+
+=item B<-W> I<count>[:I<bytes>]
+
+Transmission window: how many transfers, and how many octets of their
+frames, may await acknowledgement on one session at once (default
+64:262144).  A session carries about one window per round trip, so for a
+fast or long link size I<bytes> to its bandwidth-delay product.  The frames
+are held in ION working memory.  A node gives a peer's data streams
+flow-control credit from its own window, so a window past the default needs
+B<-W> at both ends.
+
+=item B<-G> B<reno>|B<cubic>|B<bbr>
+
+Congestion control for every session (default B<cubic>).  On a link whose
+losses are noise rather than congestion, such as a radio link, B<bbr> keeps
+far more of the link's rate than loss-based B<cubic> or B<reno>.  It governs
+what this node sends, so a link that needs it both ways needs it at both
+ends.
 
 =back
 

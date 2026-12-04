@@ -8,7 +8,8 @@
 # segment transfer, a multi-segment transfer (Segment MRU forced small
 # with -S), multiple streamed bundles, priority->stream routing (a
 # bundle with a high ECOS ordinal must use the expedited stream 4), and
-# graceful SESS_TERM on shutdown.
+# graceful SESS_TERM on shutdown, all under -G bbr, which the daemon's
+# start-up message must name.
 #
 # Requires openssl plus the standard bp test tools.
 #
@@ -83,6 +84,14 @@ if ! pgrep -f "quiccla" >/dev/null; then
     tail -30 ion.log 2>/dev/null
     ionstop; killm f
     exit 1
+fi
+
+# --- Phase 0: the congestion control -G chose ---------------------------
+echo "Phase 0: congestion control bbr (-G bbr)..."
+if grep -q "quiccla is running, .*congestion control bbr" ion.log; then
+    echo "  PASS: quiccla runs with bbr."
+else
+    fail "quiccla does not report -G bbr."
 fi
 
 # --- Phase 1: single-segment transfer ----------------------------------
