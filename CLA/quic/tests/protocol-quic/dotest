@@ -29,6 +29,7 @@
 #      session is closed once both SESS_TERMs are out, and a connection
 #      that failed is closed with a CONNECTION_CLOSE, so that the peer
 #      need not wait out its idle timeout.
+#   Each session's counts are checked in the log as it ends (1, 3, 4).
 #   6  -L: a session past the limit is refused with SESS_TERM "Busy", and
 #      no address may hold more than 4 sessions in negotiation.
 #
@@ -139,6 +140,20 @@ peer_run()
 
 peer_saw() { grep -q "^$1" peer.out; }
 
+# Wait up to 5 s for ion.log to show the pattern given: a session's last
+# memo comes once its connection is closed, a moment after the peer is
+# done with it.
+log_saw()
+{
+    _ls_i=0
+    while [ "$_ls_i" -lt 25 ]; do
+        grep -q "$1" ion.log && return 0
+        _ls_i=$((_ls_i + 1))
+        sleep 0.2
+    done
+    return 1
+}
+
 daemon_alive()
 {
     if pgrep -x quiccla >/dev/null; then
@@ -199,6 +214,12 @@ phase1()
         pass "the refusals were reported in the log."
     else
         fail "no empty transfer was reported in the log."
+    fi
+    if log_saw "session with node 2 ended: .*received 1 (32 octets); \
+refusals sent 2, received 0;"; then
+        pass "the session's counts were logged as it ended."
+    else
+        fail "the session's counts were not logged as it ended."
     fi
     stop_node
 }
@@ -279,6 +300,12 @@ phase3()
     else
         fail "the Completed refusal was not reported in the log."
     fi
+    if log_saw "ended: bundles sent 1 .*handed back 1, .*refusals sent 0, \
+received 2;"; then
+        pass "the session counted one bundle sent and one handed back."
+    else
+        fail "the session's counts of sent bundles are wrong."
+    fi
     stop_node
 }
 
@@ -328,6 +355,11 @@ phase4()
         pass "the rejections were reported in the log."
     else
         fail "the rejections were not reported in the log."
+    fi
+    if log_saw "MSG_REJECTs sent 1, received 2;"; then
+        pass "the session counted the MSG_REJECTs both ways."
+    else
+        fail "the session's counts of MSG_REJECTs are wrong."
     fi
     stop_node
 

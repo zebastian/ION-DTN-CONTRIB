@@ -73,6 +73,21 @@ typedef struct
 	int	       refused;	  /* the peer sent XFER_REFUSE for it. */
 } QuicTxSlot;
 
+/* What a session carried, logged as it ends. */
+typedef struct
+{
+	unsigned long	   sent;	    /* bundles the peer settled. */
+	unsigned long	   handedBack;	    /* bundles given back to BP. */
+	unsigned long	   received;	    /* bundles delivered to BP. */
+	unsigned long long octetsSent;	    /* XFER_SEGMENT octets out. */
+	unsigned long long octetsReceived;  /* bundle octets delivered. */
+	unsigned long	   refusalsSent;    /* XFER_REFUSEs, both ways. */
+	unsigned long	   refusalsReceived;
+	unsigned long	   rejectsReceived; /* MSG_REJECTs received. */
+	unsigned long	   keepalivesSent;
+	unsigned long	   keepalivesReceived;
+} QuicConnStats;
+
 typedef struct QuicConn
 {
 	struct QuicConn	       *next;
@@ -126,11 +141,13 @@ typedef struct QuicConn
 	 */
 	int	      closing;
 	ngtcp2_tstamp closeBy;
-	int	      rejects;	 /* MSG_REJECTs sent. */
-	int	      closeSent; /* our CONNECTION_CLOSE sent. */
-	int	      busy;	 /* accepted past -L: to be refused "Busy". */
-	int	      silent;	 /* idled out: no CONNECTION_CLOSE. */
-	ngtcp2_tstamp lastXfer;	 /* last XFER_SEGMENT either way (-I). */
+	int	      rejects;	   /* MSG_REJECTs sent. */
+	int	      closeSent;   /* our CONNECTION_CLOSE sent. */
+	int	      established; /* SESS_INITs were exchanged. */
+	QuicConnStats stats;
+	int	      busy;	   /* accepted past -L: to be refused "Busy". */
+	int	      silent;	   /* idled out: no CONNECTION_CLOSE. */
+	ngtcp2_tstamp lastXfer;	   /* last XFER_SEGMENT either way (-I). */
 
 	/*
 	 * The transmission window: a ring of slots, each a bundle
@@ -595,6 +612,7 @@ static int handleSessInit(QuicConn *qc, const QuicSessInit *peer)
 	pthread_cond_broadcast(&s->cond);
 	pthread_mutex_unlock(&s->mutex);
 	qc->lastXfer = quicNow();
+	qc->established = 1;
 	return 0;
 }
 
@@ -603,6 +621,7 @@ static int sendKeepalive(QuicConn *qc)
 	unsigned char out[1];
 	int	      n = quicMsgEncodeKeepalive(out, sizeof(out));
 
+	qc->stats.keepalivesSent++;
 	return n < 0 ? -1 : sigQueue(qc, out, n);
 }
 
@@ -741,6 +760,7 @@ static void handleMsgReject(QuicConn *qc, const QuicMsgReject *rej)
 			rej->rejectedType == QMSG_XFER_SEGMENT ||
 			rej->rejectedType == QMSG_XFER_ACK;
 
+	qc->stats.rejectsReceived++;
 	isprintf(memo, sizeof(memo),
 			"[?] quic: node " UVAST_FIELDSPEC
 			" rejected our %s (%s)%s",
@@ -853,6 +873,7 @@ static int sessParseSig(QuicConn *qc)
 		else if (type == QMSG_KEEPALIVE)
 		{
 			n = 1;
+			qc->stats.keepalivesReceived++;
 		}
 		else if (type == QMSG_SESS_TERM)
 		{
@@ -1130,6 +1151,9 @@ static int xferReassemble(QuicConn *qc, const QuicXferSegment *seg,
 		{
 			return -1;
 		}
+
+		qc->stats.received++;
+		qc->stats.octetsReceived += (unsigned long long) qc->xferLen;
 	}
 
 	return 0;
@@ -1179,10 +1203,11 @@ static void txSettle(QuicConn *qc, uint64_t through, int refused,
 
 /* Log the peer's refusal of one of the bundles this node sent. */
 
-static void noteRefusal(const QuicConn *qc, const QuicXferRefuse *ref)
+static void noteRefusal(QuicConn *qc, const QuicXferRefuse *ref)
 {
 	char memo[160];
 
+	qc->stats.refusalsReceived++;
 	isprintf(memo, sizeof(memo),
 			"[i] quic: node " UVAST_FIELDSPEC
 			" refused transfer %llu (%s); the bundle %s.",
@@ -1572,6 +1597,9 @@ unreliable service; dropping it.");
 		{
 			return -1;
 		}
+
+		qc->stats.received++;
+		qc->stats.octetsReceived += qc->dgRxBundleLen;
 	}
 
 	return 0;
@@ -1836,6 +1864,7 @@ session.");
 	}
 
 	qc->revLen += n;
+	qc->stats.refusalsSent++;
 	return 0;
 }
 
@@ -1987,6 +2016,12 @@ static int writeConn(QuicConn *qc)
 			}
 
 			pthread_mutex_unlock(&s->mutex);
+
+			if (chan == 2)
+			{
+				qc->stats.octetsSent +=
+						(unsigned long long) pdatalen;
+			}
 
 			if (chan == 3)
 			{
@@ -2182,6 +2217,36 @@ static int feedConn(QuicConn *qc, const uint8_t *pkt, size_t pktlen)
 	return 0;
 }
 
+/*
+ * Log what a session carried, once its last bundles are reported: what
+ * went each way, and what the two ends refused and rejected of each
+ * other's.
+ */
+
+static void noteStats(const QuicConn *qc)
+{
+	const QuicConnStats *st = &qc->stats;
+	char		     memo[512];
+
+	if (!qc->established)
+	{
+		return;
+	}
+
+	isprintf(memo, sizeof(memo),
+			"[i] quic: session with node " UVAST_FIELDSPEC
+			" ended: bundles sent %lu (%llu octets on the wire), "
+			"handed back %lu, received %lu (%llu octets); "
+			"refusals sent %lu, received %lu; MSG_REJECTs sent "
+			"%d, received %lu; keepalives sent %lu, received "
+			"%lu.",
+			qc->peerNode, st->sent, st->octetsSent, st->handedBack,
+			st->received, st->octetsReceived, st->refusalsSent,
+			st->refusalsReceived, qc->rejects, st->rejectsReceived,
+			st->keepalivesSent, st->keepalivesReceived);
+	writeMemo(memo);
+}
+
 static void freeConn(QuicConn *qc)
 {
 	if (qc == NULL)
@@ -2254,9 +2319,19 @@ static void freeConn(QuicConn *qc)
 		}
 
 		qc->txHead++;
-		qc->owner->done(qc->owner->cbUser, x->bundle,
-				x->txid < qc->peerAckedTxId && !x->refused);
+		if (x->txid < qc->peerAckedTxId && !x->refused)
+		{
+			qc->stats.sent++;
+			qc->owner->done(qc->owner->cbUser, x->bundle, 1);
+		}
+		else
+		{
+			qc->stats.handedBack++;
+			qc->owner->done(qc->owner->cbUser, x->bundle, 0);
+		}
 	}
+
+	noteStats(qc);
 
 	if (qc->tx)
 	{
@@ -2775,6 +2850,15 @@ ending the session.");
 		pthread_mutex_unlock(&s->mutex);
 		for (i = 0; i < n; i++)
 		{
+			if (outcomes[i])
+			{
+				qc->stats.sent++;
+			}
+			else
+			{
+				qc->stats.handedBack++;
+			}
+
 			s->done(s->cbUser, bundles[i], outcomes[i]);
 		}
 
@@ -3674,6 +3758,11 @@ int quicEngineSendTo(QuicSession *s, uvast nodeNbr, const char *host, int port,
 			enqueueXfer(s, qc, bundle, len, ordinal, bundleObj);
 
 	pthread_mutex_lock(&s->mutex);
+	if (rc == 0 && s->cfg.unreliable)
+	{
+		qc->stats.sent++; /* Before the I/O thread may reap qc. */
+	}
+
 	qc->sendBusy = 0;
 	pthread_mutex_unlock(&s->mutex);
 

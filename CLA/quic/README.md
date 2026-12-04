@@ -80,6 +80,10 @@ whether `quiccla` accepted it or opened it.
   closed with a `CONNECTION_CLOSE` as soon as the peer has ours, and so is a
   connection that failed (one whose bundles went unacknowledged, say), unless
   QUIC has closed it already: the peer need not wait out its idle timeout.
+- **Session counts:** as a session ends, once its last bundles are reported,
+  a memo gives what it carried: bundles sent (and the `XFER_SEGMENT` octets
+  that carried them), handed back to BP and received, refusals and
+  `MSG_REJECT`s each way, and keepalives each way.
 - **Outages:** dials to a node back off as RFC 9174 4.1 has TCPCLv4 do: each
   failed dial doubles the wait before the next, randomized and at most 60 s,
   and only an established session resets it. A bundle that finds no session
@@ -240,7 +244,8 @@ bench/bench-quic             throughput benchmark
   data stream; `-I` ending an idle session with "Idle timeout", and a
   `CONNECTION_CLOSE` after both `SESS_TERM`s and on a failed connection;
   `-L 1` refusing a second session with "Busy", and five peers from one
-  address getting four sessions in negotiation.
+  address getting four sessions in negotiation. Phases 1, 3 and 4 also
+  check each session's counts as it ends.
 - `tests/dissect-quic` — captures a loopback session, decrypts it with the
   `SSLKEYLOGFILE` key log, and checks that the `quiccl-wireshark` dissector
   decodes the QUICCL messages. SKIPs without `tshark`, capture privilege, or
