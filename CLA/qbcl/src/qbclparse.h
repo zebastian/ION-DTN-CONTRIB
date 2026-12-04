@@ -1,0 +1,54 @@
+// SPDX-License-Identifier: MIT
+// SPDX-FileCopyrightText: 2026 Sebastian Jennen
+
+/*
+ * qbclparse.h: the parsing the Qubicle convergence layer does on
+ * text and octets that come from outside: the duct names
+ * ION hands it, the node IDs in its peers' certificates,
+ * and the DER those node IDs are wrapped in.
+ *
+ * This unit is deliberately free of any dependency on
+ * ION, on a TLS library, or on the rest of the CLA, so
+ * that it can be unit tested and fuzzed on its own.
+ */
+
+#ifndef QBCLPARSE_H
+#define QBCLPARSE_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/*
+ * Parse a duct name of the form "host[:port]" into host, a buffer of
+ * hostCap octets, and *port.  Returns 0 on success, -1 on error.
+ * Leaves *port at the caller's default when no ":port" is present.
+ */
+int qbclParseDuctName(const char *ductName, char *host, size_t hostCap,
+		int *port);
+
+/*
+ * The node number of an "ipn:<node>[.<service>]" node ID; 0 when the
+ * EID names no ipn node (a dtn-scheme peer, say, which cannot be
+ * matched to an ipn egress plan) or is malformed.
+ */
+uint64_t qbclNodeFromEid(const char *eid);
+
+/*
+ * Unwrap the IA5String (tag 0x16) that holds the node ID in a
+ * BundleEID otherName (RFC 9174 4.4.2.1), given the raw DER of the
+ * otherName's value.  On success *out points at the string's octets
+ * inside der and the return value is their number; -1 when der is not
+ * an IA5String that lies wholly inside derLen octets.
+ */
+int qbclIa5String(const unsigned char *der, size_t derLen,
+		const unsigned char **out);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* QBCLPARSE_H */

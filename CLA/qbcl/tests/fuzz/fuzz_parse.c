@@ -1,0 +1,56 @@
+// SPDX-License-Identifier: MIT
+// SPDX-FileCopyrightText: 2026 Sebastian Jennen
+
+/*
+ * fuzz_parse.c: fuzz target for the Qubicle CLA's parsing of
+ * outside input: duct names, node IDs and the DER of a
+ * certificate's BundleEID otherName.
+ *
+ * The input is handed to the DER unwrapper as it is, and, cut at its
+ * first NUL, to the text parsers.  Whatever the unwrapper accepts
+ * must lie inside the input, and a duct name the parser accepts must
+ * leave a host that fits its buffer and a port in range.
+ *
+ * Built two ways: as a libFuzzer target (`make fuzz`), and against
+ * fuzz_replay.c to replay the checked-in corpus under `make check`.
+ */
+
+#include <assert.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include "qbclparse.h"
+
+int LLVMFuzzerTestOneInput(const uint8_t *data, size_t len)
+{
+	const unsigned char *id = NULL;
+	char		     host[64];
+	char		    *text;
+	int		     port = 4570;
+	int		     n;
+
+	n = qbclIa5String(data, len, &id);
+	if (n >= 0)
+	{
+		assert(id >= data && (size_t) n <= len && id + n <= data + len);
+	}
+
+	text = malloc(len + 1);
+	if (text == NULL)
+	{
+		return 0;
+	}
+
+	memcpy(text, data, len);
+	text[len] = '\0';
+
+	if (qbclParseDuctName(text, host, sizeof(host), &port) == 0)
+	{
+		assert(strlen(host) > 0 && strlen(host) < sizeof(host));
+		assert(port >= 1 && port <= 65535);
+	}
+
+	(void) qbclNodeFromEid(text);
+	free(text);
+	return 0;
+}

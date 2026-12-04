@@ -1,0 +1,94 @@
+// SPDX-License-Identifier: MIT
+// SPDX-FileCopyrightText: 2026 Sebastian Jennen
+
+/*
+ * qbclparse_test.c: unit tests for the Qubicle CLA's duct name,
+ * node ID and DER parsing.  Built and run via `make check`.
+ */
+
+#include <assert.h>
+#include <stdint.h>
+#include <string.h>
+#include "qbclparse.h"
+
+static void test_duct_name(void)
+{
+	char host[16];
+	int  port = 4570;
+
+	assert(qbclParseDuctName("peer", host, sizeof(host), &port) == 0);
+	assert(strcmp(host, "peer") == 0 && port == 4570);
+
+	assert(qbclParseDuctName("127.0.0.1:4671", host, sizeof(host), &port) ==
+			0);
+	assert(strcmp(host, "127.0.0.1") == 0 && port == 4671);
+
+	/* The port must be a number from 1 to 65535 and nothing else. */
+	port = 7;
+	assert(qbclParseDuctName("peer:0", host, sizeof(host), &port) < 0);
+	assert(qbclParseDuctName("peer:65536", host, sizeof(host), &port) < 0);
+	assert(qbclParseDuctName("peer:", host, sizeof(host), &port) < 0);
+	assert(qbclParseDuctName("peer:12x", host, sizeof(host), &port) < 0);
+	assert(qbclParseDuctName("peer:-1", host, sizeof(host), &port) < 0);
+	assert(port == 7);
+
+	/* A host must be present and fit. */
+	assert(qbclParseDuctName("", host, sizeof(host), &port) < 0);
+	assert(qbclParseDuctName(":4570", host, sizeof(host), &port) < 0);
+	assert(qbclParseDuctName("a-name-too-long-to-fit", host, sizeof(host),
+			       &port) < 0);
+	assert(qbclParseDuctName("123456789012345", host, sizeof(host), &port) ==
+			0);
+	assert(qbclParseDuctName(NULL, host, sizeof(host), &port) < 0);
+}
+
+static void test_node_from_eid(void)
+{
+	assert(qbclNodeFromEid("ipn:1.0") == 1);
+	assert(qbclNodeFromEid("ipn:42") == 42);
+	assert(qbclNodeFromEid("ipn:18446744073709551615.0") == UINT64_MAX);
+
+	assert(qbclNodeFromEid("ipn:18446744073709551616.0") == 0);
+	assert(qbclNodeFromEid("dtn://node/") == 0);
+	assert(qbclNodeFromEid("ipn:") == 0);
+	assert(qbclNodeFromEid("ipn:-1.0") == 0);
+	assert(qbclNodeFromEid("ipn: 1.0") == 0);
+	assert(qbclNodeFromEid("ipn:1x") == 0);
+	assert(qbclNodeFromEid(NULL) == 0);
+}
+
+static void test_ia5_string(void)
+{
+	static const unsigned char shortForm[] = { 0x16, 0x07, 'i', 'p', 'n',
+		':', '1', '.', '0' };
+	static const unsigned char longForm[] = { 0x16, 0x81, 0x03, 'i', 'p',
+		'n' };
+	static const unsigned char overrun[] = { 0x16, 0x08, 'i', 'p', 'n', ':',
+		'1', '.', '0' };
+	static const unsigned char wrongTag[] = { 0x0c, 0x01, 'x' };
+	static const unsigned char hugeLen[] = { 0x16, 0x82, 0xff, 0xff, 'x' };
+	static const unsigned char tooManyOctets[] = { 0x16, 0x83, 0x00, 0x00,
+		0x01, 'x' };
+	const unsigned char	  *id = NULL;
+
+	assert(qbclIa5String(shortForm, sizeof(shortForm), &id) == 7);
+	assert(id == shortForm + 2 && memcmp(id, "ipn:1.0", 7) == 0);
+
+	assert(qbclIa5String(longForm, sizeof(longForm), &id) == 3);
+	assert(id == longForm + 3);
+
+	assert(qbclIa5String(overrun, sizeof(overrun), &id) < 0);
+	assert(qbclIa5String(wrongTag, sizeof(wrongTag), &id) < 0);
+	assert(qbclIa5String(hugeLen, sizeof(hugeLen), &id) < 0);
+	assert(qbclIa5String(tooManyOctets, sizeof(tooManyOctets), &id) < 0);
+	assert(qbclIa5String(shortForm, 1, &id) < 0);
+	assert(qbclIa5String(longForm, 2, &id) < 0);
+}
+
+int main(void)
+{
+	test_duct_name();
+	test_node_from_eid();
+	test_ia5_string();
+	return 0;
+}

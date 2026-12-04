@@ -12,6 +12,9 @@ endif
 if ENABLE_CLA_MYSQL
 SUBDIRS += CLA/mysql
 endif
+if ENABLE_CLA_QBCL
+SUBDIRS += CLA/qbcl
+endif
 if ENABLE_CLA_QUIC
 SUBDIRS += CLA/quic
 endif

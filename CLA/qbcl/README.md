@@ -1,0 +1,186 @@
+# Qubicle CLA (qbcl) for ION-DTN
+
+A convergence layer adapter carrying BPv7 bundles over QUIC, implementing
+[draft-ek-dtn-qubicle](https://datatracker.ietf.org/doc/draft-ek-dtn-qubicle/)
+("Qubicle", QBCL) as revision -00 describes it.  Built on
+[ngtcp2](https://github.com/ngtcp2/ngtcp2) with the GnuTLS crypto backend.
+
+Qubicle is deliberately minimal: QUIC already provides reliable streams,
+multiplexing, flow control, congestion control and TLS 1.3, so the convergence
+layer adds nothing on top of it.
+
+* Each bundle is written to a QUIC **unidirectional stream of its own**, which
+  the sender then closes with FIN.
+* The bundle is **framed implicitly by the stream boundaries**: no length
+  prefix, no segment headers, no session messages, no application-layer
+  acknowledgements.
+* A bundle counts as transmitted once QUIC has acknowledged its whole stream.
+* Sessions end with a QUIC CONNECTION_CLOSE carrying `QBCL_NO_ERROR` (0x00) or
+  `QBCL_PROTOCOL_ERROR` (0x01).
+* The ALPN identifier is `qbcl`.
+
+Contrast with `CLA/quic` (draft-caini-dtn-quiccl), which implements a full
+session layer over QUIC (contact header, SESS_INIT/SESS_TERM, XFER_SEGMENT /
+XFER_ACK framing, segment MRU negotiation, priority streams).  Both can run
+side by side on different ports.
+
+## Conformance to draft-ek-dtn-qubicle-00
+
+| Area | Status |
+|------|--------|
+| ALPN `qbcl`, TLS 1.3, dedicated UDP port (4570 here; the draft names none) | implemented |
+| One bundle per unidirectional stream, framed by FIN | implemented |
+| Transfer complete once the whole stream is acknowledged | implemented |
+| Stream credit returned as each bundle's stream ends | implemented |
+| Bidirectional streams | none opened, none admitted (`initial_max_streams_bidi` 0) |
+| Peer Node ID from the certificate's BundleEID otherName (6.1) | implemented |
+| Dialled peer that authenticates as another node | connection failed (logged only with `-n`) |
+| CONNECTION_CLOSE with `QBCL_NO_ERROR` / `QBCL_PROTOCOL_ERROR` | implemented |
+| Keepalive with QUIC PING (4.6) | implemented (at half the idle timeout) |
+| Unreliable service (QUIC datagrams with BTP-U) | **not implemented** |
+| Stream priorities | not used (the draft permits, does not require) |
+| Transfer cancellation (STOP_SENDING) | not sent; a peer's reset of a stream fails that transfer |
+| Multiple bundles in flight | one at a time per sender (stop-and-wait) |
+
+Later revisions of the draft (-03, November 2026) change the wire format: a
+stream carries a CBOR sequence of definite-length byte strings, one bundle
+in each, and further error codes (`QBCL_TRANSFER_CANCELLED`,
+`QBCL_BUNDLE_TOO_LARGE`, `QBCL_STORAGE_EXHAUSTED`, `QBCL_SHUTTING_DOWN`,
+`QBCL_UNSUPPORTED_BUNDLE_VERSION`) are defined.  This implementation does
+not speak that format yet.
+
+## Building
+
+Needs ngtcp2 and GnuTLS:
+
+```
+./install-deps.sh              # libngtcp2-dev libngtcp2-crypto-gnutls-dev libgnutls28-dev
+```
+
+From the repository root:
+
+```
+./configure --enable-cla-qbcl
+make
+sudo make install
+```
+
+## Configuring a node
+
+`qbcla` is one bidirectional daemon: it is spawned as the induct's task, binds
+the UDP socket, accepts connections, and also serves every `qbcl` outduct.  The
+outduct command is therefore empty.
+
+```
+a protocol qbcl 1400 100
+a induct  qbcl 0.0.0.0:4570 'qbcla -c /etc/qbcl/server.pem -k /etc/qbcl/server.key -C /etc/qbcl/ca.pem'
+a outduct qbcl peerhost:4570 ''
+```
+
+and in `ipnrc`, route the neighbour over that outduct:
+
+```
+a plan 2 qbcl/peerhost:4570
+```
+
+Duct names are `host[:port]`; the port defaults to 4570.  The draft requests no
+port from IANA, so 4570 is this implementation's choice - set it explicitly if
+you care.
+
+A certificate and key are required, because the node accepts connections, and
+the certificate should carry the node's own Node ID (see "Design notes" below);
+`-n` skips verification of the peer, which is what a self-signed lab set-up
+needs.
+
+See `doc/qbcla.pod` (installed as `qbcla(1)`) for all options.
+
+## Design notes
+
+**The certificate names the peer.**  Qubicle sends no node identifier on the
+wire: there is no contact header, and nothing in the protocol itself says which
+node is at the far end.  The peer is therefore identified by the Node ID in its
+certificate, carried in the BundleEID otherName of RFC 9174 section 4.4.2 (OID
+`1.3.6.1.5.5.7.8.11`), as the draft recommends in section 6.1.
+
+That identity is what makes a connection two-way.  A connection this node
+accepted, whose peer authenticated as node N, is used to send the bundles that
+the egress plan routes to node N, rather than opening a second connection back
+to it; bundles then flow both ways over one connection, on each side's own
+unidirectional streams.  A connection this node opened is held to the plan's
+claim in turn: a peer that authenticates as some other node is not the node the
+bundles were routed to, so the connection is failed (unless `-n` disables
+verification, when the mismatch is only logged).  A peer that offers no
+certificate, or one carrying no Node ID, can still deliver bundles to this node
+but cannot be sent any over the connection it opened.
+
+Certificates for a lab set-up can be issued with the Node ID in place:
+
+```
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
+    -keyout node1.key -out node1.pem -days 30 -nodes -subj "/CN=node1" \
+    -addext "subjectAltName=otherName:1.3.6.1.5.5.7.8.11;IA5:ipn:1.0"
+```
+
+**Stream credit.**  A QUIC stream limit is a budget for the lifetime of the
+connection, not a concurrency limit, and each bundle spends one stream.  The
+receiver hands a stream's credit back (MAX_STREAMS) as soon as that stream's
+FIN completes its bundle, which is what lets a connection carry more than
+`QBCL_MAX_RX_STREAMS` (16) bundles.
+
+**Bundle size.**  Bundles up to 256 KB are handled (`QBCLA_BUFSZ`).  A peer
+that sends more than that on one stream is closed with `QBCL_PROTOCOL_ERROR`.
+
+## Layout
+
+| File | Contents |
+|------|----------|
+| `src/qbcla.c` | the daemon: options, plan scan, one sender thread per outduct, reception into ION |
+| `src/qbclsession.c` | the QUIC engine: one UDP socket and one I/O thread for every connection |
+| `src/qbcltls_gnutls.c` | the GnuTLS backend behind `qbcltls.h`, and the certificate's Node ID |
+| `src/qbcludp.c` | UDP GSO/GRO batching (shared design with `CLA/quic`) |
+| `src/qbclparse.c` | dependency-free parsing of duct names, node IDs and the DER around them |
+
+## Benchmarking
+
+`bench/bench-qbcl` sweeps a range of bundle sizes and writes `results.csv`
+(`size_bytes,sent,received,delivered_pct,seconds,mbps,bundles_per_s`):
+
+```
+cd bench && ./bench-qbcl
+```
+
+It wants an ION node of its own, so run it where no other ION node is up.
+
+A loopback has no delay and no loss, so it flatters every convergence layer
+equally: nothing is ever retransmitted. To measure the link that matters, impair
+it with [`misc/linkimpair`](../../misc/linkimpair), an NFQUEUE daemon that holds
+packets for a one-way delay and drops a share of them:
+
+```
+# 50 ms round trip, 2% packet loss (needs root for iptables + NFQUEUE)
+IMPAIR_DELAY_MS=25 IMPAIR_LOSS_PCT=2 ./bench-qbcl
+```
+
+Expect the delivered share to stay at 100% however hard the link is impaired -
+a bundle is retransmitted until it is acknowledged. What impairment costs
+Qubicle is rate, not delivery.
+
+## Testing
+
+```
+./test.sh CLA_QBCL
+```
+
+- `make check` - unit tests of the duct name, node ID and DER parsing, and a
+  replay of the fuzz corpus in `tests/fuzz`.
+- `make fuzz` - fuzzes the same parsing with libFuzzer, AddressSanitizer and
+  UBSan for `FUZZ_TIME` seconds (default 60), starting from the checked-in
+  corpus. Whatever the DER unwrapper accepts must lie inside the input, and
+  an accepted duct name must leave a host that fits and a port in range. A
+  failing input is left in `fuzz-artifacts/` and fails the target.
+- `tests/loopback-qbcl` - a single ION node that sends to itself over QUIC:
+  a one-packet bundle, a 200 KB bundle spanning many packets on one stream,
+  50 bundles (50 streams, so stream credit must be returned as they close),
+  the peer's Node ID read from its certificate, and a graceful
+  CONNECTION_CLOSE on shutdown.  It needs `openssl` and the standard bp test
+  tools on the PATH.

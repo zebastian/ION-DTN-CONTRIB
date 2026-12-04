@@ -1,0 +1,121 @@
+=head1 NAME
+
+qbcla - DTN Qubicle (QUIC) convergence layer task
+
+=head1 SYNOPSIS
+
+B<qbcla> B<-c> I<cert> B<-k> I<key> [B<-C> I<cafile>] [B<-n>] [B<-A> I<alpn>]
+[B<-r> I<bytes>] [B<-w> I<bytes>] [B<-t> I<idlesec>] I<host>[:I<port>]
+
+=head1 DESCRIPTION
+
+B<qbcla> is a background "daemon" task that implements the Qubicle protocol
+(QBCL) of draft-ek-dtn-qubicle, using ngtcp2 with the GnuTLS crypto backend.
+Qubicle is a minimal convergence layer: each bundle is written to a QUIC
+unidirectional stream of its own, which the sender then closes with FIN.  The
+bundle is framed implicitly by the stream boundaries, so there is no
+application-layer framing, signalling, or acknowledgement; QUIC itself provides
+reliability, flow control, congestion control and TLS 1.3 security.
+
+B<qbcla> binds a UDP socket to I<host>:I<port> (default port 4570) and accepts
+QUIC connections, injecting the bundles they carry into ION.  It also drains
+each "qbcl" outduct, each outduct name being the peer's I<host>[:I<port>],
+opening a connection to that endpoint on demand and reusing it for subsequent
+bundles.  A bundle is deemed transmitted once QUIC has acknowledged its whole
+stream.
+
+Qubicle sends no node identifier on the wire, so the node at the far end is
+identified by the Node ID in its certificate: the BundleEID otherName of
+RFC 9174, section 4.4.2 (OID 1.3.6.1.5.5.7.8.11).  A connection B<qbcla>
+accepted from node I<N> is used to send the bundles routed to node I<N> as
+well as to receive, sparing the two nodes a second connection; a connection it
+opened is failed if the peer authenticates as some node other than the one the
+plan routes there (with B<-n>, the mismatch is only logged).  A peer that
+presents no certificate, or one carrying no Node ID, may deliver bundles to
+this node but cannot be sent any.
+
+A certificate (B<-c>) and private key (B<-k>) are required, since the node
+accepts connections, and the certificate should carry this node's own Node ID:
+
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
+        -keyout node1.key -out node1.pem -days 30 -nodes -subj "/CN=node1" \
+        -addext "subjectAltName=otherName:1.3.6.1.5.5.7.8.11;IA5:ipn:1.0"
+
+The duct name format is I<host>[:I<port>]; an empty I<host> binds all
+interfaces.
+
+The unreliable service of the draft (QUIC datagrams carrying BTP-U framing) is
+not implemented; bundles always travel on reliable streams.
+
+B<qbcla> is spawned automatically by B<bpadmin> in response to the 's' (START)
+command; the spawning command text is supplied when the "qbcl" convergence
+layer protocol is added to the BP database.  The task is terminated by
+B<bpadmin> in response to an 'x' (STOP) command.
+
+=head1 OPTIONS
+
+=over 4
+
+=item B<-c> I<cert>
+
+Certificate (PEM).  Required.
+
+=item B<-k> I<key>
+
+Private key (PEM).  Required.
+
+=item B<-C> I<cafile>
+
+PEM file of trusted CA certificates, used both to verify peers that connect
+to this node and to verify peers this node connects to.
+
+=item B<-n>
+
+Do not verify the certificate of a peer this node connects to, and do not
+refuse a peer whose Node ID is not the one the plan routes to its endpoint;
+useful with self-signed certificates.
+
+=item B<-A> I<alpn>
+
+ALPN protocol identifier (default C<qbcl>); must match the peer.
+
+=item B<-r> I<bytes>
+
+UDP socket receive buffer (B<SO_RCVBUF>), in bytes; 0 (default) leaves the
+operating-system default.  A value that is not a number is refused, as it is
+for every numeric option.
+
+=item B<-w> I<bytes>
+
+UDP socket send buffer (B<SO_SNDBUF>), in bytes; 0 (default) leaves the
+operating-system default.
+
+=item B<-t> I<idlesec>
+
+QUIC idle timeout (the C<max_idle_timeout> transport parameter) in seconds,
+from 2 to 86400, default 30.  An idle connection is kept alive with QUIC PING
+at half this interval.
+
+=back
+
+=head1 EXIT STATUS
+
+=over 4
+
+=item "0"
+
+B<qbcla> terminated normally.
+
+=item "1"
+
+B<qbcla> terminated abnormally; see the B<ion.log> file.
+
+=back
+
+=head1 EXAMPLES
+
+    a induct qbcl 0.0.0.0:4570 'qbcla -c /etc/qbcl/server.pem -k /etc/qbcl/server.key'
+
+=head1 SEE ALSO
+
+bpadmin(1), bprc(5), quiccla(1)

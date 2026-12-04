@@ -1,0 +1,11 @@
+# bprc for the Qubicle CLA benchmark. DUCT/CERT/KEY substituted at runtime.
+1
+a scheme ipn 'ipnfw' 'ipnadminep'
+a endpoint ipn:1.1 q
+a endpoint ipn:1.2 q
+m payloadcrc 0
+a protocol qbcl 1400 100
+a induct  qbcl DUCT 'qbcla -c CERT -k KEY -n'
+a outduct qbcl DUCT ''
+r 'ipnadmin config/bench_runtime.ipnrc'
+s

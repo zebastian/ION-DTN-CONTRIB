@@ -1,0 +1,45 @@
+# test / bench run artifacts
+tests/*/ion.log
+tests/*/config/*_runtime.*
+tests/*/server.pem
+tests/*/server.key
+tests/*/testfile*
+tests/*/sendfile
+tests/*/bigfile
+tests/*/counter.out
+tests/*/bpacq.*
+tests/*/*.pcapng
+tests/*/*.keys
+tests/*/*.err
+tests/*/bpdriverAduFile
+# two-node tests: each node's generated config and log, and ION's node list
+tests/*/node[0-9]/
+tests/*/ion_nodes
+bench/ion.log
+bench/results.csv
+bench/server.pem
+bench/server.key
+bench/config/*_runtime.*
+bench/bpacq.*
+bench/bpdriverAduFile
+
+# Generated man pages
+doc/*.1
+
+# Built daemon
+qbcla
+
+# make check artifacts
+qbclparse_test
+qbclparse_test.log
+qbclparse_test.trs
+test-suite.log
+
+# fuzzing: make check replay and make fuzz artifacts
+fuzz_parse_replay
+fuzz_parse_replay.log
+fuzz_parse_replay.trs
+fuzz-bin/
+fuzz-corpus/
+fuzz-artifacts/
+fuzz-*.log

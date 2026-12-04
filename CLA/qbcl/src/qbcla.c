@@ -1,0 +1,592 @@
+// SPDX-License-Identifier: MIT
+// SPDX-FileCopyrightText: 2026 Sebastian Jennen
+
+/*
+ * qbcla.c: BP Qubicle convergence-layer daemon
+ * (draft-ek-dtn-qubicle).
+ *
+ * Accepts inbound connections and injects the bundles
+ * they carry into ION, and drains each qbcl outduct,
+ * transmitting over a connection to that outduct's
+ * endpoint (opening one on demand).
+ */
+// clang-format off
+#include "platform.h" /* First: ION's feature-test macros. */
+// clang-format on
+
+#include "qbcla.h"
+#include <limits.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+#include "bp.h"
+#include "bpP.h"
+#include "contribnum.h"
+#include "ion.h"
+#include "platform_sm.h"
+#include "psm.h"
+#include "qbclparse.h"
+#include "qbclsession.h"
+#include "sdrlist.h"
+#include "sdrxn.h"
+#include "zco.h"
+
+/*
+ * Receive-side state: the acquisition work area and attendant into which
+ * every inbound bundle (on any connection) is injected.
+ */
+
+typedef struct
+{
+	AcqWorkArea *work;
+	ReqAttendant attendant;
+} ReceiverParms;
+
+/*
+ * One egress neighbour: a node reachable via a qbcl outduct named
+ * "host[:port]".  A sender thread drains the outduct and transmits each
+ * bundle over a connection to nodeNbr, which the engine finds among the
+ * connections it has accepted (the peer certificate names the node) or
+ * opens to host:port.
+ */
+
+typedef struct QbclNeighbor
+{
+	struct QbclNeighbor *next;
+	uvast		     nodeNbr;
+	char		     host[QBCL_MAX_HOST_LEN];
+	int		     port;
+	char		     outductName[MAX_CL_DUCT_NAME_LEN + 1];
+	VOutduct	    *vduct;
+	pthread_t	     sender;
+	int		     hasSender;
+} QbclNeighbor;
+
+static QbclSession    *Engine;
+static ReceiverParms   Rx;
+static QbclNeighbor   *Neighbors;
+static pthread_mutex_t NeighborsMutex = PTHREAD_MUTEX_INITIALIZER;
+static volatile int    Running;
+
+static void interruptThread(int signum)
+{
+	(void) signum;
+
+	isignal(SIGTERM, interruptThread);
+	Running = 0;
+	ionKillMainThread("qbcla");
+}
+
+/*
+ * Parse optional command-line arguments.
+ *
+ *   -c <certfile>  certificate (PEM)               [required]
+ *   -k <keyfile>   private key (PEM)               [required]
+ *   -C <cafile>    CA trust anchors (PEM)
+ *   -A <alpn>      ALPN protocol id (default "qbcl")
+ *   -n             do not verify the peer certificate
+ *   -r <bytes>     UDP socket receive buffer (SO_RCVBUF; 0 = OS default)
+ *   -w <bytes>     UDP socket send buffer (SO_SNDBUF; 0 = OS default)
+ *   -t <seconds>   idle timeout (default 30)
+ *
+ * Scans the options in argv[1..argc-2]; ION appends the duct name as the
+ * final argument (the host), which the caller consumes.
+ */
+int parseQbclArgs(int argc, char *argv[], QbclConfig *cfg)
+{
+	int i;
+
+	memset(cfg, 0, sizeof(QbclConfig));
+	cfg->port = QBCL_DEFAULT_PORT;
+	cfg->idleSec = QBCL_DEFAULT_IDLE_SEC;
+	istrcpy(cfg->alpn, QBCL_ALPN, QBCL_MAX_ALPN_LEN);
+
+	for (i = 1; i < argc - 1; i++)
+	{
+		if (strcmp(argv[i], "-c") == 0 && i + 1 < argc)
+		{
+			istrcpy(cfg->certFile, argv[++i], QBCL_MAX_PATH_LEN);
+		}
+		else if (strcmp(argv[i], "-k") == 0 && i + 1 < argc)
+		{
+			istrcpy(cfg->keyFile, argv[++i], QBCL_MAX_PATH_LEN);
+		}
+		else if (strcmp(argv[i], "-C") == 0 && i + 1 < argc)
+		{
+			istrcpy(cfg->caFile, argv[++i], QBCL_MAX_PATH_LEN);
+		}
+		else if (strcmp(argv[i], "-A") == 0 && i + 1 < argc)
+		{
+			istrcpy(cfg->alpn, argv[++i], QBCL_MAX_ALPN_LEN);
+		}
+		else if (strcmp(argv[i], "-n") == 0)
+		{
+			cfg->noVerify = 1;
+		}
+		else if (strcmp(argv[i], "-r") == 0 && i + 1 < argc)
+		{
+			if (contribParseInt(argv[++i], 0, INT_MAX,
+					    &cfg->rcvBufSize) < 0)
+			{
+				putErrmsg("qbcla: bad -r size.", argv[i]);
+				return -1;
+			}
+		}
+		else if (strcmp(argv[i], "-w") == 0 && i + 1 < argc)
+		{
+			if (contribParseInt(argv[++i], 0, INT_MAX,
+					    &cfg->sndBufSize) < 0)
+			{
+				putErrmsg("qbcla: bad -w size.", argv[i]);
+				return -1;
+			}
+		}
+		else if (strcmp(argv[i], "-t") == 0 && i + 1 < argc)
+		{
+			if (contribParseInt(argv[++i], 2, 86400, &cfg->idleSec) <
+					0)
+			{
+				putErrmsg("qbcla: bad -t seconds.", argv[i]);
+				return -1;
+			}
+		}
+		else
+		{
+			putErrmsg("qbcla: unknown argument.", argv[i]);
+			return -1;
+		}
+	}
+
+	return 0;
+}
+
+/*
+ * Inject one received bundle into ION.  bpContinueAcq is given the
+ * attendant so that, when ZCO reception space is exhausted, it blocks
+ * until space frees rather than dropping the bundle; that stalls the
+ * engine's I/O thread and so backpressures the QUIC sender.  Runs on the
+ * engine I/O thread.  Returns 0 on success, -1 to fail the connection.
+ */
+
+static int acquireBundle(void *user, unsigned char *bundle, int len)
+{
+	ReceiverParms *rx = user;
+
+	if (bpBeginAcq(rx->work, 0, NULL) < 0 ||
+			bpContinueAcq(rx->work, (char *) bundle, len,
+					&rx->attendant, 0) < 0 ||
+			bpEndAcq(rx->work) < 0)
+	{
+		putErrmsg("qbcla: can't acquire bundle.", NULL);
+		return -1;
+	}
+
+	return 0;
+}
+
+/*
+ * Drain one qbcl outduct, transmitting each bundle over the connection to
+ * the outduct's endpoint (opening one on demand).
+ */
+
+static void *senderThread(void *parm)
+{
+	QbclNeighbor   *nb = parm;
+	Sdr		sdr = getIonsdr();
+	unsigned char  *buffer;
+	Object		bundleZco;
+	BpAncillaryData ancillaryData;
+	unsigned int	bundleLength;
+	ZcoReader	reader;
+	int		bytesToSend;
+
+	buffer = MTAKE(QBCLA_BUFSZ);
+	if (buffer == NULL)
+	{
+		putErrmsg("No memory for Qubicle buffer in qbcla.", NULL);
+		ionKillMainThread("qbcla");
+		return NULL;
+	}
+
+	/*
+	 * Adopt the outduct: mark it serviced by this thread and make sure
+	 * its semaphore is live so bpDequeue can be woken.
+	 */
+
+	nb->vduct->hasThread = 1;
+	nb->vduct->cloThread = pthread_self();
+	sm_SemUnend(nb->vduct->semaphore);
+
+	while (!(sm_SemEnded(nb->vduct->semaphore)))
+	{
+		if (bpDequeue(nb->vduct, &bundleZco, &ancillaryData, -1) < 0)
+		{
+			putErrmsg("Can't dequeue bundle.", nb->outductName);
+			break;
+		}
+
+		if (bundleZco == 0) /* Outduct closed. */
+		{
+			break;
+		}
+
+		if (bundleZco == 1) /* Corrupt bundle. */
+		{
+			continue;
+		}
+
+		CHKNULL(sdr_begin_xn(sdr));
+		bundleLength = zco_length(sdr, bundleZco);
+		sdr_exit_xn(sdr);
+
+		if (bundleLength > QBCLA_BUFSZ)
+		{
+			putErrmsg("Bundle too big for Qubicle CLA buffer.",
+					itoa(bundleLength));
+			if (bpHandleXmitFailure(bundleZco) < 0)
+			{
+				break;
+			}
+
+			continue;
+		}
+
+		zco_start_transmitting(bundleZco, &reader);
+		zco_track_file_offset(&reader);
+		CHKNULL(sdr_begin_xn(sdr));
+		bytesToSend = zco_transmit(sdr, &reader, QBCLA_BUFSZ,
+				(char *) buffer);
+		if (sdr_end_xn(sdr) < 0 || bytesToSend < 0)
+		{
+			putErrmsg("Can't issue from ZCO.", NULL);
+			break;
+		}
+
+		if (qbclEngineSendTo(Engine, nb->nodeNbr, nb->host, nb->port,
+				    buffer, bytesToSend) < 0)
+		{
+			writeMemo("[?] qbcla: send failed; will retry.");
+			if (bpHandleXmitFailure(bundleZco) < 0)
+			{
+				break;
+			}
+
+			continue;
+		}
+
+		if (bpHandleXmitSuccess(bundleZco) < 0)
+		{
+			putErrmsg("Can't handle xmit success.", NULL);
+			break;
+		}
+
+		sm_TaskYield();
+	}
+
+	nb->vduct->hasThread = 0;
+	MRELEASE(buffer);
+	return NULL;
+}
+
+/*
+ * Add a sender for a qbcl outduct if one is not already running.  Called
+ * on the (single) rescan thread, so no lock is needed to insert; the
+ * NeighborsMutex only guards traversal from the shutdown path.
+ */
+
+static int ensureNeighbor(uvast nodeNbr, const char *outductName, VOutduct *vduct)
+{
+	QbclNeighbor *nb;
+	char	      host[QBCL_MAX_HOST_LEN];
+	int	      port = QBCL_DEFAULT_PORT;
+
+	for (nb = Neighbors; nb != NULL; nb = nb->next)
+	{
+		if (strcmp(nb->outductName, outductName) == 0)
+		{
+			return 0; /* Already have a sender. */
+		}
+	}
+
+	if (qbclParseDuctName(outductName, host, sizeof(host), &port) < 0)
+	{
+		writeMemoNote("[?] qbcla: bad qbcl outduct name",
+				(char *) (uintptr_t) outductName);
+		return 0;
+	}
+
+	nb = MTAKE(sizeof(QbclNeighbor));
+	if (nb == NULL)
+	{
+		putErrmsg("qbcla can't allocate neighbour.", outductName);
+		return -1;
+	}
+
+	memset(nb, 0, sizeof(*nb));
+	nb->nodeNbr = nodeNbr;
+	istrcpy(nb->host, host, sizeof(nb->host));
+	nb->port = port;
+	istrcpy(nb->outductName, outductName, sizeof(nb->outductName));
+	nb->vduct = vduct;
+
+	pthread_mutex_lock(&NeighborsMutex);
+	nb->next = Neighbors;
+	Neighbors = nb;
+	pthread_mutex_unlock(&NeighborsMutex);
+
+	if (pthread_begin(&nb->sender, NULL, senderThread, nb))
+	{
+		putSysErrmsg("qbcla can't start sender thread", outductName);
+		return -1;
+	}
+
+	nb->hasSender = 1;
+	return 0;
+}
+
+/*
+ * Scan the egress plans for qbcl outducts and make sure each has a sender.
+ * The plan is what says which node lives behind an outduct, and the node
+ * number is what a connection's peer certificate is matched against, so a
+ * connection accepted from that node can carry the bundles routed to it.
+ * Plans may be added after start-up, so this is rescanned periodically.
+ */
+
+static int scanPlans(void)
+{
+	Sdr	     sdr = getIonsdr();
+	PsmPartition wm = getIonwm();
+	BpVdb	    *vdb = getBpVdb();
+	ClProtocol   clp;
+	Object	     protocolElt;
+	Object	     protocolObj;
+	PsmAddress   vplanElt;
+	VPlan	    *vplan;
+	Object	     planObj;
+	OBJ_POINTER(BpPlan, plan);
+	Object ductElt;
+	Object outductElt;
+	OBJ_POINTER(Outduct, outduct);
+	uvast	   nodeNbr;
+	char	   outductName[MAX_CL_DUCT_NAME_LEN + 1];
+	VOutduct  *vduct;
+	PsmAddress vductElt;
+	int	   result = 0;
+
+	CHKERR(sdr_begin_xn(sdr));
+	fetchProtocol("qbcl", &clp, &protocolElt);
+	if (protocolElt == 0)
+	{
+		sdr_exit_xn(sdr);
+		return 0; /* No qbcl protocol configured yet. */
+	}
+
+	protocolObj = sdr_list_data(sdr, protocolElt);
+	for (vplanElt = sm_list_first(wm, vdb->plans); vplanElt;
+			vplanElt = sm_list_next(wm, vplanElt))
+	{
+		vplan = (VPlan *) psp(wm, sm_list_data(wm, vplanElt));
+		nodeNbr = qbclNodeFromEid(vplan->neighborEid);
+		if (nodeNbr == 0)
+		{
+			continue; /* Not an ipn neighbour. */
+		}
+
+		planObj = sdr_list_data(sdr, vplan->planElt);
+		GET_OBJ_POINTER(sdr, BpPlan, plan, planObj);
+		for (ductElt = sdr_list_first(sdr, plan->ducts); ductElt;
+				ductElt = sdr_list_next(sdr, ductElt))
+		{
+			outductElt = sdr_list_data(sdr, ductElt);
+			GET_OBJ_POINTER(sdr, Outduct, outduct,
+					sdr_list_data(sdr, outductElt));
+			if (outduct->protocol != protocolObj ||
+					outduct->name[0] == '#')
+			{
+				continue; /* Not a plannable qbcl duct. */
+			}
+
+			istrcpy(outductName, outduct->name, sizeof(outductName));
+			findOutduct("qbcl", outductName, &vduct, &vductElt);
+			if (vductElt == 0)
+			{
+				continue;
+			}
+
+			if (ensureNeighbor(nodeNbr, outductName, vduct) < 0)
+			{
+				result = -1;
+				break;
+			}
+		}
+
+		if (result < 0)
+		{
+			break;
+		}
+	}
+
+	sdr_exit_xn(sdr);
+	return result;
+}
+
+#if defined(ION_LWT)
+int qbcla(saddr a1, saddr a2, saddr a3, saddr a4, saddr a5, saddr a6, saddr a7,
+		saddr a8, saddr a9, saddr a10)
+{
+	char *ductName = (char *) a1;
+	int   largc = 2;
+	char *largv[2];
+
+	largv[0] = "qbcla";
+	largv[1] = ductName;
+#else
+int main(int argc, char *argv[])
+{
+	char  *ductName = (argc > 1 ? argv[argc - 1] : NULL);
+	int    largc = argc;
+	char **largv = argv;
+#endif
+	VInduct	     *vduct;
+	PsmAddress    vductElt;
+	QbclConfig    cfg;
+	char	      hostName[QBCL_MAX_HOST_LEN];
+	QbclNeighbor *nb;
+
+	if (ductName == NULL)
+	{
+		PUTS("Usage: qbcla -c cert -k key [-C cafile] [-n] [-A alpn] "
+		     "[-t idlesec] <host[:port]>");
+		return 0;
+	}
+
+	if (parseQbclArgs(largc, largv, &cfg) < 0)
+	{
+		putErrmsg("qbcla: invalid arguments.", NULL);
+		return -1;
+	}
+
+	if (qbclParseDuctName(ductName, hostName, sizeof(hostName), &cfg.port) < 0)
+	{
+		putErrmsg("qbcla: invalid duct name.", ductName);
+		return -1;
+	}
+
+	istrcpy(cfg.host, hostName, sizeof(cfg.host));
+
+	if (bpAttach() < 0)
+	{
+		putErrmsg("qbcla can't attach to BP.", NULL);
+		return -1;
+	}
+
+	findInduct("qbcl", ductName, &vduct, &vductElt);
+	if (vductElt == 0)
+	{
+		putErrmsg("No such qbcl duct.", ductName);
+		return -1;
+	}
+
+	if (vduct->cliPid != ERROR && vduct->cliPid != sm_TaskIdSelf())
+	{
+		putErrmsg("CLI task is already started for this duct.",
+				itoa(vduct->cliPid));
+		return -1;
+	}
+
+	/*
+	 * Set up the shared acquisition area and attendant into which every
+	 * inbound bundle is injected.
+	 */
+
+	memset((char *) &Rx, 0, sizeof(Rx));
+	Rx.work = bpGetAcqArea(vduct);
+	if (Rx.work == NULL)
+	{
+		putErrmsg("qbcla can't get acquisition work area.", NULL);
+		return -1;
+	}
+
+	if (ionStartAttendant(&Rx.attendant) < 0)
+	{
+		putErrmsg("qbcla can't initialize blocking acquisition.", NULL);
+		return -1;
+	}
+
+	Engine = qbclEngineStart(&cfg, acquireBundle, &Rx);
+	if (Engine == NULL)
+	{
+		putErrmsg("qbcla: can't start QUIC engine.", NULL);
+		ionStopAttendant(&Rx.attendant);
+		return -1;
+	}
+
+	ionNoteMainThread("qbcla");
+	isignal(SIGTERM, interruptThread);
+	Running = 1;
+
+	{
+		char txt[1024];
+
+		isprintf(txt, sizeof(txt), "[i] qbcla is running, duct '%s'.",
+				ductName);
+		writeMemo(txt);
+	}
+
+	/*
+	 * Discover qbcl outducts and keep discovering them (plans may be
+	 * added after start-up), spawning a sender per neighbour.
+	 */
+
+	while (Running)
+	{
+		if (scanPlans() < 0)
+		{
+			ionKillMainThread("qbcla");
+			break;
+		}
+
+		snooze(2);
+	}
+
+	/* Shut down: stop the senders, then the engine. */
+
+	Running = 0;
+	pthread_mutex_lock(&NeighborsMutex);
+	for (nb = Neighbors; nb != NULL; nb = nb->next)
+	{
+		if (nb->vduct->semaphore != SM_SEM_NONE)
+		{
+			sm_SemEnd(nb->vduct->semaphore);
+		}
+	}
+
+	pthread_mutex_unlock(&NeighborsMutex);
+
+	for (nb = Neighbors; nb != NULL; nb = nb->next)
+	{
+		if (nb->hasSender)
+		{
+			pthread_join(nb->sender, NULL);
+			nb->hasSender = 0;
+		}
+	}
+
+	ionPauseAttendant(&Rx.attendant); /* Unblock a stalled acquisition. */
+	qbclEngineStop(Engine);
+	ionStopAttendant(&Rx.attendant);
+
+	while (Neighbors != NULL)
+	{
+		nb = Neighbors;
+		Neighbors = nb->next;
+		MRELEASE(nb);
+	}
+
+	writeErrmsgMemos();
+	writeMemo("[i] qbcla duct has ended.");
+	ionDetach();
+	return 0;
+}

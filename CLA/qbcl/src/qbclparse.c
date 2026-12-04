@@ -1,0 +1,122 @@
+// SPDX-License-Identifier: MIT
+// SPDX-FileCopyrightText: 2026 Sebastian Jennen
+
+/*
+ * qbclparse.c: duct name, node ID and DER parsing for the Qubicle
+ * convergence layer (see qbclparse.h).
+ */
+
+#include "qbclparse.h"
+#include <errno.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+int qbclParseDuctName(const char *ductName, char *host, size_t hostCap, int *port)
+{
+	const char *colon;
+	size_t	    hostLen;
+	char	   *end;
+	long	    p;
+
+	if (ductName == NULL || host == NULL || port == NULL)
+	{
+		return -1;
+	}
+
+	colon = strchr(ductName, ':');
+	hostLen = (colon == NULL ? strlen(ductName) :
+				   (size_t) (colon - ductName));
+	if (hostLen == 0 || hostLen >= hostCap)
+	{
+		return -1;
+	}
+
+	if (colon != NULL)
+	{
+		errno = 0;
+		p = strtol(colon + 1, &end, 10);
+		if (errno != 0 || end == colon + 1 || *end != '\0' || p < 1 ||
+				p > 65535)
+		{
+			return -1;
+		}
+
+		*port = (int) p;
+	}
+
+	memcpy(host, ductName, hostLen);
+	host[hostLen] = '\0';
+	return 0;
+}
+
+uint64_t qbclNodeFromEid(const char *eid)
+{
+	const char	  *digits;
+	char		  *end;
+	unsigned long long node;
+
+	if (eid == NULL || strncmp(eid, "ipn:", 4) != 0)
+	{
+		return 0;
+	}
+
+	digits = eid + 4;
+	if (*digits < '0' || *digits > '9')
+	{
+		return 0; /* strtoull would take a sign or blanks. */
+	}
+
+	errno = 0;
+	node = strtoull(digits, &end, 10);
+	if (errno != 0 || (*end != '\0' && *end != '.'))
+	{
+		return 0;
+	}
+
+	return (uint64_t) node;
+}
+
+int qbclIa5String(const unsigned char *der, size_t derLen,
+		const unsigned char **out)
+{
+	size_t hdr;
+	size_t len;
+
+	if (der == NULL || derLen < 2 || der[0] != 0x16)
+	{
+		return -1;
+	}
+
+	if ((der[1] & 0x80) == 0) /* Short form length. */
+	{
+		hdr = 2;
+		len = der[1];
+	}
+	else /* Long form: der[1] & 0x7f length octets follow. */
+	{
+		size_t nOctets = der[1] & 0x7f;
+		size_t i;
+
+		if (nOctets == 0 || nOctets > 2 || derLen < 2 + nOctets)
+		{
+			return -1;
+		}
+
+		len = 0;
+		for (i = 0; i < nOctets; i++)
+		{
+			len = (len << 8) | der[2 + i];
+		}
+
+		hdr = 2 + nOctets;
+	}
+
+	if (len > derLen - hdr)
+	{
+		return -1;
+	}
+
+	*out = der + hdr;
+	return (int) len;
+}

@@ -1,0 +1,1641 @@
+// SPDX-License-Identifier: MIT
+// SPDX-FileCopyrightText: 2026 Sebastian Jennen
+
+/*
+ * qbclsession.c: QUIC engine for the Qubicle convergence layer
+ * (draft-ek-dtn-qubicle).
+ *
+ * Accepts and initiates connections on one bound UDP
+ * socket, demultiplexed by connection id.  Each bundle
+ * is written to a unidirectional stream of its own and
+ * the stream is closed with FIN; the bundle is framed
+ * implicitly by the stream boundaries, so there is no
+ * application-layer framing to encode or parse.
+ */
+
+// clang-format off
+#include "platform.h" /* First: ION's feature-test macros. */
+// clang-format on
+
+#include "qbclsession.h"
+#include <errno.h>
+#include <fcntl.h>
+#include <netdb.h>
+#include <ngtcp2/ngtcp2.h>
+#include <ngtcp2/ngtcp2_crypto.h>
+#include <poll.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/types.h>
+#include <time.h>
+#include <unistd.h>
+#include "ion.h"
+#include "platform_sm.h"
+#include "qbcla.h"
+#include "qbclparse.h"
+#include "qbcltls.h"
+#include "qbcludp.h"
+
+/*
+ * Concurrent inbound bundle streams a peer may have open at once; each
+ * holds at most one bundle, so this bounds inbound buffering.
+ */
+#define QBCL_MAX_RX_STREAMS 16
+
+/*
+ * One inbound bundle under way: the octets read from one unidirectional
+ * stream so far.  The bundle is delivered, and the entry released, when
+ * the stream's FIN arrives.
+ */
+
+typedef struct QbclRxStream
+{
+	struct QbclRxStream *next;
+	int64_t		     id;
+	unsigned char	    *buf;
+	int		     len;
+	int		     cap;
+} QbclRxStream;
+
+typedef struct QbclConn
+{
+	struct QbclConn	       *next;
+	QbclSession	       *owner;
+	ngtcp2_conn	       *conn;
+	QbclTlsConn	       *tls;
+	ngtcp2_crypto_conn_ref	connRef;
+	ngtcp2_cid		scid; /* our source CID (demux key). */
+	struct sockaddr_storage remote;
+	socklen_t		remoteLen;
+	struct sockaddr_storage local;
+	socklen_t		localLen;
+	int			handshakeDone;
+	int			failed;
+	int			clientRole; /* 1 = we opened it. */
+	int protoError; /* close with QBCL_PROTOCOL_ERROR. */
+	int closeSent;	/* CONNECTION_CLOSE written. */
+	int sendBusy;	/* a sender thread holds it. */
+
+	/*
+	 * Qubicle sends no node id on the wire, so the peer is named by
+	 * the BundleEID otherName of its certificate (draft section 6.1).
+	 * That is what lets a connection this node accepted be matched to
+	 * the egress plan for the node at the far end, and so be used to
+	 * send as well as to receive.  A peer that offers no certificate,
+	 * or one with no Node ID in it, leaves peerNode 0: such a
+	 * connection can only receive.  An outbound connection is matched
+	 * by node id too, and failing that by the endpoint it was opened
+	 * to (expectNode is the node the plan says lives there).
+	 */
+	char  peerHost[QBCL_MAX_HOST_LEN];
+	int   peerPort;
+	uvast peerNode;
+	uvast expectNode;
+	char  peerEid[QBCL_MAX_EID_LEN];
+
+	/*
+	 * The one outbound bundle in flight, on a stream of its own.
+	 * sendData points into the sender thread's buffer, which stays
+	 * valid until the transfer completes: ngtcp2 keeps the octets it
+	 * has not yet had acknowledged and may retransmit from them.
+	 */
+	const unsigned char *sendData;
+	int		     sendLen;
+	int		     sendOff;	 /* octets handed to ngtcp2. */
+	int64_t		     sendStream; /* -1 until the stream is opened. */
+	uint64_t	     sendAcked;	 /* octets acknowledged by the peer. */
+	int		     sendFin;	 /* FIN serialized. */
+	int		     sendPending;
+	int		     sendDone;	 /* whole stream acknowledged. */
+
+	QbclRxStream *rxStreams;
+} QbclConn;
+
+struct QbclSession
+{
+	int	      fd;
+	int	      useGso;	   /* UDP_SEGMENT available (TX coalescing). */
+	int	      useGro;	   /* UDP_GRO enabled (RX coalescing). */
+	QbclConfig    cfg;
+	QbclTlsCreds *serverCreds; /* TLS creds for accepted conns. */
+	QbclTlsCreds *clientCreds; /* TLS creds for opened conns. */
+
+	/*
+	 * One I/O thread services every connection (accepted and opened),
+	 * demultiplexed by connection id on one bound socket.  It alone
+	 * touches the ngtcp2 connections.
+	 */
+
+	pthread_t	ioThread;
+	pthread_mutex_t mutex;
+	pthread_cond_t	cond;
+	int		running;
+	int		wakePipe[2];
+
+	QbclConn    *conns;
+	QbclBundleCb cb;
+	void	    *cbUser;
+};
+
+/* Time helpers */
+
+static ngtcp2_tstamp qbclNow(void)
+{
+	struct timespec ts;
+
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (ngtcp2_tstamp) ts.tv_sec * NGTCP2_SECONDS +
+			(ngtcp2_tstamp) ts.tv_nsec;
+}
+
+/* Inbound streams */
+
+static QbclRxStream *lookupRxStream(QbclConn *qc, int64_t id)
+{
+	QbclRxStream *rxs;
+
+	for (rxs = qc->rxStreams; rxs != NULL; rxs = rxs->next)
+	{
+		if (rxs->id == id)
+		{
+			return rxs;
+		}
+	}
+
+	return NULL;
+}
+
+static QbclRxStream *findRxStream(QbclConn *qc, int64_t id)
+{
+	QbclRxStream *rxs = lookupRxStream(qc, id);
+
+	if (rxs != NULL)
+	{
+		return rxs;
+	}
+
+	rxs = MTAKE(sizeof(QbclRxStream));
+	if (rxs == NULL)
+	{
+		return NULL;
+	}
+
+	memset(rxs, 0, sizeof(*rxs));
+	rxs->id = id;
+	rxs->next = qc->rxStreams;
+	qc->rxStreams = rxs;
+	return rxs;
+}
+
+static void freeRxStream(QbclConn *qc, int64_t id)
+{
+	QbclRxStream **pp;
+
+	for (pp = &qc->rxStreams; *pp != NULL; pp = &(*pp)->next)
+	{
+		if ((*pp)->id == id)
+		{
+			QbclRxStream *dead = *pp;
+
+			*pp = dead->next;
+			if (dead->buf)
+			{
+				MRELEASE(dead->buf);
+			}
+
+			MRELEASE(dead);
+			return;
+		}
+	}
+}
+
+/*
+ * Append stream octets to the bundle under reassembly.  Returns 0 on
+ * success, -1 when the bundle would exceed the CLA's maximum (a protocol
+ * error), -2 on lack of memory.
+ */
+
+static int rxStreamAppend(QbclRxStream *rxs, const uint8_t *data, size_t datalen)
+{
+	if ((size_t) rxs->len + datalen > QBCLA_BUFSZ)
+	{
+		return -1;
+	}
+
+	if (rxs->len + (int) datalen > rxs->cap)
+	{
+		int	       newCap = rxs->cap ? rxs->cap : 4096;
+		unsigned char *nb;
+
+		while (newCap < rxs->len + (int) datalen)
+		{
+			newCap *= 2;
+		}
+
+		if (newCap > QBCLA_BUFSZ)
+		{
+			newCap = QBCLA_BUFSZ;
+		}
+
+		nb = MTAKE(newCap);
+		if (nb == NULL)
+		{
+			return -2;
+		}
+
+		if (rxs->len > 0)
+		{
+			memcpy(nb, rxs->buf, rxs->len);
+		}
+
+		if (rxs->buf)
+		{
+			MRELEASE(rxs->buf);
+		}
+
+		rxs->buf = nb;
+		rxs->cap = newCap;
+	}
+
+	memcpy(rxs->buf + rxs->len, data, datalen);
+	rxs->len += (int) datalen;
+	return 0;
+}
+
+/* ngtcp2 callbacks */
+
+static ngtcp2_conn *getConnRef(ngtcp2_crypto_conn_ref *ref)
+{
+	QbclConn *qc = ref->user_data;
+
+	return qc->conn;
+}
+
+static void randCb(uint8_t *dest, size_t destlen, const ngtcp2_rand_ctx *rand_ctx)
+{
+	(void) rand_ctx;
+	oK(qbclTlsRand(dest, destlen));
+}
+
+static int getNewCidCb(ngtcp2_conn *conn, ngtcp2_cid *cid, uint8_t *token,
+		size_t cidlen, void *user_data)
+{
+	(void) conn;
+	(void) user_data;
+	if (qbclTlsRand(cid->data, cidlen) != 0)
+	{
+		return NGTCP2_ERR_CALLBACK_FAILURE;
+	}
+
+	cid->datalen = cidlen;
+	if (qbclTlsRand(token, NGTCP2_STATELESS_RESET_TOKENLEN) != 0)
+	{
+		return NGTCP2_ERR_CALLBACK_FAILURE;
+	}
+
+	return 0;
+}
+
+/*
+ * The handshake is the whole of a Qubicle session set-up.  Learn who the
+ * peer is from its certificate, which is the only place Qubicle names it,
+ * and hold a connection this node opened to the claim its plan makes: a
+ * peer that authenticates as some other node is not the node the bundles
+ * were routed to, so the connection is failed rather than used.
+ */
+
+static int handshakeDoneCb(ngtcp2_conn *conn, void *user_data)
+{
+	QbclConn    *qc = user_data;
+	QbclSession *s = qc->owner;
+	char	     memoBuf[160];
+
+	(void) conn;
+
+	if (qbclTlsPeerNodeId(qc->tls, qc->peerEid, sizeof(qc->peerEid)) == 0)
+	{
+		qc->peerNode = qbclNodeFromEid(qc->peerEid);
+		isprintf(memoBuf, sizeof(memoBuf), "[i] qbcl: peer is '%s'.",
+				qc->peerEid);
+		writeMemo(memoBuf);
+	}
+
+	if (qc->clientRole && qc->expectNode != 0 &&
+			qc->peerNode != qc->expectNode && !s->cfg.noVerify)
+	{
+		isprintf(memoBuf, sizeof(memoBuf),
+				"[!] qbcl: peer at %s:%d authenticated as '%s', \
+not the node the plan routes there.",
+				qc->peerHost, qc->peerPort,
+				qc->peerEid[0] ? qc->peerEid : "(no Node ID)");
+		writeMemo(memoBuf);
+		qc->failed = 1;
+		return 0;
+	}
+
+	qc->handshakeDone = 1;
+	return 0;
+}
+
+/*
+ * A stream carries exactly one bundle: accumulate its octets and, when
+ * the FIN arrives, hand the bundle to the BPA.  Delivery blocks while
+ * ZCO reception space is exhausted, which stalls this (the engine's I/O)
+ * thread and so lets QUIC flow control backpressure the peer.
+ */
+
+static int recvStreamDataCb(ngtcp2_conn *conn, uint32_t flags,
+		int64_t stream_id, uint64_t offset, const uint8_t *data,
+		size_t datalen, void *user_data, void *stream_user_data)
+{
+	QbclConn     *qc = user_data;
+	QbclSession  *s = qc->owner;
+	QbclRxStream *rxs;
+
+	(void) offset;
+	(void) stream_user_data;
+
+	if (datalen > 0)
+	{
+		rxs = findRxStream(qc, stream_id);
+		if (rxs == NULL)
+		{
+			return NGTCP2_ERR_CALLBACK_FAILURE;
+		}
+
+		switch (rxStreamAppend(rxs, data, datalen))
+		{
+		case 0:
+			break;
+
+		case -1:
+			writeMemo("[?] qbcl: bundle exceeds the CLA maximum.");
+			qc->protoError = 1;
+			return NGTCP2_ERR_CALLBACK_FAILURE;
+
+		default:
+			return NGTCP2_ERR_CALLBACK_FAILURE;
+		}
+
+		ngtcp2_conn_extend_max_offset(conn, datalen);
+		ngtcp2_conn_extend_max_stream_offset(conn, stream_id, datalen);
+	}
+
+	if (flags & NGTCP2_STREAM_DATA_FLAG_FIN)
+	{
+		rxs = findRxStream(qc, stream_id);
+		if (rxs == NULL)
+		{
+			return NGTCP2_ERR_CALLBACK_FAILURE;
+		}
+
+		if (rxs->len > 0 && s->cb(s->cbUser, rxs->buf, rxs->len) < 0)
+		{
+			return NGTCP2_ERR_CALLBACK_FAILURE;
+		}
+
+		/*
+		 * The stream is spent, so let the peer open another in its
+		 * place.  A stream limit is a budget for the lifetime of the
+		 * connection, not for concurrency, so without this the peer
+		 * could only ever send QBCL_MAX_RX_STREAMS bundles.
+		 */
+
+		freeRxStream(qc, stream_id);
+		ngtcp2_conn_extend_max_streams_uni(conn, 1);
+	}
+
+	return 0;
+}
+
+/*
+ * The peer has acknowledged octets of the bundle we are sending; the
+ * transfer is complete once the whole stream is acknowledged.
+ */
+
+static int ackedOffsetCb(ngtcp2_conn *conn, int64_t stream_id, uint64_t offset,
+		uint64_t datalen, void *user_data, void *stream_user_data)
+{
+	QbclConn    *qc = user_data;
+	QbclSession *s = qc->owner;
+
+	(void) conn;
+	(void) offset;
+	(void) stream_user_data;
+
+	pthread_mutex_lock(&s->mutex);
+	if (qc->sendPending && stream_id == qc->sendStream)
+	{
+		qc->sendAcked += datalen;
+	}
+
+	pthread_mutex_unlock(&s->mutex);
+	return 0;
+}
+
+/*
+ * Registered only to stop ngtcp2 from extending the stream limit on its
+ * own (it does so for streams it opened without telling the application);
+ * credit is granted where the bundle ends, so that it is granted once.
+ */
+
+static int streamOpenCb(ngtcp2_conn *conn, int64_t stream_id, void *user_data)
+{
+	(void) conn;
+	(void) stream_id;
+	(void) user_data;
+	return 0;
+}
+
+/*
+ * An inbound stream that ends before its FIN was aborted: discard the
+ * partial bundle and return the credit the FIN path would have returned.
+ * Our own stream ending means the bundle was carried (a clean close
+ * implies every octet and the FIN were acknowledged) unless the peer
+ * cancelled it, which fails the transfer.
+ */
+
+static int streamCloseCb(ngtcp2_conn *conn, uint32_t flags, int64_t stream_id,
+		uint64_t app_error_code, void *user_data, void *stream_user_data)
+{
+	QbclConn    *qc = user_data;
+	QbclSession *s = qc->owner;
+
+	(void) app_error_code;
+	(void) stream_user_data;
+
+	if (!ngtcp2_conn_is_local_stream(conn, stream_id))
+	{
+		if (lookupRxStream(qc, stream_id) != NULL)
+		{
+			freeRxStream(qc, stream_id);
+			ngtcp2_conn_extend_max_streams_uni(conn, 1);
+		}
+
+		return 0;
+	}
+
+	pthread_mutex_lock(&s->mutex);
+	if (qc->sendPending && stream_id == qc->sendStream)
+	{
+		if (flags & NGTCP2_STREAM_CLOSE_FLAG_APP_ERROR_CODE_SET)
+		{
+			qc->failed = 1; /* Peer cancelled the transfer. */
+		}
+		else
+		{
+			qc->sendAcked = (uint64_t) qc->sendLen;
+		}
+	}
+
+	pthread_mutex_unlock(&s->mutex);
+	return 0;
+}
+
+static void setCallbacks(ngtcp2_callbacks *cb, int isServer)
+{
+	memset(cb, 0, sizeof(*cb));
+
+	if (isServer)
+	{
+		cb->recv_client_initial = ngtcp2_crypto_recv_client_initial_cb;
+	}
+	else
+	{
+		cb->client_initial = ngtcp2_crypto_client_initial_cb;
+		cb->recv_retry = ngtcp2_crypto_recv_retry_cb;
+	}
+
+	cb->recv_crypto_data = ngtcp2_crypto_recv_crypto_data_cb;
+	cb->encrypt = ngtcp2_crypto_encrypt_cb;
+	cb->decrypt = ngtcp2_crypto_decrypt_cb;
+	cb->hp_mask = ngtcp2_crypto_hp_mask_cb;
+	cb->update_key = ngtcp2_crypto_update_key_cb;
+	cb->delete_crypto_aead_ctx = ngtcp2_crypto_delete_crypto_aead_ctx_cb;
+	cb->delete_crypto_cipher_ctx = ngtcp2_crypto_delete_crypto_cipher_ctx_cb;
+	cb->get_path_challenge_data = ngtcp2_crypto_get_path_challenge_data_cb;
+	cb->version_negotiation = ngtcp2_crypto_version_negotiation_cb;
+
+	cb->handshake_completed = handshakeDoneCb;
+	cb->stream_open = streamOpenCb;
+	cb->recv_stream_data = recvStreamDataCb;
+	cb->acked_stream_data_offset = ackedOffsetCb;
+	cb->stream_close = streamCloseCb;
+	cb->rand = randCb;
+	cb->get_new_connection_id = getNewCidCb;
+}
+
+/*
+ * Bundles travel on unidirectional streams only, so no bidirectional
+ * stream is ever opened.  One stream's flow-control window admits the
+ * largest bundle the CLA handles, and the connection window admits
+ * several such streams at once.
+ */
+
+static void defaultTransportParams(const QbclConfig *cfg,
+		ngtcp2_transport_params		    *params)
+{
+	ngtcp2_transport_params_default(params);
+	params->initial_max_streams_uni = QBCL_MAX_RX_STREAMS;
+	params->initial_max_streams_bidi = 0;
+	params->initial_max_stream_data_uni = QBCLA_BUFSZ;
+	params->initial_max_data = QBCLA_BUFSZ * 4;
+	params->max_idle_timeout = (ngtcp2_tstamp) cfg->idleSec * NGTCP2_SECONDS;
+}
+
+/*
+ * Wire the ngtcp2 conn-ref (used by the crypto layer to recover the
+ * ngtcp2_conn) and create the backend TLS session.
+ */
+
+static int setupTls(QbclSession *s, QbclConn *qc, int isServer)
+{
+	qc->connRef.get_conn = getConnRef;
+	qc->connRef.user_data = qc;
+	qc->tls = qbclTlsConnNew(&s->cfg,
+			isServer ? s->serverCreds : s->clientCreds,
+			&qc->connRef, isServer);
+	return qc->tls == NULL ? -1 : 0;
+}
+
+/* Packet I/O */
+
+/*
+ * Drain all packets ngtcp2 wants to send for this connection, offering it
+ * the bundle in flight (if any) until the whole bundle plus FIN has been
+ * serialized.  Runs on the I/O thread.
+ */
+
+static int writeConn(QbclConn *qc)
+{
+	QbclSession	   *s = qc->owner;
+	QbclTxBatch	    batch;
+	ngtcp2_path_storage ps;
+	ngtcp2_pkt_info	    pi;
+	int		    blocked = 0; /* stream is flow-controlled. */
+
+	qbclTxBatchInit(&batch, s->fd, &s->useGso,
+			(struct sockaddr *) &qc->remote, qc->remoteLen);
+
+	for (;;)
+	{
+		ngtcp2_vec    datav;
+		ngtcp2_vec   *pv = NULL;
+		size_t	      pvcnt = 0;
+		int64_t	      streamId = -1;
+		uint32_t      flags = NGTCP2_WRITE_STREAM_FLAG_NONE;
+		ngtcp2_ssize  pdatalen = -1;
+		ngtcp2_ssize  nwrite;
+		ngtcp2_tstamp ts = qbclNow();
+		int	      rc;
+
+		ngtcp2_path_storage_init(&ps, (struct sockaddr *) &qc->local,
+				qc->localLen, (struct sockaddr *) &qc->remote,
+				qc->remoteLen, NULL);
+
+		pthread_mutex_lock(&s->mutex);
+		if (!blocked && qc->sendPending && qc->sendStream >= 0 &&
+				!qc->sendFin)
+		{
+			streamId = qc->sendStream;
+			datav.base = (uint8_t *) (uintptr_t) qc->sendData +
+					qc->sendOff;
+			datav.len = (size_t) (qc->sendLen - qc->sendOff);
+			pv = &datav;
+			pvcnt = 1;
+
+			/*
+			 * The bundle is the whole stream, so every write
+			 * carries FIN; ngtcp2 sets it on the frame that
+			 * takes the last octet.
+			 */
+
+			flags = NGTCP2_WRITE_STREAM_FLAG_FIN;
+		}
+
+		pthread_mutex_unlock(&s->mutex);
+
+		/*
+		 * Make room for the next packet (may flush the batch),
+		 * then let ngtcp2 produce it into the batch buffer.
+		 */
+
+		rc = qbclTxBatchReserve(&batch);
+		if (rc != 0)
+		{
+			if (rc < 0)
+			{
+				qc->failed = 1;
+			}
+
+			return rc < 0 ? -1 : 0;
+		}
+
+		nwrite = ngtcp2_conn_writev_stream(qc->conn, &ps.path, &pi,
+				qbclTxBatchTail(&batch), qbclTxBatchLimit(&batch),
+				&pdatalen, flags, streamId, pv, pvcnt, ts);
+		if (nwrite == NGTCP2_ERR_STREAM_DATA_BLOCKED ||
+				nwrite == NGTCP2_ERR_STREAM_SHUT_WR)
+		{
+			/*
+			 * The peer's flow-control window is full; keep
+			 * sending the connection's other frames and offer
+			 * the bundle again on a later pass, once the peer
+			 * has enlarged the window.
+			 */
+
+			blocked = 1;
+			continue;
+		}
+
+		if (nwrite < 0)
+		{
+			writeMemoNote("[?] qbcl: writev_stream failed",
+					(char *) (uintptr_t) ngtcp2_strerror((int)
+									nwrite));
+			qc->failed = 1;
+			return -1;
+		}
+
+		if (pdatalen >= 0)
+		{
+			pthread_mutex_lock(&s->mutex);
+			qc->sendOff += (int) pdatalen;
+			if (qc->sendOff >= qc->sendLen)
+			{
+				/*
+				 * All the octets given were serialized,
+				 * so ngtcp2 set FIN on the frame.
+				 */
+
+				qc->sendFin = 1;
+			}
+
+			pthread_mutex_unlock(&s->mutex);
+		}
+
+		if (nwrite == 0)
+		{
+			/* Nothing more to send: flush the batch. */
+
+			rc = qbclTxBatchFlush(&batch);
+			if (rc < 0)
+			{
+				qc->failed = 1;
+			}
+
+			return rc < 0 ? -1 : 0;
+		}
+
+		rc = qbclTxBatchCommit(&batch, (size_t) nwrite);
+		if (rc != 0)
+		{
+			if (rc < 0)
+			{
+				qc->failed = 1;
+			}
+
+			return rc < 0 ? -1 : 0;
+		}
+	}
+
+	return 0;
+}
+
+/*
+ * Terminate the session (draft section 4.4): one CONNECTION_CLOSE frame
+ * carrying the Qubicle application error code.  Must not be called from
+ * an ngtcp2 callback.
+ */
+
+static void closeConn(QbclConn *qc, uint64_t code)
+{
+	QbclSession		     *s = qc->owner;
+	uint8_t			      buf[QBCL_MAX_UDP];
+	ngtcp2_path_storage	      ps;
+	ngtcp2_pkt_info		      pi;
+	ngtcp2_connection_close_error ccerr;
+	ngtcp2_ssize		      n;
+
+	if (qc->closeSent || qc->conn == NULL)
+	{
+		return;
+	}
+
+	qc->closeSent = 1;
+	ngtcp2_connection_close_error_default(&ccerr);
+	ngtcp2_connection_close_error_set_application_error(&ccerr, code, NULL,
+			0);
+	ngtcp2_path_storage_init(&ps, (struct sockaddr *) &qc->local,
+			qc->localLen, (struct sockaddr *) &qc->remote,
+			qc->remoteLen, NULL);
+	n = ngtcp2_conn_write_connection_close(qc->conn, &ps.path, &pi, buf,
+			sizeof(buf), &ccerr, qbclNow());
+	if (n > 0)
+	{
+		oK(sendto(s->fd, buf, (size_t) n, 0,
+				(struct sockaddr *) &qc->remote, qc->remoteLen));
+	}
+}
+
+static int feedConn(QbclConn *qc, const uint8_t *pkt, size_t pktlen)
+{
+	ngtcp2_path_storage ps;
+	ngtcp2_pkt_info	    pi;
+	int		    rc;
+
+	memset(&pi, 0, sizeof(pi));
+	ngtcp2_path_storage_init(&ps, (struct sockaddr *) &qc->local,
+			qc->localLen, (struct sockaddr *) &qc->remote,
+			qc->remoteLen, NULL);
+
+	rc = ngtcp2_conn_read_pkt(qc->conn, &ps.path, &pi, pkt, pktlen,
+			qbclNow());
+	if (rc != 0)
+	{
+		/*
+		 * Include the peer's CONNECTION_CLOSE reason: for a TLS
+		 * handshake failure this is a CRYPTO_ERROR (0x0100 + alert)
+		 * in ccerr.error_code, which is the key clue when debugging
+		 * interop against a different QUIC/TLS stack.
+		 */
+
+		ngtcp2_connection_close_error ccerr;
+		char			      note[160];
+
+		ngtcp2_conn_get_connection_close_error(qc->conn, &ccerr);
+		isprintf(note, sizeof note, "%s (peer close type %d, code %llu)",
+				ngtcp2_strerror(rc), (int) ccerr.type,
+				(unsigned long long) ccerr.error_code);
+		writeMemoNote("[?] qbcl: read_pkt failed", note);
+		qc->failed = 1;
+		return -1;
+	}
+
+	return 0;
+}
+
+static void freeConn(QbclConn *qc)
+{
+	if (qc == NULL)
+	{
+		return;
+	}
+
+	while (qc->rxStreams != NULL)
+	{
+		freeRxStream(qc, qc->rxStreams->id);
+	}
+
+	if (qc->conn)
+	{
+		ngtcp2_conn_del(qc->conn);
+	}
+
+	if (qc->tls)
+	{
+		qbclTlsConnFree(qc->tls);
+	}
+
+	MRELEASE(qc);
+}
+
+/* Engine */
+
+/*
+ * Per-read context for serverFeedPacket: the peer of the current UDP read
+ * (its GRO-coalesced packets all share one source).
+ */
+typedef struct
+{
+	QbclSession		*s;
+	struct sockaddr_storage *remote;
+	socklen_t		 remoteLen;
+} ServerRxCtx;
+
+static void *engineIo(void *parm);
+static void  wakeIo(QbclSession *s);
+static int   serverFeedPacket(void *user, const uint8_t *pkt, size_t len);
+static void  removeConn(QbclSession *s, QbclConn *dead);
+
+/*
+ * Open the stream for the bundle awaiting transmission, once the
+ * handshake is done.  A peer that is momentarily out of stream credit
+ * simply leaves the bundle pending until it grants more.
+ */
+
+static void perConnBringup(QbclConn *qc)
+{
+	QbclSession *s = qc->owner;
+	int64_t	     sid;
+	int	     rc;
+
+	if (!qc->handshakeDone)
+	{
+		return;
+	}
+
+	pthread_mutex_lock(&s->mutex);
+	if (qc->sendPending && qc->sendStream < 0)
+	{
+		rc = ngtcp2_conn_open_uni_stream(qc->conn, &sid, qc);
+		if (rc == 0)
+		{
+			qc->sendStream = sid;
+		}
+		else if (rc != NGTCP2_ERR_STREAM_ID_BLOCKED)
+		{
+			qc->failed = 1;
+		}
+	}
+
+	pthread_mutex_unlock(&s->mutex);
+}
+
+QbclSession *qbclEngineStart(const QbclConfig *cfg, QbclBundleCb cb, void *user)
+{
+	QbclSession	*s;
+	struct addrinfo	 hints;
+	struct addrinfo *res = NULL;
+	char		 portStr[16];
+	int		 fd;
+
+	if (cfg->certFile[0] == '\0' || cfg->keyFile[0] == '\0')
+	{
+		putErrmsg("qbcla: -c cert and -k key are required.", NULL);
+		return NULL;
+	}
+
+	s = MTAKE(sizeof(QbclSession));
+	if (s == NULL)
+	{
+		return NULL;
+	}
+
+	memset(s, 0, sizeof(*s));
+	s->cfg = *cfg;
+	s->cb = cb;
+	s->cbUser = user;
+	s->fd = -1;
+	s->wakePipe[0] = s->wakePipe[1] = -1;
+	pthread_mutex_init(&s->mutex, NULL);
+	pthread_cond_init(&s->cond, NULL);
+
+	/*
+	 * Two credential sets: one for connections this node accepts (TLS
+	 * server role) and one for connections it opens (TLS client role).
+	 */
+
+	s->serverCreds = qbclTlsCredsNew(cfg, 1);
+	s->clientCreds = qbclTlsCredsNew(cfg, 0);
+	if (s->serverCreds == NULL || s->clientCreds == NULL)
+	{
+		goto fail;
+	}
+
+	isprintf(portStr, sizeof(portStr), "%d", cfg->port);
+	memset(&hints, 0, sizeof(hints));
+	hints.ai_family = AF_UNSPEC;
+	hints.ai_socktype = SOCK_DGRAM;
+	hints.ai_flags = AI_PASSIVE;
+	if (getaddrinfo(cfg->host[0] ? cfg->host : NULL, portStr, &hints,
+			    &res) != 0 ||
+			res == NULL)
+	{
+		putErrmsg("qbcla: can't resolve bind address.", cfg->host);
+		goto fail;
+	}
+
+	fd = socket(res->ai_family, SOCK_DGRAM, 0);
+	if (fd < 0)
+	{
+		putSysErrmsg("qbcla: can't open UDP socket", NULL);
+		goto fail;
+	}
+
+	s->fd = fd;
+	if (bind(fd, res->ai_addr, res->ai_addrlen) < 0)
+	{
+		putSysErrmsg("qbcla: can't bind UDP socket", NULL);
+		goto fail;
+	}
+
+	qbclUdpApplyOpts(s->fd, cfg->rcvBufSize, cfg->sndBufSize, &s->useGso,
+			&s->useGro);
+	freeaddrinfo(res);
+	res = NULL;
+
+	if (pipe(s->wakePipe) < 0)
+	{
+		putSysErrmsg("qbcla: pipe failed", NULL);
+		goto fail;
+	}
+
+	oK(fcntl(s->fd, F_SETFL, O_NONBLOCK));
+	oK(fcntl(s->wakePipe[0], F_SETFL, O_NONBLOCK));
+	oK(fcntl(s->wakePipe[1], F_SETFL, O_NONBLOCK));
+	s->running = 1;
+
+	if (pthread_begin(&s->ioThread, NULL, engineIo, s))
+	{
+		putSysErrmsg("qbcla: can't start I/O thread", NULL);
+		goto fail;
+	}
+
+	return s;
+
+fail:
+	if (res)
+	{
+		freeaddrinfo(res);
+	}
+
+	if (s->fd >= 0)
+	{
+		close(s->fd);
+	}
+
+	if (s->wakePipe[0] >= 0)
+	{
+		close(s->wakePipe[0]);
+		close(s->wakePipe[1]);
+	}
+
+	qbclTlsCredsFree(s->serverCreds);
+	qbclTlsCredsFree(s->clientCreds);
+	pthread_mutex_destroy(&s->mutex);
+	pthread_cond_destroy(&s->cond);
+	MRELEASE(s);
+	return NULL;
+}
+
+/*
+ * Open a connection to host:port and wait for its QUIC handshake, which
+ * is all a Qubicle session needs: there is no contact header to exchange.
+ * The connection is added to the engine's list and driven by the I/O
+ * thread; while this function waits, it is pinned (sendBusy) so the I/O
+ * thread will not reap it.  Returns 0 on success, -1 on failure.
+ */
+
+static int qbclEngineConnect(QbclSession *s, uvast nodeNbr, const char *host,
+		int port)
+{
+	QbclConn	       *qc;
+	struct addrinfo		hints;
+	struct addrinfo	       *res = NULL;
+	char			portStr[16];
+	ngtcp2_cid		dcid;
+	ngtcp2_cid		scid;
+	ngtcp2_settings		settings;
+	ngtcp2_transport_params params;
+	ngtcp2_callbacks	callbacks;
+	ngtcp2_path_storage	ps;
+	int			deadline;
+	int			ready;
+
+	qc = MTAKE(sizeof(QbclConn));
+	if (qc == NULL)
+	{
+		return -1;
+	}
+
+	memset(qc, 0, sizeof(*qc));
+	qc->owner = s;
+	qc->clientRole = 1;
+	qc->sendStream = -1;
+	istrcpy(qc->peerHost, host, sizeof(qc->peerHost));
+	qc->peerPort = port;
+	qc->expectNode = nodeNbr;
+
+	isprintf(portStr, sizeof(portStr), "%d", port);
+	memset(&hints, 0, sizeof(hints));
+	hints.ai_family = AF_UNSPEC;
+	hints.ai_socktype = SOCK_DGRAM;
+	if (getaddrinfo(host, portStr, &hints, &res) != 0 || res == NULL)
+	{
+		putErrmsg("qbcla: can't resolve peer host.", host);
+		freeConn(qc);
+		return -1;
+	}
+
+	memcpy(&qc->remote, res->ai_addr, res->ai_addrlen);
+	qc->remoteLen = res->ai_addrlen;
+	freeaddrinfo(res);
+	qc->localLen = sizeof(qc->local);
+	oK(getsockname(s->fd, (struct sockaddr *) &qc->local, &qc->localLen));
+
+	if (setupTls(s, qc, 0) < 0)
+	{
+		putErrmsg("qbcla: TLS setup failed.", NULL);
+		freeConn(qc);
+		return -1;
+	}
+
+	dcid.datalen = NGTCP2_MAX_CIDLEN;
+	scid.datalen = NGTCP2_MAX_CIDLEN;
+	oK(qbclTlsRand(dcid.data, dcid.datalen));
+	oK(qbclTlsRand(scid.data, scid.datalen));
+	memcpy(&qc->scid, &scid, sizeof(ngtcp2_cid));
+
+	ngtcp2_settings_default(&settings);
+	settings.initial_ts = qbclNow();
+	defaultTransportParams(&s->cfg, &params);
+	setCallbacks(&callbacks, 0);
+	ngtcp2_path_storage_init(&ps, (struct sockaddr *) &qc->local,
+			qc->localLen, (struct sockaddr *) &qc->remote,
+			qc->remoteLen, NULL);
+
+	if (ngtcp2_conn_client_new(&qc->conn, &dcid, &scid, &ps.path,
+			    NGTCP2_PROTO_VER_V1, &callbacks, &settings, &params,
+			    NULL, qc) != 0)
+	{
+		putErrmsg("qbcla: ngtcp2_conn_client_new failed.", NULL);
+		freeConn(qc);
+		return -1;
+	}
+
+	ngtcp2_conn_set_tls_native_handle(qc->conn, qbclTlsNativeHandle(qc->tls));
+
+	/*
+	 * Keep the connection alive between bundles with QUIC PING
+	 * (draft section 4.6), so that a lull shorter than the idle
+	 * timeout does not cost a new handshake.
+	 */
+
+	ngtcp2_conn_set_keep_alive_timeout(qc->conn,
+			(ngtcp2_tstamp) (s->cfg.idleSec / 2) * NGTCP2_SECONDS);
+
+	/*
+	 * Publish the connection (pinned) and let the I/O thread drive its
+	 * handshake.
+	 */
+
+	pthread_mutex_lock(&s->mutex);
+	qc->sendBusy = 1;
+	qc->next = s->conns;
+	s->conns = qc;
+	pthread_mutex_unlock(&s->mutex);
+	wakeIo(s);
+
+	deadline = s->cfg.idleSec * 1000;
+	pthread_mutex_lock(&s->mutex);
+	while (!qc->failed && !qc->handshakeDone && deadline > 0)
+	{
+		struct timespec tw;
+
+		clock_gettime(CLOCK_REALTIME, &tw);
+		tw.tv_nsec += 100 * 1000000L;
+		if (tw.tv_nsec >= 1000000000L)
+		{
+			tw.tv_sec += 1;
+			tw.tv_nsec -= 1000000000L;
+		}
+
+		pthread_cond_timedwait(&s->cond, &s->mutex, &tw);
+		deadline -= 100;
+	}
+
+	ready = (qc->handshakeDone && !qc->failed);
+	qc->sendBusy = 0;
+	pthread_mutex_unlock(&s->mutex);
+
+	if (!ready)
+	{
+		putErrmsg("qbcla: QUIC handshake did not complete.", host);
+		wakeIo(s); /* Let the I/O thread reap the failed conn. */
+		return -1;
+	}
+
+	writeMemo("[i] qbcl: session established.");
+	return 0;
+}
+
+/* Mark completed transfers and wake any waiting sender/connect threads. */
+
+static void engineWakeWaiters(QbclSession *s)
+{
+	QbclConn *qc;
+
+	pthread_mutex_lock(&s->mutex);
+	for (qc = s->conns; qc != NULL; qc = qc->next)
+	{
+		if (qc->sendPending && qc->sendFin &&
+				qc->sendAcked >= (uint64_t) qc->sendLen)
+		{
+			qc->sendDone = 1;
+		}
+	}
+
+	pthread_cond_broadcast(&s->cond);
+	pthread_mutex_unlock(&s->mutex);
+}
+
+/* Service every connection once: bring-up, close-out, and flush. */
+
+static void engineServiceConns(QbclSession *s)
+{
+	QbclConn *qc;
+
+	for (qc = s->conns; qc != NULL; qc = qc->next)
+	{
+		if (qc->failed)
+		{
+			if (qc->protoError)
+			{
+				closeConn(qc, QBCL_PROTOCOL_ERROR);
+			}
+
+			continue;
+		}
+
+		perConnBringup(qc);
+		oK(writeConn(qc));
+	}
+}
+
+static void *engineIo(void *parm)
+{
+	QbclSession *s = parm;
+	QbclConn    *qc;
+	QbclConn    *next;
+
+	while (s->running)
+	{
+		struct pollfd		pfds[2];
+		uint8_t			buf[QBCL_RX_BUFSZ];
+		ssize_t			n;
+		struct sockaddr_storage remote;
+		socklen_t		remoteLen;
+		ServerRxCtx		ctx;
+		int			timeoutMs = 1000;
+		int			seg;
+		ngtcp2_tstamp		now;
+
+		engineServiceConns(s);
+		engineWakeWaiters(s);
+
+		pfds[0].fd = s->fd;
+		pfds[0].events = POLLIN;
+		pfds[0].revents = 0;
+		pfds[1].fd = s->wakePipe[0];
+		pfds[1].events = POLLIN;
+		pfds[1].revents = 0;
+
+		/* Wake at the soonest connection expiry (capped at 1s). */
+
+		now = qbclNow();
+		for (qc = s->conns; qc != NULL; qc = qc->next)
+		{
+			ngtcp2_tstamp expiry;
+
+			if (qc->failed)
+			{
+				continue;
+			}
+
+			expiry = ngtcp2_conn_get_expiry(qc->conn);
+			if (expiry == UINT64_MAX)
+			{
+				continue;
+			}
+
+			if (expiry <= now)
+			{
+				timeoutMs = 0;
+			}
+			else
+			{
+				ngtcp2_tstamp d = (expiry - now) /
+						NGTCP2_MILLISECONDS;
+
+				if ((int) d < timeoutMs)
+				{
+					timeoutMs = (int) d;
+				}
+			}
+		}
+
+		if (poll(pfds, 2, timeoutMs) < 0 && errno != EINTR)
+		{
+			break;
+		}
+
+		if (pfds[1].revents & POLLIN)
+		{
+			char drain[64];
+
+			while (read(s->wakePipe[0], drain, sizeof(drain)) > 0)
+			{
+				;
+			}
+		}
+
+		/*
+		 * Each read may be a GRO-coalesced train of seg-byte
+		 * datagrams; split it back into individual QUIC packets and
+		 * demultiplex each to its connection (accepting a new one
+		 * when needed).
+		 */
+
+		while ((n = qbclUdpRecv(s->fd, s->useGro, buf, sizeof(buf),
+					&remote, &remoteLen, &seg)) > 0)
+		{
+			ctx.s = s;
+			ctx.remote = &remote;
+			ctx.remoteLen = remoteLen;
+			oK(qbclUdpForEachPacket(buf, (size_t) n, seg,
+					serverFeedPacket, &ctx));
+		}
+
+		now = qbclNow();
+		for (qc = s->conns; qc != NULL; qc = next)
+		{
+			next = qc->next;
+			if (!qc->failed)
+			{
+				if (ngtcp2_conn_handle_expiry(qc->conn, now) != 0)
+				{
+					qc->failed = 1;
+				}
+				else
+				{
+					perConnBringup(qc);
+					oK(writeConn(qc));
+				}
+			}
+
+			/*
+			 * Reap failed connections, but never one a sender
+			 * or connect thread still holds (sendBusy).
+			 */
+
+			if (qc->failed && !qc->sendBusy)
+			{
+				if (qc->protoError)
+				{
+					closeConn(qc, QBCL_PROTOCOL_ERROR);
+				}
+
+				engineWakeWaiters(s);
+				removeConn(s, qc);
+			}
+		}
+
+		engineWakeWaiters(s);
+	}
+
+	/*
+	 * Stopping: terminate each live session with a CONNECTION_CLOSE
+	 * carrying QBCL_NO_ERROR (draft section 4.4), then wake any
+	 * waiters.
+	 */
+
+	for (qc = s->conns; qc != NULL; qc = qc->next)
+	{
+		if (!qc->failed && qc->handshakeDone)
+		{
+			closeConn(qc, QBCL_NO_ERROR);
+			writeMemo("[i] qbcl: sending CONNECTION_CLOSE.");
+		}
+	}
+
+	pthread_mutex_lock(&s->mutex);
+	for (qc = s->conns; qc != NULL; qc = qc->next)
+	{
+		qc->failed = 1;
+	}
+
+	pthread_cond_broadcast(&s->cond);
+	pthread_mutex_unlock(&s->mutex);
+	return NULL;
+}
+
+static void wakeIo(QbclSession *s)
+{
+	char b = 1;
+
+	if (write(s->wakePipe[1], &b, 1) != 1)
+	{
+		; /* Wakeup is best-effort. */
+	}
+}
+
+/*
+ * Claim a connection to nodeNbr, pinning it (sendBusy) so the I/O thread
+ * will not reap it while the sender uses it.  A connection this node
+ * accepted serves just as well as one it opened, provided the peer's
+ * certificate identified it as nodeNbr; reusing it spares the pair of
+ * nodes a second connection.  A connection opened to host:port counts
+ * whatever its peer's certificate said, since the plan, not the
+ * certificate, is what places the node at that endpoint; a peer that
+ * authenticates as somebody else has already been refused at the
+ * handshake unless verification is off.  Sets *exists when a live
+ * connection to the peer is present (ready or still handshaking), so the
+ * caller can tell "not yet ready" from "no connection at all".  Must be
+ * called with s->mutex held.
+ */
+
+static QbclConn *claimReadyConn(QbclSession *s, uvast nodeNbr, const char *host,
+		int port, int *exists)
+{
+	QbclConn *qc;
+
+	*exists = 0;
+	for (qc = s->conns; qc != NULL; qc = qc->next)
+	{
+		int isPeer;
+
+		if (qc->failed)
+		{
+			continue;
+		}
+
+		isPeer = (nodeNbr != 0 && qc->peerNode == nodeNbr) ||
+				(qc->clientRole && qc->peerPort == port &&
+						strcmp(qc->peerHost, host) == 0);
+		if (!isPeer)
+		{
+			continue;
+		}
+
+		*exists = 1;
+		if (qc->handshakeDone && !qc->sendBusy)
+		{
+			qc->sendBusy = 1;
+			return qc;
+		}
+	}
+
+	return NULL;
+}
+
+/*
+ * Hand one bundle to the I/O thread (the only thread that may touch the
+ * non-thread-safe ngtcp2 connection) and block until the peer has
+ * acknowledged the whole stream.  Waiting for the acknowledgement is what
+ * the draft deems transfer completion, and it also keeps the caller's
+ * buffer valid for as long as ngtcp2 may retransmit from it.
+ */
+
+static int doSend(QbclSession *s, QbclConn *qc, const unsigned char *bundle,
+		int len)
+{
+	pthread_mutex_lock(&s->mutex);
+	qc->sendData = bundle;
+	qc->sendLen = len;
+	qc->sendOff = 0;
+	qc->sendAcked = 0;
+	qc->sendStream = -1;
+	qc->sendFin = 0;
+	qc->sendDone = 0;
+	qc->sendPending = 1;
+	pthread_mutex_unlock(&s->mutex);
+
+	wakeIo(s);
+
+	pthread_mutex_lock(&s->mutex);
+	while (!qc->sendDone && !qc->failed)
+	{
+		pthread_cond_wait(&s->cond, &s->mutex);
+	}
+
+	qc->sendPending = 0;
+	qc->sendData = NULL;
+	pthread_mutex_unlock(&s->mutex);
+	return qc->failed ? -1 : 0;
+}
+
+int qbclEngineSendTo(QbclSession *s, uvast nodeNbr, const char *host, int port,
+		const unsigned char *bundle, int len)
+{
+	QbclConn *qc;
+	int	  exists;
+	int	  dialed = 0;
+	int	  waited = 0;
+	int	  rc;
+
+	for (;;)
+	{
+		pthread_mutex_lock(&s->mutex);
+		qc = claimReadyConn(s, nodeNbr, host, port, &exists);
+		pthread_mutex_unlock(&s->mutex);
+		if (qc != NULL)
+		{
+			break;
+		}
+
+		if (exists)
+		{
+			/*
+			 * A session to this peer exists but is not yet
+			 * ready (or is busy with another bundle); wait
+			 * briefly and retry.
+			 */
+
+			if (waited >= 50)
+			{
+				return -1;
+			}
+
+			microsnooze(100000);
+			waited++;
+			continue;
+		}
+
+		/* No session to this peer: open one (once). */
+
+		if (dialed || qbclEngineConnect(s, nodeNbr, host, port) < 0)
+		{
+			return -1;
+		}
+
+		dialed = 1;
+	}
+
+	rc = doSend(s, qc, bundle, len);
+
+	pthread_mutex_lock(&s->mutex);
+	qc->sendBusy = 0;
+	pthread_mutex_unlock(&s->mutex);
+	return rc;
+}
+
+void qbclEngineStop(QbclSession *s)
+{
+	QbclConn *qc;
+	QbclConn *next;
+
+	if (s == NULL)
+	{
+		return;
+	}
+
+	/*
+	 * The I/O thread closes each live session as it exits (it alone
+	 * owns the ngtcp2 connections), so callers must stop their sender
+	 * threads before calling this.
+	 */
+
+	if (s->running)
+	{
+		s->running = 0;
+		wakeIo(s);
+		pthread_join(s->ioThread, NULL);
+	}
+
+	for (qc = s->conns; qc != NULL; qc = next)
+	{
+		next = qc->next;
+		freeConn(qc);
+	}
+
+	if (s->fd >= 0)
+	{
+		close(s->fd);
+	}
+
+	if (s->wakePipe[0] >= 0)
+	{
+		close(s->wakePipe[0]);
+		close(s->wakePipe[1]);
+	}
+
+	qbclTlsCredsFree(s->serverCreds);
+	qbclTlsCredsFree(s->clientCreds);
+	pthread_mutex_destroy(&s->mutex);
+	pthread_cond_destroy(&s->cond);
+	MRELEASE(s);
+}
+
+/* Connection demux */
+
+static QbclConn *findConn(QbclSession *s, const uint8_t *dcid, size_t dcidlen)
+{
+	QbclConn *qc;
+
+	for (qc = s->conns; qc != NULL; qc = qc->next)
+	{
+		if (qc->scid.datalen == dcidlen &&
+				memcmp(qc->scid.data, dcid, dcidlen) == 0)
+		{
+			return qc;
+		}
+	}
+
+	return NULL;
+}
+
+static QbclConn *acceptConn(QbclSession *s, const uint8_t *pkt, size_t pktlen,
+		struct sockaddr *remote, socklen_t remoteLen)
+{
+	QbclConn	       *qc;
+	ngtcp2_pkt_hd		hd;
+	ngtcp2_cid		scid;
+	ngtcp2_settings		settings;
+	ngtcp2_transport_params params;
+	ngtcp2_callbacks	callbacks;
+	ngtcp2_path_storage	ps;
+
+	if (ngtcp2_accept(&hd, pkt, pktlen) != 0)
+	{
+		return NULL; /* Not an acceptable Initial. */
+	}
+
+	qc = MTAKE(sizeof(QbclConn));
+	if (qc == NULL)
+	{
+		return NULL;
+	}
+
+	memset(qc, 0, sizeof(*qc));
+	qc->owner = s;
+	qc->sendStream = -1;
+	memcpy(&qc->remote, remote, remoteLen);
+	qc->remoteLen = remoteLen;
+	qc->localLen = sizeof(qc->local);
+	oK(getsockname(s->fd, (struct sockaddr *) &qc->local, &qc->localLen));
+
+	if (setupTls(s, qc, 1) < 0)
+	{
+		freeConn(qc);
+		return NULL;
+	}
+
+	scid.datalen = NGTCP2_MAX_CIDLEN;
+	oK(qbclTlsRand(scid.data, scid.datalen));
+	memcpy(&qc->scid, &scid, sizeof(ngtcp2_cid));
+
+	ngtcp2_settings_default(&settings);
+	settings.initial_ts = qbclNow();
+	defaultTransportParams(&s->cfg, &params);
+	params.original_dcid = hd.dcid;
+	setCallbacks(&callbacks, 1);
+
+	ngtcp2_path_storage_init(&ps, (struct sockaddr *) &qc->local,
+			qc->localLen, (struct sockaddr *) &qc->remote,
+			qc->remoteLen, NULL);
+
+	if (ngtcp2_conn_server_new(&qc->conn, &hd.scid, &scid, &ps.path,
+			    hd.version, &callbacks, &settings, &params, NULL,
+			    qc) != 0)
+	{
+		freeConn(qc);
+		return NULL;
+	}
+
+	ngtcp2_conn_set_tls_native_handle(qc->conn, qbclTlsNativeHandle(qc->tls));
+
+	qc->next = s->conns;
+	s->conns = qc;
+	return qc;
+}
+
+static void removeConn(QbclSession *s, QbclConn *dead)
+{
+	QbclConn **pp;
+
+	for (pp = &s->conns; *pp != NULL; pp = &(*pp)->next)
+	{
+		if (*pp == dead)
+		{
+			*pp = dead->next;
+			break;
+		}
+	}
+
+	freeConn(dead);
+}
+
+/*
+ * Dispatch one received packet (from a possibly GRO-coalesced read) to its
+ * connection, accepting a new connection when needed.  Malformed or
+ * unacceptable packets are dropped; the drain never stops early.
+ */
+
+static int serverFeedPacket(void *user, const uint8_t *pkt, size_t len)
+{
+	ServerRxCtx	  *ctx = user;
+	ngtcp2_version_cid vc;
+	QbclConn	  *qc;
+
+	if (ngtcp2_pkt_decode_version_cid(&vc, pkt, len, NGTCP2_MAX_CIDLEN) != 0)
+	{
+		return 0;
+	}
+
+	qc = findConn(ctx->s, vc.dcid, vc.dcidlen);
+	if (qc == NULL)
+	{
+		qc = acceptConn(ctx->s, pkt, len,
+				(struct sockaddr *) ctx->remote, ctx->remoteLen);
+		if (qc == NULL)
+		{
+			return 0;
+		}
+	}
+
+	oK(feedConn(qc, pkt, len));
+	return 0;
+}
