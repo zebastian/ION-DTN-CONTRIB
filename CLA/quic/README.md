@@ -47,6 +47,12 @@ whether `quiccla` accepted it or opened it.
 - **Unreliable service (`quiccla -u`):** bundles are segmented and sent as QUIC
   DATAGRAM frames (RFC 9221), without acknowledgement; a lost segment leaves
   the transfer incomplete (dropped), as befits a best-effort service.
+- **Empty transfers:** a transfer that declares no data is no bundle, and
+  handed to BP it would abort the daemon in an assertion. It is refused with
+  `XFER_REFUSE` "Not Acceptable" at its START segment, the rest of its
+  segments are passed over, and the session goes on; over the unreliable
+  service, which has no refusal, it is dropped. Either is logged
+  (`got an empty transfer`).
 - **Keepalive / termination:** an idle session emits `KEEPALIVE` at the
   negotiated interval; shutdown performs a `SESS_TERM` exchange.
 - **Outages:** dials to a node back off as RFC 9174 4.1 has TCPCLv4 do: each
@@ -74,7 +80,7 @@ whether `quiccla` accepted it or opened it.
 | ALPN `quicclav1`, port 4560, TLS 1.3 | implemented |
 | SESS_INIT exchange + parameter negotiation | implemented |
 | KEEPALIVE, SESS_TERM, MSG_REJECT | implemented |
-| Reliable XFER_SEGMENT / XFER_ACK / XFER_REFUSE | implemented (REFUSE received, not sent) |
+| Reliable XFER_SEGMENT / XFER_ACK / XFER_REFUSE | implemented (REFUSE sent for an empty transfer) |
 | Four-stream priority mapping (4/8/12/16) | implemented (by ECOS ordinal) |
 | Unreliable service (QUIC DATAGRAM) | implemented (`-u`) |
 | Notified service (datagram + per-segment ACK) | **not implemented** |
@@ -159,6 +165,9 @@ tests/loopback-quic-dgram/   single-node unreliable loopback (.optional)
 tests/interop-unibo-bp/      ION <-> Unibo-BP cross-project interop (.optional)
 tests/wrongnode-quic/        two nodes: a plan whose address reaches another
                              node (.optional)
+tests/protocol-quic/         error paths against a synthetic peer (.optional)
+tests/quicpeer.c             that peer: a scripted QUICCL client (not
+                             installed)
 tests/fuzz/                  libFuzzer target for the codec, and its corpus
 bench/bench-quic             throughput benchmark
 ```
@@ -189,6 +198,12 @@ bench/bench-quic             throughput benchmark
   address and both nodes, the dials must back off (at most six in 28 s, where
   the sender's own pause would allow eight), and no session may be left
   established when node 1 stops.
+- `tests/protocol-quic` — drives the error paths with `tests/quicpeer`, a
+  scripted QUICCL peer built with the daemon (not installed): it dials
+  `quiccla`, claims to be node 2 and sends the messages its command line
+  names, well-formed or not, printing every message it receives. Phases:
+  an empty transfer is refused as "Not Acceptable" and the daemon and the
+  session survive it; over the unreliable service it is dropped.
 - `tests/dissect-quic` — captures a loopback session, decrypts it with the
   `SSLKEYLOGFILE` key log, and checks that the `quiccl-wireshark` dissector
   decodes the QUICCL messages. SKIPs without `tshark`, capture privilege, or
@@ -229,7 +244,6 @@ Some behaviours are verified by inspection rather than by the automated
 suite, as they are awkward to drive with the standard BP tools:
 cumulative `XFER_ACK` transmission on partial transfers,
 `KEEPALIVE` emission on a long-idle session, and `MSG_REJECT` generation.
-`XFER_REFUSE` is decoded but never originated by this implementation.
 
 ## License
 

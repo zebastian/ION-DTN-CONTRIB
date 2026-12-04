@@ -28,6 +28,16 @@ TESTS = quicmsg_test
 quicmsg_test_SOURCES = tests/quicmsg_test.c src/quicmsg.c
 quicmsg_test_CPPFLAGS = -I$(srcdir)/src
 
+# --- protocol test peer --- #
+# tests/quicpeer is a scripted QUICCL peer that the protocol tests run
+# against quiccla.  It needs ngtcp2 and GnuTLS but not ION, and it is
+# built with the daemon, not installed.
+
+noinst_PROGRAMS = tests/quicpeer
+tests_quicpeer_SOURCES = tests/quicpeer.c src/quicmsg.c
+tests_quicpeer_CPPFLAGS = -I$(srcdir)/src $(QUIC_CFLAGS)
+tests_quicpeer_LDADD = $(QUIC_LIBS)
+
 # --- fuzzing --- #
 # tests/fuzz/fuzz_quicmsg.c is a libFuzzer entry point over src/quicmsg.c.
 # Under `make check` it is linked with a plain driver that replays its

@@ -35,6 +35,10 @@ extern "C" {
 #define QMSG_SESS_TERM		   0x06
 #define QMSG_MSG_REJECT		   0x07
 
+/* The encoded size of the fixed-length messages. */
+#define QMSG_XFER_ACK_MAX	   20
+#define QMSG_XFER_REFUSE_MAX	   10
+
 /* XFER_SEGMENT / XFER_ACK message flags (draft Table 4). */
 #define QMSG_FLAG_END		   0x01
 #define QMSG_FLAG_START		   0x02

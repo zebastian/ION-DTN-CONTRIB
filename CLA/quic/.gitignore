@@ -11,6 +11,7 @@ tests/*/bpacq.*
 tests/*/*.pcapng
 tests/*/*.keys
 tests/*/*.err
+tests/*/peer*.out
 # but keep the committed sample capture the dissect test falls back to
 !tests/dissect-quic/sample.pcapng
 !tests/dissect-quic/sample.keys
@@ -29,8 +30,9 @@ bench/bpdriverAduFile
 # Generated man pages
 doc/*.1
 
-# Built daemon
+# Built daemon and test peer
 quiccla
+tests/quicpeer
 
 # make check artifacts
 quicmsg_test

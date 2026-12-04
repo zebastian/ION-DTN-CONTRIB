@@ -1,0 +1,11 @@
+# bprc for the QUICCL protocol-behaviour test.  QUICDUCT, PEERDUCT and
+# CLICMD are substituted by dotest.
+1
+a scheme ipn 'ipnfw' 'ipnadminep'
+a endpoint ipn:1.1 q
+a endpoint ipn:1.2 q
+a protocol quic
+a induct  quic QUICDUCT 'CLICMD'
+a outduct quic PEERDUCT ''
+r 'ipnadmin config/proto_runtime.ipnrc'
+s

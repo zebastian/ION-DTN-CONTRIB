@@ -1,0 +1,4 @@
+# Node 2 is the synthetic peer: bundles for it egress via a quic outduct
+# naming a port where nothing answers, so that they go out on the
+# session the peer itself opens.
+a plan 2 quic/PEERDUCT

@@ -1,0 +1,215 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 Sebastian Jennen
+#
+# Protocol-behaviour tests for the QUIC CLA, driven by a synthetic peer
+# (../quicpeer) that speaks draft-caini-dtn-quiccl itself.
+#
+# The bp test tools and a second quiccla can drive a convergence layer's
+# happy path and no more: they cannot send an empty transfer, refuse one,
+# reject a message or send one of an unknown type.  So the peer here
+# dials quiccla, says it is node 2 and runs a script of QUICCL messages,
+# printing what comes back; each phase asserts both what went over the
+# wire and what quiccla said in ion.log.
+#
+# Phases:
+#
+#   1  a transfer with no data is refused as "Not Acceptable", not
+#      handed to BP, and the daemon and the session survive it.
+#   2  the same over the unreliable service (-u), where there is nothing
+#      to refuse with: the transfer is dropped, and the daemon survives.
+#
+
+# Tear ION down on every exit path, a skip or a failure included.
+trap 'killm f >/dev/null 2>&1' EXIT
+
+QUIC_PORT="${QUIC_PORT:-4671}"
+PEER_PORT="${QUIC_PEER_PORT:-4672}"
+QUICDUCT="127.0.0.1:${QUIC_PORT}"
+PEERDUCT="127.0.0.1:${PEER_PORT}"
+CONFIGDIR="./config"
+QUICPEER="${QUICPEER:-../quicpeer}"
+
+# Short path: ION caps an induct command at 255 characters.
+CERTDIR="${TMPDIR:-/tmp}/quiccla-proto"
+CERT="$CERTDIR/c.pem"
+KEY="$CERTDIR/k.pem"
+
+echo "########################################"
+echo
+pwd | sed "s/\/.*\///" | xargs echo "NAME: "
+echo
+echo "PURPOSE: Testing the QUIC CLA's protocol behaviour against a"
+echo "         synthetic QUICCL peer."
+echo
+echo "########################################"
+
+FAIL=0
+fail() { echo "FAILURE: $1"; FAIL=1; }
+pass() { echo "  PASS: $1"; }
+
+for t in quiccla openssl ionadmin bpadmin ionstop killm; do
+    if ! command -v "$t" >/dev/null 2>&1; then
+        echo "SKIP: '$t' not found."
+        exit 2
+    fi
+done
+if [ ! -x "$QUICPEER" ]; then
+    echo "SKIP: the test peer $QUICPEER is not built."
+    exit 2
+fi
+
+echo "Killing old ION..."
+./cleanup
+sleep 1
+
+rm -rf "$CERTDIR"
+mkdir -p "$CERTDIR" || { echo "SKIP: cannot create $CERTDIR."; exit 2; }
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
+    -keyout "$KEY" -out "$CERT" -days 1 -nodes -subj "/CN=localhost" \
+    >/dev/null 2>&1
+if [ ! -f "$CERT" ] || [ ! -f "$KEY" ]; then
+    echo "SKIP: could not generate a certificate."
+    exit 2
+fi
+
+# Bring the node up with quiccla started with the options $1.
+start_node()
+{
+    sed -e "s|QUICDUCT|${QUICDUCT}|g" -e "s|PEERDUCT|${PEERDUCT}|g" \
+        -e "s|CLICMD|quiccla -c $CERT -k $KEY -n $1|g" \
+        "${CONFIGDIR}/proto.bprc" > "${CONFIGDIR}/proto_runtime.bprc"
+    sed -e "s|PEERDUCT|${PEERDUCT}|g" \
+        "${CONFIGDIR}/proto.ipnrc" > "${CONFIGDIR}/proto_runtime.ipnrc"
+
+    killm f >/dev/null 2>&1
+    sleep 1
+    : > ion.log
+    ionadmin "${CONFIGDIR}/proto.ionrc" >/dev/null 2>&1
+    bpadmin "${CONFIGDIR}/proto_runtime.bprc" >/dev/null 2>&1
+    _sn_i=0
+    while [ "$_sn_i" -lt 50 ]; do
+        _sn_i=$((_sn_i + 1))
+        grep -q "quiccla is running" ion.log 2>/dev/null && return 0
+        sleep 0.2
+    done
+    echo "ERROR: quiccla did not start."
+    tail -20 ion.log 2>/dev/null
+    return 1
+}
+
+# Stop the node gently, so that quiccla ends its sessions and frees what
+# it took, then make sure.
+stop_node()
+{
+    ionstop >/dev/null 2>&1
+    pkill -9 -x quiccla 2>/dev/null
+    killm f >/dev/null 2>&1
+}
+
+# Run the peer against quiccla with the options and steps given, keeping
+# what it printed in peer.out.
+peer_run()
+{
+    "$QUICPEER" -c "$CERT" -k "$KEY" "$@" > peer.out 2> peer.err
+    PEER_RC=$?
+    sed 's/^/    peer: /' peer.out peer.err
+}
+
+peer_saw() { grep -q "^$1" peer.out; }
+
+daemon_alive()
+{
+    if pgrep -x quiccla >/dev/null; then
+        pass "the daemon survived."
+    else
+        fail "the daemon is gone."
+        tail -20 ion.log
+    fi
+}
+
+# --- Phase 1: an empty transfer ---------------------------------------
+# A transfer that carries no data is no bundle.  Handed to BP it fails
+# bpContinueAcq's assertion, which by default aborts the whole daemon:
+# any host that can reach the induct could take down every session on
+# the node with one 31-octet message.  It is refused instead, and the
+# session goes on.
+echo
+echo "Phase 1: a transfer with no data is refused..."
+start_node "-t 10" || { stop_node; exit 1; }
+peer_run 127.0.0.1 "$QUIC_PORT" init wait:SESS_INIT:10 \
+    seg:SE:0:0:0 wait:XFER_REFUSE:5 \
+    seg:S:1:0:0 seg:E:1:0:0 wait:XFER_REFUSE:5 \
+    seg:SE:2:32:32 wait:XFER_ACK:5 term:0 wait:SESS_TERM:5
+
+if [ "$PEER_RC" != 0 ]; then
+    fail "the peer could not connect."
+fi
+# XFER_REFUSE reason 4 is "Not Acceptable".
+if peer_saw "RX XFER_REFUSE stream=[0-9]* txid=0 reason=4"; then
+    pass "an empty first transfer was refused as Not Acceptable."
+else
+    fail "an empty first transfer was not refused."
+fi
+if peer_saw "RX XFER_REFUSE stream=[0-9]* txid=1 reason=4"; then
+    pass "a transfer of empty segments was refused as Not Acceptable."
+else
+    fail "a transfer of empty segments was not refused."
+fi
+if peer_saw "RX XFER_ACK stream=[0-9]* txid=2 flags=SE len=32"; then
+    pass "the session took a transfer with data afterwards."
+else
+    fail "the session did not take a transfer after the refusals."
+fi
+if peer_saw "RX SESS_TERM flags=1"; then
+    pass "the session ended cleanly."
+else
+    fail "the session did not end cleanly."
+fi
+daemon_alive
+if grep -q "Assertion failed" ion.log; then
+    fail "an empty transfer reached BP."
+else
+    pass "no empty transfer reached BP."
+fi
+if grep -q "got an empty transfer" ion.log; then
+    pass "the refusals were reported in the log."
+else
+    fail "no empty transfer was reported in the log."
+fi
+stop_node
+
+# --- Phase 2: an empty transfer, unreliable service -------------------
+echo
+echo "Phase 2: an empty datagram transfer is dropped..."
+start_node "-u -t 10" || { stop_node; exit 1; }
+peer_run 127.0.0.1 "$QUIC_PORT" init wait:SESS_INIT:10 \
+    dg:SE:0:0:1:0:0 dg:SE:1:0:1:32:32 sleep:1000 term:0 wait:SESS_TERM:5
+
+if peer_saw "RX SESS_TERM flags=1"; then
+    pass "the session survived and ended cleanly."
+else
+    fail "the session did not survive an empty datagram transfer."
+fi
+daemon_alive
+if grep -q "Assertion failed" ion.log; then
+    fail "an empty datagram transfer reached BP."
+else
+    pass "no empty datagram transfer reached BP."
+fi
+if grep -q "got an empty transfer" ion.log; then
+    pass "the dropped transfer was reported in the log."
+else
+    fail "the dropped transfer was not reported in the log."
+fi
+stop_node
+
+echo
+echo "Cleaning up..."
+./cleanup
+rm -rf "$CERTDIR"
+
+if [ "$FAIL" -eq 0 ]; then
+    echo "PASS: protocol-quic"
+fi
+exit $FAIL

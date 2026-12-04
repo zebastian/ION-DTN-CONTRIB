@@ -50,6 +50,12 @@ typedef struct DgNode
 } DgNode;
 
 /*
+ * Room for the receiver's answers that QUIC has yet to acknowledge: a
+ * dozen XFER_ACKs, or two dozen XFER_REFUSEs.
+ */
+#define QUIC_REV_BUFSZ 256
+
+/*
  * One transfer in a session's transmission window, from the moment a
  * sender queues it until its outcome is reported.  ngtcp2 retransmits
  * from the frame, so the frame is held until QUIC has acknowledged all
@@ -163,20 +169,26 @@ typedef struct QuicConn
 	int	       xferLen;
 	uint64_t       xferBundleLen;
 	int	       xferActive;
+	int	       xferRefused; /* the current transfer was refused. */
+	uint64_t       xferId;	    /* the current transfer's ID. */
 
 	/*
-	 * Receiver's cumulative XFER_ACK on the data stream: at most
-	 * one in flight; a newer cumulative value supersedes a pending
-	 * one.  Reclaimed via acked_stream_data_offset.
+	 * The receiver's answers on the peer's data stream: an
+	 * XFER_REFUSE as each is decided, and the latest cumulative
+	 * XFER_ACK, a newer value superseding one not yet encoded.  They
+	 * are appended to revBuf, which ngtcp2 sends from and so must
+	 * hold them until QUIC has acknowledged them; it starts over,
+	 * empty, once all of it has been.  I/O thread only.
 	 */
 	uint8_t	      ackFlags;
 	uint16_t      ackSegId;
 	uint64_t      ackTransferId;
 	uint64_t      ackCumLen;  /* cumulative octets received. */
-	int	      ackPending; /* a value awaits sending. */
-	unsigned char ackBuf[24]; /* one XFER_ACK (20 octets). */
-	int	      ackBufLen;  /* 0 == buffer free for reuse. */
-	int	      ackBufOff;  /* octets handed to ngtcp2. */
+	int	      ackPending; /* a value awaits encoding. */
+	unsigned char revBuf[QUIC_REV_BUFSZ];
+	int	      revLen;	  /* octets in revBuf. */
+	int	      revOff;	  /* octets of them handed to ngtcp2. */
+	int64_t	      revStream;  /* the stream they go on. */
 	uint64_t      dataTxOff;  /* octets we sent on the data stream. */
 	uint64_t      dataAckOff; /* octets of those acked. */
 
@@ -191,8 +203,9 @@ typedef struct QuicConn
 	uint64_t       dgRxBundleLen;
 	unsigned char *dgRxBuf;
 	int	       dgRxCap;
-	unsigned char *dgRxSeen;    /* per-segmentId received bitmap. */
-	int	       dgRxSeenCap; /* bytes allocated for dgRxSeen. */
+	unsigned char *dgRxSeen;     /* per-segmentId received bitmap. */
+	int	       dgRxSeenCap;  /* bytes allocated for dgRxSeen. */
+	int	       dgEmptyNoted; /* an empty transfer was logged. */
 } QuicConn;
 
 /* QUICCL session states. */
@@ -766,9 +779,17 @@ static int sessRecvSig(QuicConn *qc, const uint8_t *data, size_t datalen)
 	return sessParseSig(qc);
 }
 
+static int refuseXfer(QuicConn *qc, uint8_t reason, uint64_t txid);
+
 /*
  * Append one received XFER_SEGMENT's data to the reassembly buffer,
  * delivering the whole bundle on the END segment.
+ *
+ * A transfer that declares no data is no bundle, and handed to BP it
+ * would fail bpContinueAcq's assertion, which by default aborts the
+ * daemon: any host that can reach the induct could end every session
+ * on the node.  So it is refused as "Not Acceptable" at its START, and
+ * the rest of its segments are passed over.
  */
 
 static int xferReassemble(QuicConn *qc, const QuicXferSegment *seg,
@@ -781,11 +802,38 @@ static int xferReassemble(QuicConn *qc, const QuicXferSegment *seg,
 		qc->xferLen = 0;
 		qc->xferBundleLen = seg->bundleLength;
 		qc->xferActive = 1;
+		qc->xferRefused = 0;
+		qc->xferId = seg->transferId;
+		if (seg->bundleLength == 0)
+		{
+			writeMemo("[?] quic: got an empty transfer; refusing it.");
+			qc->xferRefused = 1;
+			if (refuseXfer(qc, QMSG_REFUSE_NOT_ACCEPTABLE,
+					    seg->transferId) < 0)
+			{
+				return -1;
+			}
+		}
 	}
 
 	if (!qc->xferActive)
 	{
 		return -1; /* Segment without a START. */
+	}
+
+	if (qc->xferRefused)
+	{
+		if (seg->transferId != qc->xferId)
+		{
+			return -1; /* Another transfer before its END. */
+		}
+
+		if (seg->flags & QMSG_FLAG_END)
+		{
+			qc->xferActive = 0;
+		}
+
+		return 0;
 	}
 
 	/*
@@ -1108,6 +1156,24 @@ static int dgReassemble(QuicConn *qc, const QuicXferSegment *seg,
 		return 0; /* Drop implausible segment. */
 	}
 
+	/*
+	 * A transfer with no data is no bundle (see xferReassemble), and
+	 * the unreliable service has no XFER_REFUSE to say so with: drop
+	 * it, saying so once a session.
+	 */
+
+	if (seg->bundleLength == 0)
+	{
+		if (!qc->dgEmptyNoted)
+		{
+			writeMemo("[?] quic: got an empty transfer on the \
+unreliable service; dropping it.");
+			qc->dgEmptyNoted = 1;
+		}
+
+		return 0;
+	}
+
 	if ((seg->flags & QMSG_FLAG_START) || !qc->dgRxActive ||
 			seg->transferId != qc->dgRxId)
 	{
@@ -1274,10 +1340,9 @@ static int ackedOffsetCb(ngtcp2_conn *conn, int64_t stream_id, uint64_t offset,
 	if (stream_id != QUICCL_SIG_STREAM)
 	{
 		qc->dataAckOff += datalen;
-		if (qc->ackBufOff >= qc->ackBufLen &&
-				qc->dataAckOff >= qc->dataTxOff)
+		if (qc->revOff >= qc->revLen && qc->dataAckOff >= qc->dataTxOff)
 		{
-			qc->ackBufLen = 0; /* Buffer free. */
+			qc->revLen = qc->revOff = 0; /* Buffer free. */
 		}
 	}
 
@@ -1391,17 +1456,37 @@ static int setupTls(QuicSession *s, QuicConn *qc, int isServer)
 /* UDP / packet I/O */
 
 /*
- * If an XFER_ACK is pending and the single ACK buffer is free, encode
- * the latest cumulative acknowledgement into it.  Called by the I/O
- * thread only, so the ACK fields need no lock.
+ * Make room at the end of revBuf for len octets bound for the stream
+ * of the current inbound transfer.  The buffer's octets all go on one
+ * stream, so one bound elsewhere waits for it to empty.  Returns a
+ * pointer to the room, or NULL when there is none now.
+ */
+
+static unsigned char *revRoom(QuicConn *qc, int len)
+{
+	if (qc->ackStreamId < 0 || qc->revLen + len > QUIC_REV_BUFSZ ||
+			(qc->revLen > 0 && qc->revStream != qc->ackStreamId))
+	{
+		return NULL;
+	}
+
+	qc->revStream = qc->ackStreamId;
+	return qc->revBuf + qc->revLen;
+}
+
+/*
+ * If an XFER_ACK is pending and revBuf has room, encode the latest
+ * cumulative acknowledgement into it.  Called by the I/O thread only,
+ * so the ACK fields need no lock.
  */
 
 static void prepareAck(QuicConn *qc)
 {
-	QuicXferAck ack;
-	int	    n;
+	QuicXferAck    ack;
+	unsigned char *at;
+	int	       n;
 
-	if (!qc->ackPending || qc->ackBufLen != 0 || qc->ackStreamId < 0)
+	if (!qc->ackPending || (at = revRoom(qc, QMSG_XFER_ACK_MAX)) == NULL)
 	{
 		return;
 	}
@@ -1411,15 +1496,47 @@ static void prepareAck(QuicConn *qc)
 	ack.segmentId = qc->ackSegId;
 	ack.transferId = qc->ackTransferId;
 	ack.ackLength = qc->ackCumLen;
-	n = quicMsgEncodeXferAck(qc->ackBuf, sizeof(qc->ackBuf), &ack);
+	n = quicMsgEncodeXferAck(at, QMSG_XFER_ACK_MAX, &ack);
 	if (n < 0)
 	{
 		return;
 	}
 
-	qc->ackBufLen = n;
-	qc->ackBufOff = 0;
+	qc->revLen += n;
 	qc->ackPending = 0;
+}
+
+/*
+ * Refuse the inbound transfer txid with an XFER_REFUSE on its stream.
+ * An acknowledgment still pending is of an earlier transfer, and goes
+ * first, so that the peer never reads it as settling this one.
+ * Returns 0, or -1 when the refusal cannot be queued.
+ */
+
+static int refuseXfer(QuicConn *qc, uint8_t reason, uint64_t txid)
+{
+	QuicXferRefuse ref;
+	unsigned char *at;
+	int	       n;
+
+	prepareAck(qc);
+	if (qc->ackPending || (at = revRoom(qc, QMSG_XFER_REFUSE_MAX)) == NULL)
+	{
+		writeMemo("[?] quic: no room to refuse a transfer; ending the \
+session.");
+		return -1;
+	}
+
+	ref.reason = reason;
+	ref.transferId = txid;
+	n = quicMsgEncodeXferRefuse(at, QMSG_XFER_REFUSE_MAX, &ref);
+	if (n < 0)
+	{
+		return -1;
+	}
+
+	qc->revLen += n;
+	return 0;
 }
 
 /* Drain all packets ngtcp2 wants to send for this connection. */
@@ -1498,13 +1615,12 @@ static int writeConn(QuicConn *qc)
 		 * I/O-thread-only, so no lock needed).
 		 */
 
-		if (chan == 0 && qc->ackBufOff < qc->ackBufLen &&
-				qc->ackStreamId >= 0 && !(blocked & (1 << 3)))
+		if (chan == 0 && qc->revOff < qc->revLen && !(blocked & (1 << 3)))
 		{
-			curData = qc->ackBuf;
-			curOff = qc->ackBufOff;
-			curLen = qc->ackBufLen;
-			streamId = qc->ackStreamId;
+			curData = qc->revBuf;
+			curOff = qc->revOff;
+			curLen = qc->revLen;
+			streamId = qc->revStream;
 			chan = 3;
 		}
 
@@ -1574,7 +1690,7 @@ static int writeConn(QuicConn *qc)
 
 			if (chan == 3)
 			{
-				qc->ackBufOff += (int) pdatalen;
+				qc->revOff += (int) pdatalen;
 				qc->dataTxOff += (uint64_t) pdatalen;
 			}
 
