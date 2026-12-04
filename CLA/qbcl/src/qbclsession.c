@@ -184,6 +184,15 @@ typedef struct QbclConn
 	char  peerEid[QBCL_MAX_EID_LEN];
 
 	/*
+	 * Whether the peer's certificate verified (-E require and prefer),
+	 * and, for a session this node accepted, whether it therefore only
+	 * receives: a certificate that does not verify merely claims its
+	 * Node ID, and must not draw that node's bundles.
+	 */
+	int authenticated;
+	int inboundOnly;
+
+	/*
 	 * The bundles in flight, and the ring their octets pass through.
 	 * txProgress is when a transfer last made progress - was queued
 	 * into an idle window, given its stream, had octets acknowledged or
@@ -767,6 +776,30 @@ static void qbclHostPort(char *buf, int len, const char *host, int port)
 	}
 }
 
+/*
+ * The peer's address and port, as host:port or [host]:port, into buf;
+ * "?" if it cannot be had.
+ */
+
+static void connAddress(QbclConn *qc, char *buf, int len)
+{
+	char host[QBCL_MAX_HOST_LEN];
+	char port[8];
+	int  portNbr;
+
+	if (getnameinfo((struct sockaddr *) &qc->remote, qc->remoteLen, host,
+			    sizeof(host), port, sizeof(port),
+			    NI_NUMERICHOST | NI_NUMERICSERV) != 0 ||
+			contribParseInt(port, 0, 65535, &portNbr) < 0)
+	{
+		istrcpy(buf, "?", len);
+	}
+	else
+	{
+		qbclHostPort(buf, len, host, portNbr);
+	}
+}
+
 static int handshakeDoneCb(ngtcp2_conn *conn, void *user_data)
 {
 	QbclConn    *qc = user_data;
@@ -777,12 +810,49 @@ static int handshakeDoneCb(ngtcp2_conn *conn, void *user_data)
 
 	if (qbclTlsPeerNodeId(qc->tls, qc->peerEid, sizeof(qc->peerEid)) == 0)
 	{
+		int  verified = 0;
+		char where[QBCL_MAX_HOST_LEN + 8];
+
+		if (s->cfg.nodeIdPolicy != QBCL_NODEID_NONE)
+		{
+			verified = qbclTlsPeerVerified(qc->tls,
+					qc->clientRole ? qc->peerHost : NULL);
+		}
+
 		pthread_mutex_lock(&s->mutex);
 		qc->peerNode = qbclNodeFromEid(qc->peerEid);
+		qc->authenticated = verified;
+		qc->inboundOnly = !qc->clientRole && !verified &&
+				s->cfg.nodeIdPolicy != QBCL_NODEID_NONE;
 		pthread_mutex_unlock(&s->mutex);
-		isprintf(memoBuf, sizeof(memoBuf), "[i] qbcl: peer is '%s'.",
-				qc->peerEid);
+		isprintf(memoBuf, sizeof(memoBuf), "[i] qbcl: peer is '%s'%s.",
+				qc->peerEid,
+				verified ? ", authenticated" :
+						s->cfg.nodeIdPolicy ==
+								QBCL_NODEID_NONE ?
+					   ", as it claims (-E none)" :
+					   ", not authenticated");
 		writeMemo(memoBuf);
+		connAddress(qc, where, sizeof(where));
+		if (qc->inboundOnly)
+		{
+			isprintf(memoBuf, sizeof(memoBuf),
+					"[?] qbcl: the certificate of %s does not "
+					"verify, so its session only receives: "
+					"bundles for '%s' are not sent over it.",
+					where, qc->peerEid);
+			writeMemo(memoBuf);
+		}
+		else if (qc->clientRole && !verified &&
+				s->cfg.nodeIdPolicy == QBCL_NODEID_PREFER)
+		{
+			isprintf(memoBuf, sizeof(memoBuf),
+					"[?] qbcl: the certificate of %s does not "
+					"verify; sending to '%s' unauthenticated "
+					"(-E prefer).",
+					where, qc->peerEid);
+			writeMemo(memoBuf);
+		}
 	}
 
 	/*
@@ -817,12 +887,14 @@ static int handshakeDoneCb(ngtcp2_conn *conn, void *user_data)
 	 * the address dialled.  A peer that names another node is not that
 	 * node, whatever -n says: bundles sent over the connection would go
 	 * to the wrong node.  So the session is ended, and the dial counts
-	 * as failed.  A peer that names no node can only be trusted (-n).
+	 * as failed.  A peer that names no node can only be trusted under
+	 * -E none.
 	 */
 
 	if (qc->clientRole && qc->expectNode != 0 &&
 			qc->peerNode != qc->expectNode &&
-			(qc->peerNode != 0 || !s->cfg.noVerify))
+			(qc->peerNode != 0 ||
+					s->cfg.nodeIdPolicy != QBCL_NODEID_NONE))
 	{
 		char where[QBCL_MAX_HOST_LEN + 8];
 
@@ -1985,10 +2057,7 @@ static void logSessionEnd(QbclConn *qc)
 {
 	char  memoBuf[320];
 	char  peer[QBCL_MAX_HOST_LEN + 8];
-	char  host[QBCL_MAX_HOST_LEN];
-	char  port[8];
 	uvast cut = qc->inCancelled;
-	int   portNbr;
 	int   i;
 
 	if (qc->upSince == 0)
@@ -2004,17 +2073,7 @@ static void logSessionEnd(QbclConn *qc)
 		}
 	}
 
-	if (getnameinfo((struct sockaddr *) &qc->remote, qc->remoteLen, host,
-			    sizeof(host), port, sizeof(port),
-			    NI_NUMERICHOST | NI_NUMERICSERV) != 0 ||
-			contribParseInt(port, 0, 65535, &portNbr) < 0)
-	{
-		istrcpy(peer, "?", sizeof(peer));
-	}
-	else
-	{
-		qbclHostPort(peer, sizeof(peer), host, portNbr);
-	}
+	connAddress(qc, peer, sizeof(peer));
 
 	isprintf(memoBuf, sizeof(memoBuf),
 			"[i] qbcl: session with node " UVAST_FIELDSPEC
@@ -2437,7 +2496,8 @@ static QbclConn *claimReadyConn(QbclSession *s, uvast nodeNbr, const char *host,
 			continue;
 		}
 
-		isPeer = (nodeNbr != 0 && qc->peerNode == nodeNbr) ||
+		isPeer = (nodeNbr != 0 && qc->peerNode == nodeNbr &&
+					 !qc->inboundOnly) ||
 				(qc->clientRole && qc->peerPort == port &&
 						strcmp(qc->peerHost, host) == 0);
 		if (!isPeer)

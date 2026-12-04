@@ -70,6 +70,13 @@ void *qbclTlsNativeHandle(QbclTlsConn *conn);
  */
 int qbclTlsPeerNodeId(QbclTlsConn *conn, char *eid, size_t len);
 
+/*
+ * Whether the peer's certificate verifies against the trust anchors and,
+ * if peerHost is not NULL, names that host or address.  Returns 1 if it
+ * does, 0 if it does not or the peer sent none.
+ */
+int qbclTlsPeerVerified(QbclTlsConn *conn, const char *peerHost);
+
 #ifdef __cplusplus
 }
 #endif

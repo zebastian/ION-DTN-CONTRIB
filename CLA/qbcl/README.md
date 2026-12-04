@@ -34,6 +34,8 @@ side by side on different ports.
 | Stream credit returned as each bundle's stream ends | implemented |
 | Bidirectional streams | none opened, none admitted (`initial_max_streams_bidi` 0) |
 | Peer Node ID from the certificate's BundleEID otherName (6.1) | implemented |
+| Authenticating that Node ID (the draft leaves it to TLS) | `-E require` (the default): bundles go to a node only over a session whose certificate verifies; `prefer`: a dialled peer whose certificate does not verify is sent to all the same; `none` (`-n`): the Node ID as the certificate claims it.  A session accepted from a peer whose certificate does not verify only receives |
+| Certificate profile (RFC 9174 4.4.2) and revocation | **not checked**: no key usage or extended key usage check, no CRL |
 | Dialled peer that authenticates as another node | closed with `QBCL_NO_ERROR`, the dial counted as failed (with `-n` too) |
 | CONNECTION_CLOSE with `QBCL_NO_ERROR` / `QBCL_PROTOCOL_ERROR` | implemented |
 | Keepalive with QUIC PING (4.6) | implemented (at half the idle timeout) |
@@ -101,7 +103,10 @@ peer, nor one on an IPv6 address other than `[::]` an IPv4 peer.
 A certificate and key are required, because the node accepts connections, and
 the certificate should carry the node's own Node ID (see "Design notes" below);
 `-n` skips verification of the peer, which is what a self-signed lab set-up
-needs.
+needs, and so takes each peer's Node ID as its certificate claims it
+(`-E none`).  Without it, a peer's certificate must verify, against `-C` or
+the system's trust anchors, before bundles are sent to the node it names
+(`-E require`, the default; see "Authenticating the node" below).
 
 See `doc/qbcla.pod` (installed as `qbcla(1)`) for all options.
 
@@ -141,6 +146,34 @@ nodes.  Without `-n`, a peer whose certificate names no node is refused too.
 A peer that offers no
 certificate, or one carrying no Node ID, can still deliver bundles to this node
 but cannot be sent any over the connection it opened.
+
+**Authenticating the node.**  A certificate that names a node proves nothing
+unless it verifies: anyone can make one that claims `ipn:2.0`.  So `-E`
+sets how far the Node ID must be authenticated before bundles are sent to
+it, and the default is the strictest:
+
+- `require` (default): the peer's certificate must verify against the trust
+  anchors - `-C`, or the system's without it - and a dialled peer's must
+  also name the address dialled, or the handshake fails.
+- `prefer`: as `require`, except that a dialled peer whose certificate does
+  not verify is sent to all the same, if it names the node the plan routes
+  there; the log says so.
+- `none`, which `-n` implies: nothing is verified, and the Node ID is taken
+  as the certificate claims it.  For a closed lab network only.
+
+Under `require` and `prefer`, a session this node accepted from a peer whose
+certificate does not verify only receives: its bundles are delivered, but
+none are sent back over it, since any peer can connect, and the bundles for
+the node it claims to be go over a session dialled to that node instead.
+Such a peer's certificate is checked once the handshake is done, not in
+it, and the certificate request names no acceptable CAs, since a GnuTLS
+peer sends no certificate whose issuer that list leaves out.  The log names
+the peer and says whether it was authenticated.  `-n` goes with no other
+policy, and qbcla refuses to start on `-n -E require`.
+
+The certificate's profile is not checked beyond its Node ID and its chain:
+RFC 9174 4.4.2 also asks for key usage and extended key usage, which tcpv4cla
+checks, and revocation is not checked either.
 
 Certificates for a lab set-up can be issued with the Node ID in place:
 
@@ -369,6 +402,13 @@ Unimpaired, the same node carries 431 64 KiB bundles a second.
   the peer's Node ID read from its certificate, and a graceful
   CONNECTION_CLOSE on shutdown.  It needs `openssl` and the standard bp test
   tools on the PATH.
+- `tests/nodeid-qbcl` - two nodes, a test CA, and a rogue node 2 whose
+  self-signed certificate claims `ipn:2.0`: under `-E require` the rogue's
+  session must deliver to node 1 but carry nothing back, and node 1's own
+  dial to it must fail; with both nodes trusting the CA, node 2's session
+  must carry node 1's bundle back without a dial; under `-E prefer` node 1
+  must send to the rogue unauthenticated, and say so; `-n -E require` must
+  be refused.
 - `tests/verify-qbcl` - the same node with peer verification on (`-C`, no
   `-n`), its induct bound to 0.0.0.0 while the plan names 127.0.0.1: the
   dialled peer's certificate must be checked against 127.0.0.1, the name

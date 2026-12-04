@@ -4,7 +4,8 @@ qbcla - DTN Qubicle (QUIC) convergence layer task
 
 =head1 SYNOPSIS
 
-B<qbcla> B<-c> I<cert> B<-k> I<key> [B<-C> I<cafile>] [B<-n>] [B<-A> I<alpn>]
+B<qbcla> B<-c> I<cert> B<-k> I<key> [B<-C> I<cafile>] [B<-n>]
+[B<-E> B<require>|B<prefer>|B<none>] [B<-A> I<alpn>]
 [B<-M> I<mru>[:I<window>]] [B<-W> I<count>[:I<bytes>]] [B<-r> I<bytes>]
 [B<-w> I<bytes>] [B<-t> I<idlesec>] [B<-L> I<count>] [B<-I> I<seconds>]
 [B<-G> B<reno>|B<cubic>|B<bbr>] I<host>[:I<port>]
@@ -91,10 +92,25 @@ to this node and to verify peers this node connects to.
 
 =item B<-n>
 
-Do not verify the certificate of a peer this node connects to, and do not
-refuse one whose certificate carries no Node ID; useful with self-signed
-certificates.  A peer that names another node than the one the plan routes
-there is refused all the same.
+Verify no peer's certificate, and do not refuse a dialled peer whose
+certificate carries no Node ID; useful with self-signed certificates on a
+closed network.  Implies B<-E none>, and goes with no other policy.  A peer
+that names another node than the one the plan routes there is refused all the
+same.
+
+=item B<-E> B<require>|B<prefer>|B<none>
+
+How far a peer's Node ID, which only its certificate gives, must be
+authenticated before bundles are sent to that node.  B<require>, the default:
+the certificate must verify against the trust anchors (B<-C>, or the system's
+without it), and a dialled peer's must name the address dialled too, or the
+handshake fails.  B<prefer>: a dialled peer whose certificate does not verify
+is sent to all the same, if it names the node the plan routes there, and the
+log says so.  B<none>: nothing is verified; the Node ID is taken as the
+certificate claims it.  Under B<require> and B<prefer> a session accepted from
+a peer whose certificate does not verify only receives: no bundle is sent back
+over it.  The start-up message names the policy.  The certificate's key usage
+and revocation are not checked.
 
 =item B<-A> I<alpn>
 

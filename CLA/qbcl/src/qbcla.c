@@ -105,7 +105,9 @@ static void interruptThread(int signum)
  *   -k <keyfile>   private key (PEM)               [required]
  *   -C <cafile>    CA trust anchors (PEM)
  *   -A <alpn>      ALPN protocol id (default "qbcl")
- *   -n             do not verify the peer certificate
+ *   -n             do not verify the peer certificate (implies -E none)
+ *   -E <policy>    Node ID authentication: require (default), prefer or
+ *                  none
  *   -r <bytes>     UDP socket receive buffer (SO_RCVBUF; 0 = OS default)
  *   -w <bytes>     UDP socket send buffer (SO_SNDBUF; 0 = OS default)
  *   -t <seconds>   idle timeout (default 30)
@@ -123,6 +125,8 @@ static void interruptThread(int signum)
 int parseQbclArgs(int argc, char *argv[], QbclConfig *cfg)
 {
 	int i;
+	int policy;
+	int policySet = 0;
 
 	memset(cfg, 0, sizeof(QbclConfig));
 	cfg->port = QBCL_DEFAULT_PORT;
@@ -151,6 +155,29 @@ int parseQbclArgs(int argc, char *argv[], QbclConfig *cfg)
 		else if (strcmp(argv[i], "-A") == 0 && i + 1 < argc)
 		{
 			istrcpy(cfg->alpn, argv[++i], QBCL_MAX_ALPN_LEN);
+		}
+		else if (strcmp(argv[i], "-E") == 0 && i + 1 < argc)
+		{
+			i++;
+			for (policy = QBCL_NODEID_REQUIRE;
+					policy <= QBCL_NODEID_NONE; policy++)
+			{
+				if (strcmp(argv[i], qbclNodeIdPolicyName(policy)) ==
+						0)
+				{
+					break;
+				}
+			}
+
+			if (policy > QBCL_NODEID_NONE)
+			{
+				putErrmsg("qbcla: bad -E node ID policy.",
+						argv[i]);
+				return -1;
+			}
+
+			cfg->nodeIdPolicy = policy;
+			policySet = 1;
 		}
 		else if (strcmp(argv[i], "-n") == 0)
 		{
@@ -247,6 +274,24 @@ int parseQbclArgs(int argc, char *argv[], QbclConfig *cfg)
 			putErrmsg("qbcla: unknown argument.", argv[i]);
 			return -1;
 		}
+	}
+
+	/*
+	 * -n verifies nothing, so no Node ID can be authenticated: it
+	 * implies -E none, and goes with no other policy.
+	 */
+
+	if (cfg->noVerify)
+	{
+		if (policySet && cfg->nodeIdPolicy != QBCL_NODEID_NONE)
+		{
+			putErrmsg("qbcla: -n verifies nothing, so only -E none "
+				  "goes with it.",
+					qbclNodeIdPolicyName(cfg->nodeIdPolicy));
+			return -1;
+		}
+
+		cfg->nodeIdPolicy = QBCL_NODEID_NONE;
 	}
 
 	return 0;
@@ -936,7 +981,8 @@ int main(int argc, char *argv[])
 
 	if (ductName == NULL)
 	{
-		PUTS("Usage: qbcla -c cert -k key [-C cafile] [-n] [-A alpn] "
+		PUTS("Usage: qbcla -c cert -k key [-C cafile] [-n] "
+		     "[-E require|prefer|none] [-A alpn] "
 		     "[-t idlesec] [-M mru[:window]] [-W count[:bytes]] "
 		     "[-L count] [-I idlesec] [-G reno|cubic|bbr] "
 		     "[-r bytes] [-w bytes] <host[:port]>");
@@ -1019,8 +1065,9 @@ int main(int argc, char *argv[])
 
 		isprintf(txt, sizeof(txt),
 				"[i] qbcla is running, duct '%s', congestion "
-				"control %s.",
-				ductName, qbclCcName(cfg.ccAlgo));
+				"control %s, node IDs: %s.",
+				ductName, qbclCcName(cfg.ccAlgo),
+				qbclNodeIdPolicyName(cfg.nodeIdPolicy));
 		writeMemo(txt);
 	}
 

@@ -91,6 +91,22 @@ extern "C" {
 #define QBCL_CC_RENO	      1
 #define QBCL_CC_BBR	      2
 
+/*
+ * -E: how far a peer's Node ID, which only its certificate gives, must be
+ * authenticated before bundles are sent to it.  require, the default: the
+ * certificate must verify against the trust anchors (-C, or the system's),
+ * a dialled peer's for the address dialled too.  prefer: a dialled peer
+ * whose certificate does not verify is sent to all the same, if it names
+ * the node dialled.  none (-n): nothing is verified, and the Node ID the
+ * certificate claims is taken as it stands.  Under require and prefer a
+ * session this node accepted only receives unless its peer's certificate
+ * verified: anyone may connect, and a certificate that merely claims a
+ * node must not draw that node's bundles.
+ */
+#define QBCL_NODEID_REQUIRE   0
+#define QBCL_NODEID_PREFER    1
+#define QBCL_NODEID_NONE      2
+
 /* Qubicle application error codes, for QUIC CONNECTION_CLOSE. */
 #define QBCL_NO_ERROR	      0x00
 #define QBCL_PROTOCOL_ERROR   0x01
@@ -112,7 +128,7 @@ typedef struct
 	char	 certFile[QBCL_MAX_PATH_LEN]; /* server cert (PEM). */
 	char	 keyFile[QBCL_MAX_PATH_LEN];  /* server key (PEM). */
 	char	 caFile[QBCL_MAX_PATH_LEN];   /* trust anchors (PEM). */
-	int	 noVerify;		      /* client: skip verify. */
+	int	 noVerify;		      /* -n: verify nothing. */
 	char	 alpn[QBCL_MAX_ALPN_LEN];
 	int	 idleSec;		      /* QUIC max_idle_timeout. */
 	int	 rcvBufSize;	/* SO_RCVBUF, bytes; 0 = OS default. */
@@ -122,9 +138,28 @@ typedef struct
 	int	 txWindow;	/* -W count: bundles in flight, each way. */
 	int	 txWindowBytes; /* -W bytes: the transmit ring. */
 	int	 maxSessions;	/* -L: connections open at once. */
-	int	 sessIdleSec; /* -I: end a session idle this long; 0: never. */
-	int	 ccAlgo;      /* -G: the congestion controller, a QBCL_CC_. */
+	int	 sessIdleSec;  /* -I: end a session idle this long; 0: never. */
+	int	 ccAlgo;       /* -G: the congestion controller, a QBCL_CC_. */
+	int	 nodeIdPolicy; /* -E: a QBCL_NODEID_ value. */
 } QbclConfig;
+
+/*
+ * The name -E gives a Node ID policy, a QBCL_NODEID_ value.
+ */
+static inline const char *qbclNodeIdPolicyName(int policy)
+{
+	switch (policy)
+	{
+	case QBCL_NODEID_PREFER:
+		return "prefer";
+
+	case QBCL_NODEID_NONE:
+		return "none";
+
+	default:
+		return "require";
+	}
+}
 
 /*
  * The name -G gives a congestion controller, a QBCL_CC_ value.

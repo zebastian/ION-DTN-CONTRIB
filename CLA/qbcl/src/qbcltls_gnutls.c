@@ -60,8 +60,14 @@ QbclTlsCreds *qbclTlsCredsNew(const QbclConfig *cfg, int isServer)
 		gnutls_certificate_set_x509_trust_file(creds->cred, cfg->caFile,
 				GNUTLS_X509_FMT_PEM);
 	}
-	else if (!isServer)
+	else if (!isServer || cfg->nodeIdPolicy != QBCL_NODEID_NONE)
 	{
+		/*
+		 * Without -C the system's anchors are trusted, for a peer
+		 * that dials this node as well: under -E require and prefer
+		 * its certificate is checked against them.
+		 */
+
 		gnutls_certificate_set_x509_system_trust(creds->cred);
 	}
 
@@ -162,10 +168,22 @@ QbclTlsConn *qbclTlsConnNew(const QbclConfig *cfg, QbclTlsCreds *creds,
 
 		gnutls_certificate_server_set_request(conn->session,
 				GNUTLS_CERT_REQUEST);
-		if (!cfg->noVerify && cfg->caFile[0] != '\0')
-		{
-			gnutls_session_set_verify_cert(conn->session, NULL, 0);
-		}
+
+		/*
+		 * Name no acceptable CAs in the request: a GnuTLS peer sends
+		 * no certificate whose issuer the list leaves out, and one
+		 * that does not verify must still name its node, if only to
+		 * be logged.  The list, every anchor's name, would also
+		 * swell the handshake.
+		 *
+		 * Nor is the certificate verified in the handshake, which
+		 * one that does not verify would fail: the session it opens
+		 * may still deliver bundles.  qbclTlsPeerVerified decides,
+		 * once the handshake is done, whether bundles go back over
+		 * it.
+		 */
+
+		gnutls_certificate_send_x509_rdn_sequence(conn->session, 1);
 	}
 	else
 	{
@@ -183,7 +201,14 @@ QbclTlsConn *qbclTlsConnNew(const QbclConfig *cfg, QbclTlsCreds *creds,
 					peerHost, strlen(peerHost));
 		}
 
-		if (!cfg->noVerify)
+		/*
+		 * Under -E require a dialled peer's certificate must verify,
+		 * for the address dialled, or the handshake fails.  Under
+		 * prefer it is checked once the handshake is done, and under
+		 * none not at all.
+		 */
+
+		if (cfg->nodeIdPolicy == QBCL_NODEID_REQUIRE)
 		{
 			gnutls_session_set_verify_cert(conn->session, peerHost,
 					0);
@@ -212,6 +237,25 @@ void qbclTlsConnFree(QbclTlsConn *conn)
 void *qbclTlsNativeHandle(QbclTlsConn *conn)
 {
 	return conn->session;
+}
+
+int qbclTlsPeerVerified(QbclTlsConn *conn, const char *peerHost)
+{
+	unsigned int nCerts = 0;
+	unsigned int status = 0;
+	int	     rc;
+
+	if (gnutls_certificate_get_peers(conn->session, &nCerts) == NULL ||
+			nCerts == 0)
+	{
+		return 0;
+	}
+
+	rc = peerHost != NULL ?
+			gnutls_certificate_verify_peers3(conn->session,
+					peerHost, &status) :
+			gnutls_certificate_verify_peers2(conn->session, &status);
+	return rc == 0 && status == 0 ? 1 : 0;
 }
 
 /*
