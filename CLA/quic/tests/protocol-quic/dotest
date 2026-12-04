@@ -42,6 +42,8 @@
 #      are dropped, and the session goes on.
 #   10  the unreliable service in fixed memory: a datagram bundle past the
 #      64 KiB reassembly buffer is dropped, and the session goes on.
+#   11  start-up warnings: a heapmax below the acquisition window, and
+#      sessions -L admits past ION's working memory.
 #
 
 # Tear ION down on every exit path, a skip or a failure included.
@@ -101,12 +103,15 @@ if [ ! -f "$CERT" ] || [ ! -f "$KEY" ]; then
     exit 2
 fi
 
-# Bring the node up with quiccla started with the options $1.
+# Bring the node up with quiccla started with the options $1, and $2,
+# if given, one more bpadmin command before the start.
 start_node()
 {
     sed -e "s|QUICDUCT|${QUICDUCT}|g" -e "s|PEERDUCT|${PEERDUCT}|g" \
         -e "s|CLICMD|quiccla -c $CERT -k $KEY -n $1|g" \
-        "${CONFIGDIR}/proto.bprc" > "${CONFIGDIR}/proto_runtime.bprc"
+        "${CONFIGDIR}/proto.bprc" |
+        awk -v x="$2" '$0 == "s" && x != "" { print x } { print }' \
+        > "${CONFIGDIR}/proto_runtime.bprc"
     sed -e "s|PEERDUCT|${PEERDUCT}|g" \
         "${CONFIGDIR}/proto.ipnrc" > "${CONFIGDIR}/proto_runtime.ipnrc"
 
@@ -698,6 +703,39 @@ phase10()
     stop_node
 }
 
+# --- Phase 11: start-up warnings -----------------------------------------
+# quiccla warns at start-up when ION acquires less of a bundle into its
+# heap than the acquisition window (bpadmin's 'm heapmax'), and when the
+# sessions -L admits could take more working memory than ION has.  The
+# configuration sets 'm heapmax 262144', the window, so that the other
+# phases start without the first, and -L 8 fits the second.
+phase11()
+{
+    echo
+    echo "Phase 11: start-up warnings..."
+    start_node "-t 10 -L 100" "m heapmax 1000" || { stop_node; exit 1; }
+    if grep -q "ION acquires at most 1000 bytes into the heap" ion.log
+    then
+        pass "a heapmax below the window was warned of."
+    else
+        fail "a heapmax below the window was not warned of."
+    fi
+    if grep -q "the 100 sessions -L admits could take" ion.log; then
+        pass "sessions past the working memory were warned of."
+    else
+        fail "sessions past the working memory were not warned of."
+    fi
+    stop_node
+
+    start_node "-t 10 -L 8" || { stop_node; exit 1; }
+    if grep -q "acquires at most\|sessions -L admits" ion.log; then
+        fail "quiccla warned where there is room enough."
+    else
+        pass "no warning where there is room enough."
+    fi
+    stop_node
+}
+
 # PHASES, when set, names the phases to run, e.g. PHASES="1 3".
 want() { case " ${PHASES:-$1} " in *" $1 "*) return 0 ;; esac; return 1; }
 want 1 && phase1
@@ -710,6 +748,7 @@ want 7 && phase7
 want 8 && phase8
 want 9 && phase9
 want 10 && phase10
+want 11 && phase11
 
 echo
 echo "Cleaning up..."

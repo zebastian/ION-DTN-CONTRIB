@@ -347,7 +347,11 @@ session:
   credit, four times the `-W` octets, held only until the gap is filled.
 
 `-W 1024:8388608`, for instance, takes up to 8 MiB of working memory per
-session, so check it against `wmSize` and the number of peers.
+session, so check it against `wmSize` and the number of peers: `quiccla`
+warns at start-up when the sessions `-L` admits could take more than
+`wmSize`, and when ION acquires less of a bundle into its heap than the
+`-M` window (`m heapmax` in bpadmin), so that every larger bundle is
+spooled through a file.
 
 `-G` chooses every session's congestion control among ngtcp2's: `cubic`
 (the default), `reno` or `bbr`. With ngtcp2 0.x `bbr` is BBR v2; ngtcp2 1.0
@@ -455,7 +459,8 @@ bench/bench-quic-impaired    throughput over a delayed, lossy link, per
   `-M` Transfer MRU (refused "No Resources"), and dials a node that has no
   memory for the window (`SESS_TERM` "Resource exhaustion"). Phase 9 floods
   stream 0 with 3000 messages that each draw a `MSG_REJECT`. Phase 10
-  sends an unreliable bundle past the 64 KiB reassembly buffer.
+  sends an unreliable bundle past the 64 KiB reassembly buffer, and phase
+  11 starts `quiccla` with `m heapmax 1000` and `-L 100` to see it warn.
 - `tests/nodeid-quic` — two nodes: node 2 opens a session to node 1 and
   sends it a bundle, and node 1, whose plan for node 2 names an address
   where nothing answers, can answer only over that session. With

@@ -188,7 +188,10 @@ twice the window, the flow-control credit the peer has on a data stream.
 The window and the backlog are taken from ION working memory as the
 session is set up; a node that cannot have them turns the session down
 with a SESS_TERM "Resource exhaustion".  A transfer
-past the MRU is refused with XFER_REFUSE "No Resources".
+past the MRU is refused with XFER_REFUSE "No Resources".  B<quiccla>
+warns at start-up when ION acquires less of a bundle into its heap than
+the window (B<m heapmax> in bpadmin), and when the sessions B<-L> admits
+could take more ION working memory than B<wmSize>.
 
 =item B<-G> B<reno>|B<cubic>|B<bbr>
 

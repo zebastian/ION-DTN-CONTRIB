@@ -4855,6 +4855,14 @@ int quicEngineSendTo(QuicSession *s, uvast nodeNbr, const char *host, int port,
 	return rc;
 }
 
+uvast quicSessionFootprint(const QuicClaConfig *cfg)
+{
+	return (uvast) sizeof(QuicConn) +
+			(uvast) cfg->txWindow * sizeof(QuicTxSlot) +
+			(uvast) cfg->txWindowBytes + 3 * (uvast) cfg->acqWindow +
+			QUIC_DG_RX_MAX + QUIC_DG_SEEN;
+}
+
 void quicEngineReleaseSenders(QuicSession *s)
 {
 	if (s == NULL)

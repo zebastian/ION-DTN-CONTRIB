@@ -101,6 +101,14 @@ int quicEngineSendTo(QuicSession *s, uvast nodeNbr, const char *host, int port,
 void quicEngineReleaseSenders(QuicSession *s);
 
 /*
+ * The ION working memory one session of the engine takes at most, with
+ * the configuration given: its connection, transfer slots, transmission
+ * ring, acquisition window and backlog, and datagram reassembly buffer;
+ * the reception contexts are the caller's.
+ */
+uvast quicSessionFootprint(const QuicClaConfig *cfg);
+
+/*
  * Stop the engine: cleanly terminate every session and join the I/O
  * thread.
  */

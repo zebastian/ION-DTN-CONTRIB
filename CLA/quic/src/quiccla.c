@@ -181,6 +181,68 @@ static void rxClose(void *c)
 }
 
 /*
+ * Warn when ION acquires less of a bundle into its heap than the
+ * acquisition window hands it at a time: every larger bundle is then
+ * spooled through a file on reception.
+ */
+
+static void checkAcqHeapMax(int acqWindow)
+{
+	Sdr	     sdr = getIonsdr();
+	unsigned int maxAcqInHeap;
+	char	     txt[512];
+	OBJ_POINTER(BpDB, bpdb);
+
+	CHKVOID(sdr_begin_xn(sdr));
+	GET_OBJ_POINTER(sdr, BpDB, bpdb, getBpDbObject());
+	maxAcqInHeap = bpdb->maxAcqInHeap;
+	sdr_exit_xn(sdr);
+	if (maxAcqInHeap >= (unsigned int) acqWindow)
+	{
+		return;
+	}
+
+	isprintf(txt, sizeof(txt),
+			"[?] quiccla: ION acquires at most %u bytes into the"
+			" heap, below this induct's acquisition window of %d;"
+			" every larger bundle is spooled through a file on"
+			" reception.  Consider 'm heapmax %d' in bpadmin.",
+			maxAcqInHeap, acqWindow, acqWindow);
+	writeMemo(txt);
+}
+
+/*
+ * Warn when the sessions -L admits could take more ION working memory
+ * than there is: each takes its windows as it is set up.
+ */
+
+static void checkWorkingMemory(const QuicClaConfig *cfg)
+{
+	PsmUsageSummary usage;
+	uvast		perSession = quicSessionFootprint(cfg) +
+			2 * (uvast) (sizeof(RxContext) + sizeof(AcqWorkArea));
+	uvast total = perSession * (uvast) cfg->maxSessions;
+	char  txt[512];
+
+	psm_usage(getIonwm(), &usage);
+	if (total <= (uvast) usage.partitionSize)
+	{
+		return;
+	}
+
+	isprintf(txt, sizeof(txt),
+			"[?] quiccla: a session takes " UVAST_FIELDSPEC
+			" bytes of ION working memory, so the %d sessions -L"
+			" admits could take " UVAST_FIELDSPEC
+			", more than the " UVAST_FIELDSPEC
+			" there is.  Lower -L, the -W octets or the -M"
+			" window, or raise wmSize.",
+			perSession, cfg->maxSessions, total,
+			(uvast) usage.partitionSize);
+	writeMemo(txt);
+}
+
+/*
  * Fill in the Transfer MRU the operator left to us - what ION will
  * accept, the node's reception ZCO budget, as tcpv4cla does - and say
  * what it and the window came to: an operator reading the log should
@@ -790,6 +852,8 @@ int main(int argc, char *argv[])
 	}
 
 	resolveTransferMru(&cfg);
+	checkAcqHeapMax(cfg.acqWindow);
+	checkWorkingMemory(&cfg);
 	rxOps.open = rxOpen;
 	rxOps.append = rxAppend;
 	rxOps.end = rxEnd;
