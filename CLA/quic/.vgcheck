@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 Sebastian Jennen
+#
+# misc/valgrind/vgcheck settings for quic.
+#
+# Races in quiccla are checked with ThreadSanitizer only.  The engine's
+# running flag is a relaxed atomic (QUIC_GET and QUIC_SET in
+# src/quicsession.c).  Helgrind and DRD cannot tell an atomic access from a
+# plain one and report it as a race; TSan, which is built into the code, can.
+skip helgrind drd
