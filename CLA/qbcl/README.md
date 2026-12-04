@@ -190,4 +190,6 @@ Qubicle is rate, not delivery.
   dialled, and the bundle must arrive.
 - `tests/dial-qbcl` - node 1 routes node 2 to an address where nothing
   answers: a dial there must wait out the idle timeout by the clock while
-  bulk traffic to node 1 keeps the I/O thread busy.
+  bulk traffic to node 1 keeps the I/O thread busy, and stopping `qbcla`
+  in the middle of a dial must end it within 4 s (`bpStop` kills a
+  convergence layer that has not ended 5 s after it was asked to).

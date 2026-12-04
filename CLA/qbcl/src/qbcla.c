@@ -565,6 +565,13 @@ int main(int argc, char *argv[])
 
 	pthread_mutex_unlock(&NeighborsMutex);
 
+	/*
+	 * A sender may be waiting for the handshake with a peer that does
+	 * not answer, or for a connection that is coming up; bpStop kills
+	 * a convergence layer that has not ended 5 s after it was asked to.
+	 */
+
+	qbclEngineReleaseSenders(Engine);
 	for (nb = Neighbors; nb != NULL; nb = nb->next)
 	{
 		if (nb->hasSender)

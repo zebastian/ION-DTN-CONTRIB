@@ -7,9 +7,13 @@
 # Node 1 sends to itself over its own induct, and to node 2, whose plan
 # names an address where nothing answers, with an idle timeout of IDLE
 # seconds.  So every dial to node 2 waits for a handshake that never
-# completes, and that wait must last the idle timeout by the clock,
-# even while bulk traffic to node 1 keeps the I/O thread busy and wakes
-# the waiting sender many times a second.
+# completes, and:
+#
+#   1. that wait must last the idle timeout by the clock, even while
+#      bulk traffic to node 1 keeps the I/O thread busy and wakes the
+#      waiting sender many times a second;
+#   2. stopping qbcla must cut the wait short: ION kills a convergence
+#      layer that has not ended 5 s after it was asked to.
 #
 # Requires openssl plus the standard bp test tools.
 #
@@ -32,7 +36,7 @@ echo
 pwd | sed "s/\/.*\///" | xargs echo "NAME: "
 echo
 echo "PURPOSE: Testing the Qubicle CLA's wait for a dialled peer that"
-echo "         does not answer: it is kept by the clock."
+echo "         does not answer: by the clock, and cut short by a stop."
 echo
 echo "########################################"
 
@@ -114,7 +118,7 @@ bpsource ipn:2.1 "dial 1" >/dev/null 2>&1
 # The load starts once the dial is under way, so that the bundle for
 # node 2 is not queued behind it.
 sleep 1
-bpdriver 200000 ipn:1.1 ipn:1.2 -2000 >/dev/null 2>&1 &
+bpdriver 30000 ipn:1.1 ipn:1.2 -1000 >/dev/null 2>&1 &
 DP=$!
 waited=$(await_memo "$GAVEUP" $((before + 1)) $((IDLE + 10)))
 waited=${waited:+$((waited + 1))}
@@ -128,7 +132,32 @@ else
     fail "the dial had not given up after $((IDLE + 10)) s."
     grep -E "qbcl|handshake" ion.log | tail -8 | sed 's/^/      | /'
 fi
-sleep 3
+
+# bpcounter keeps taking the bundles still queued for node 1 until the
+# end, so that they never fill the node's reception space.
+sleep 5
+
+# --- 2: a stop cuts a dial short ---------------------------------------
+echo "2: stopping qbcla while it dials node 2..."
+sleep 2
+bpsource ipn:2.1 "dial 2" >/dev/null 2>&1
+sleep 2
+pkill -TERM -f "qbcla" 2>/dev/null
+start=$(date +%s)
+while pgrep -f "qbcla" >/dev/null && [ "$(($(date +%s) - start))" -lt 20 ]
+do
+    sleep 0.2
+done
+took=$(($(date +%s) - start))
+if pgrep -f "qbcla" >/dev/null; then
+    fail "qbcla had not ended 20 s after it was asked to."
+elif [ "$took" -le 4 ]; then
+    pass "qbcla ended ${took} s after it was asked to."
+else
+    fail "qbcla took ${took} s to end; ION would have killed it after 5."
+    grep -E "qbcl|handshake" ion.log | tail -8 | sed 's/^/      | /'
+fi
+
 kill $CP 2>/dev/null
 wait $CP 2>/dev/null
 

@@ -54,6 +54,13 @@ int qbclEngineSendTo(QbclSession *s, uvast nodeNbr, const char *host, int port,
  */
 void qbclEngineStop(QbclSession *s);
 
+/*
+ * Release the senders, so that they can be stopped: from now on
+ * qbclEngineSendTo dials no node and fails at once, including in a wait
+ * for a handshake or for a connection that is coming up.
+ */
+void qbclEngineReleaseSenders(QbclSession *s);
+
 #ifdef __cplusplus
 }
 #endif

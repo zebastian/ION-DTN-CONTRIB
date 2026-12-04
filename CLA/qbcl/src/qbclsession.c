@@ -132,6 +132,7 @@ struct QbclSession
 	pthread_mutex_t mutex;
 	pthread_cond_t	cond;
 	int		running;
+	int		releasing; /* Senders must give up. */
 	int		wakePipe[2];
 
 	QbclConn    *conns;
@@ -183,6 +184,16 @@ static void failConn(QbclConn *qc)
 	pthread_mutex_lock(&qc->owner->mutex);
 	qc->failed = 1;
 	pthread_mutex_unlock(&qc->owner->mutex);
+}
+
+static int sendersReleased(QbclSession *s)
+{
+	int releasing;
+
+	pthread_mutex_lock(&s->mutex);
+	releasing = s->releasing;
+	pthread_mutex_unlock(&s->mutex);
+	return releasing;
 }
 
 static int engineRunning(QbclSession *s)
@@ -1055,6 +1066,7 @@ static int qbclEngineConnect(QbclSession *s, uvast nodeNbr, const char *host,
 	ngtcp2_callbacks	callbacks;
 	ngtcp2_path_storage	ps;
 	ngtcp2_tstamp		until;
+	int			releasing;
 	int			ready;
 
 	qc = MTAKE(sizeof(QbclConn));
@@ -1149,7 +1161,8 @@ static int qbclEngineConnect(QbclSession *s, uvast nodeNbr, const char *host,
 
 	until = qbclNow() + (ngtcp2_tstamp) s->cfg.idleSec * NGTCP2_SECONDS;
 	pthread_mutex_lock(&s->mutex);
-	while (!qc->failed && !qc->handshakeDone && qbclNow() < until)
+	while (!qc->failed && !qc->handshakeDone && !s->releasing &&
+			qbclNow() < until)
 	{
 		struct timespec tw;
 
@@ -1165,6 +1178,7 @@ static int qbclEngineConnect(QbclSession *s, uvast nodeNbr, const char *host,
 	}
 
 	ready = (qc->handshakeDone && !qc->failed);
+	releasing = s->releasing;
 	if (!ready)
 	{
 		/*
@@ -1181,7 +1195,12 @@ static int qbclEngineConnect(QbclSession *s, uvast nodeNbr, const char *host,
 
 	if (!ready)
 	{
-		putErrmsg("qbcla: QUIC handshake did not complete.", host);
+		if (!releasing)
+		{
+			putErrmsg("qbcla: QUIC handshake did not complete.",
+					host);
+		}
+
 		wakeIo(s); /* Let the I/O thread reap the failed conn. */
 		return -1;
 	}
@@ -1517,7 +1536,7 @@ int qbclEngineSendTo(QbclSession *s, uvast nodeNbr, const char *host, int port,
 			 * briefly and retry.
 			 */
 
-			if (waited >= 50)
+			if (waited >= 50 || sendersReleased(s))
 			{
 				return -1;
 			}
@@ -1529,7 +1548,8 @@ int qbclEngineSendTo(QbclSession *s, uvast nodeNbr, const char *host, int port,
 
 		/* No session to this peer: open one (once). */
 
-		if (dialed || qbclEngineConnect(s, nodeNbr, host, port) < 0)
+		if (dialed || sendersReleased(s) ||
+				qbclEngineConnect(s, nodeNbr, host, port) < 0)
 		{
 			return -1;
 		}
@@ -1543,6 +1563,19 @@ int qbclEngineSendTo(QbclSession *s, uvast nodeNbr, const char *host, int port,
 	qc->sendBusy = 0;
 	pthread_mutex_unlock(&s->mutex);
 	return rc;
+}
+
+void qbclEngineReleaseSenders(QbclSession *s)
+{
+	if (s == NULL)
+	{
+		return;
+	}
+
+	pthread_mutex_lock(&s->mutex);
+	s->releasing = 1;
+	pthread_cond_broadcast(&s->cond);
+	pthread_mutex_unlock(&s->mutex);
 }
 
 void qbclEngineStop(QbclSession *s)
