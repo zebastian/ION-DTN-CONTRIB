@@ -4,7 +4,7 @@ a scheme ipn 'ipnfw' 'ipnadminep'
 a endpoint ipn:1.1 q
 a endpoint ipn:1.2 q
 a protocol qbcl 1400 100
-a induct  qbcl QBCLDUCT 'qbcla -c CERT -k KEY -n'
+a induct  qbcl QBCLDUCT 'qbcla -c CERT -k KEY -n -G bbr'
 a outduct qbcl QBCLDUCT ''
 r 'ipnadmin config/loopback_runtime.ipnrc'
 s

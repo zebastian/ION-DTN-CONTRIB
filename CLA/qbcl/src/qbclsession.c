@@ -1053,6 +1053,31 @@ static void defaultTransportParams(const QbclConfig *cfg,
 }
 
 /*
+ * The congestion controller -G chose.  ngtcp2 before 1.0 had BBR v1
+ * and v2 side by side, as BBR and BBR2; 1.0 dropped v1 and kept the v2
+ * line, under the name BBR, so -G bbr takes v2 either way.
+ */
+
+static ngtcp2_cc_algo ccAlgo(const QbclConfig *cfg)
+{
+	switch (cfg->ccAlgo)
+	{
+	case QBCL_CC_RENO:
+		return NGTCP2_CC_ALGO_RENO;
+
+	case QBCL_CC_BBR:
+#if NGTCP2_VERSION_NUM < 0x010000
+		return NGTCP2_CC_ALGO_BBR2;
+#else
+		return NGTCP2_CC_ALGO_BBR;
+#endif
+
+	default:
+		return NGTCP2_CC_ALGO_CUBIC;
+	}
+}
+
+/*
  * Wire the ngtcp2 conn-ref (used by the crypto layer to recover the
  * ngtcp2_conn) and create the backend TLS session.
  */
@@ -1106,9 +1131,12 @@ static QbclTxSlot *txNextData(QbclConn *qc, QbclTxSlot *cur)
 }
 
 /*
- * Drain all packets ngtcp2 wants to send for this connection, offering it
- * the octets of the bundles in flight, oldest first, until each bundle
- * plus FIN has been serialized.  Runs on the I/O thread.
+ * Write the packets ngtcp2 has for this connection, offering it the
+ * octets of the bundles in flight, oldest first, until each bundle plus
+ * FIN has been serialized - but at most one send quantum per pass, and
+ * then let ngtcp2 set when the next packet may go, so that packets leave
+ * at the congestion controller's rate rather than a window's worth in
+ * one burst.  Runs on the I/O thread.
  */
 
 static int writeConn(QbclConn *qc)
@@ -1119,6 +1147,10 @@ static int writeConn(QbclConn *qc)
 	ngtcp2_pkt_info	    pi;
 	QbclTxSlot	   *cur = NULL;
 	int		    i;
+	int		    rc = 0;
+	size_t		    quantum = ngtcp2_conn_get_send_quantum(qc->conn);
+	size_t		    sent = 0;
+	ngtcp2_tstamp	    ts = qbclNow();
 
 	qbclTxBatchInit(&batch, s->fd, &s->useGso,
 			(struct sockaddr *) &qc->remote, qc->remoteLen);
@@ -1131,16 +1163,14 @@ static int writeConn(QbclConn *qc)
 	pthread_mutex_unlock(&s->mutex);
 	for (;;)
 	{
-		ngtcp2_vec    datav;
-		ngtcp2_vec   *pv = NULL;
-		size_t	      pvcnt = 0;
-		int64_t	      streamId = -1;
-		uint32_t      flags = NGTCP2_WRITE_STREAM_FLAG_NONE;
-		ngtcp2_ssize  pdatalen = -1;
-		ngtcp2_ssize  nwrite;
-		ngtcp2_tstamp ts = qbclNow();
-		size_t	      cap = (size_t) s->cfg.txWindowBytes;
-		int	      rc;
+		ngtcp2_vec   datav;
+		ngtcp2_vec  *pv = NULL;
+		size_t	     pvcnt = 0;
+		int64_t	     streamId = -1;
+		uint32_t     flags = NGTCP2_WRITE_STREAM_FLAG_NONE;
+		ngtcp2_ssize pdatalen = -1;
+		ngtcp2_ssize nwrite;
+		size_t	     cap = (size_t) s->cfg.txWindowBytes;
 
 		ngtcp2_path_storage_init(&ps, (struct sockaddr *) &qc->local,
 				qc->localLen, (struct sockaddr *) &qc->remote,
@@ -1193,12 +1223,7 @@ static int writeConn(QbclConn *qc)
 		rc = qbclTxBatchReserve(&batch);
 		if (rc != 0)
 		{
-			if (rc < 0)
-			{
-				failConn(qc);
-			}
-
-			return rc < 0 ? -1 : 0;
+			break;
 		}
 
 		nwrite = ngtcp2_conn_writev_stream(qc->conn, &ps.path, &pi,
@@ -1252,27 +1277,40 @@ static int writeConn(QbclConn *qc)
 
 		if (nwrite == 0)
 		{
-			/* Nothing more to send: flush the batch. */
+			/*
+			 * Nothing more to send, or not yet (pacing): flush
+			 * the batch.
+			 */
 
 			rc = qbclTxBatchFlush(&batch);
-			if (rc < 0)
-			{
-				failConn(qc);
-			}
-
-			return rc < 0 ? -1 : 0;
+			break;
 		}
 
 		rc = qbclTxBatchCommit(&batch, (size_t) nwrite);
 		if (rc != 0)
 		{
-			if (rc < 0)
-			{
-				failConn(qc);
-			}
-
-			return rc < 0 ? -1 : 0;
+			break;
 		}
+
+		sent += (size_t) nwrite;
+		if (sent >= quantum)
+		{
+			rc = qbclTxBatchFlush(&batch);
+			break;
+		}
+	}
+
+	/*
+	 * Pace what follows: from what this pass sent, ngtcp2 sets when the
+	 * next packet may go, and until then writes no more than ACKs.  Its
+	 * expiry includes that instant, so the I/O loop wakes for it.
+	 */
+
+	ngtcp2_conn_update_pkt_tx_time(qc->conn, ts);
+	if (rc < 0)
+	{
+		failConn(qc);
+		return -1;
 	}
 
 	return 0;
@@ -1791,6 +1829,7 @@ static int qbclEngineConnect(QbclSession *s, uvast nodeNbr, const char *host,
 
 	ngtcp2_settings_default(&settings);
 	settings.initial_ts = qbclNow();
+	settings.cc_algo = ccAlgo(&s->cfg);
 	defaultTransportParams(&s->cfg, &params);
 	setCallbacks(&callbacks, 0);
 	ngtcp2_path_storage_init(&ps, (struct sockaddr *) &qc->local,
@@ -2933,6 +2972,7 @@ static QbclConn *acceptConn(QbclSession *s, const uint8_t *pkt, size_t pktlen,
 
 	ngtcp2_settings_default(&settings);
 	settings.initial_ts = qbclNow();
+	settings.cc_algo = ccAlgo(&s->cfg);
 	defaultTransportParams(&s->cfg, &params);
 	params.original_dcid = hd.dcid;
 	setCallbacks(&callbacks, 1);

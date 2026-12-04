@@ -115,6 +115,7 @@ static void interruptThread(int signum)
  *   -L <count>     connections open at once (default 64)
  *   -I <seconds>   end a session that carries no bundle for this long
  *                  (default 0: never)
+ *   -G <cc>        congestion control: reno, cubic (default) or bbr
  *
  * Scans the options in argv[1..argc-2]; ION appends the duct name as the
  * final argument (the host), which the caller consumes.
@@ -130,6 +131,7 @@ int parseQbclArgs(int argc, char *argv[], QbclConfig *cfg)
 	cfg->txWindow = QBCL_TX_WINDOW;
 	cfg->txWindowBytes = QBCL_TX_WINDOW_BYTES;
 	cfg->maxSessions = QBCL_MAX_SESSIONS;
+	cfg->ccAlgo = QBCL_CC_CUBIC;
 	istrcpy(cfg->alpn, QBCL_ALPN, QBCL_MAX_ALPN_LEN);
 
 	for (i = 1; i < argc - 1; i++)
@@ -208,6 +210,28 @@ int parseQbclArgs(int argc, char *argv[], QbclConfig *cfg)
 				putErrmsg("qbcla: bad -I seconds.", argv[i]);
 				return -1;
 			}
+		}
+		else if (strcmp(argv[i], "-G") == 0 && i + 1 < argc)
+		{
+			int cc;
+
+			i++;
+			for (cc = QBCL_CC_CUBIC; cc <= QBCL_CC_BBR; cc++)
+			{
+				if (strcmp(argv[i], qbclCcName(cc)) == 0)
+				{
+					break;
+				}
+			}
+
+			if (cc > QBCL_CC_BBR)
+			{
+				putErrmsg("qbcla: bad -G congestion control.",
+						argv[i]);
+				return -1;
+			}
+
+			cfg->ccAlgo = cc;
 		}
 		else if (strcmp(argv[i], "-t") == 0 && i + 1 < argc)
 		{
@@ -914,8 +938,11 @@ int main(int argc, char *argv[])
 	{
 		PUTS("Usage: qbcla -c cert -k key [-C cafile] [-n] [-A alpn] "
 		     "[-t idlesec] [-M mru[:window]] [-W count[:bytes]] "
-		     "[-L count] [-I idlesec] [-r bytes] [-w bytes] "
-		     "<host[:port]>");
+		     "[-L count] [-I idlesec] [-G reno|cubic|bbr] "
+		     "[-r bytes] [-w bytes] <host[:port]>");
+		PUTS("  -G chooses the congestion control (default cubic); "
+		     "on a link whose losses are noise rather than "
+		     "congestion, bbr keeps far more of its rate.");
 		return 0;
 	}
 
@@ -990,8 +1017,10 @@ int main(int argc, char *argv[])
 	{
 		char txt[1024];
 
-		isprintf(txt, sizeof(txt), "[i] qbcla is running, duct '%s'.",
-				ductName);
+		isprintf(txt, sizeof(txt),
+				"[i] qbcla is running, duct '%s', congestion "
+				"control %s.",
+				ductName, qbclCcName(cfg.ccAlgo));
 		writeMemo(txt);
 	}
 

@@ -7,7 +7,7 @@ qbcla - DTN Qubicle (QUIC) convergence layer task
 B<qbcla> B<-c> I<cert> B<-k> I<key> [B<-C> I<cafile>] [B<-n>] [B<-A> I<alpn>]
 [B<-M> I<mru>[:I<window>]] [B<-W> I<count>[:I<bytes>]] [B<-r> I<bytes>]
 [B<-w> I<bytes>] [B<-t> I<idlesec>] [B<-L> I<count>] [B<-I> I<seconds>]
-I<host>[:I<port>]
+[B<-G> B<reno>|B<cubic>|B<bbr>] I<host>[:I<port>]
 
 =head1 DESCRIPTION
 
@@ -161,6 +161,16 @@ state kept, by QUIC's CONNECTION_REFUSED.  At most 4 handshakes from one
 address may be under way at once; a fifth is refused the same way.  A session
 this node dialled that ends before it has carried a bundle counts as a
 failed dial, so a busy peer is dialled again only after the backoff.
+
+=item B<-G> B<reno>|B<cubic>|B<bbr>
+
+The congestion controller of every session, dialled or accepted: ngtcp2's
+CUBIC, the default, Reno, or BBR (v2; ngtcp2 before 1.0 calls it BBR2).
+CUBIC and Reno read every lost packet as congestion; BBR paces at the
+bandwidth it measures, and so keeps far more of a link whose losses are noise
+rather than congestion.  It governs what this node sends, so a link that needs
+it both ways needs it at both ends.  Packets are paced at the controller's rate
+whichever is chosen.  The start-up message names it.
 
 =item B<-I> I<seconds>
 

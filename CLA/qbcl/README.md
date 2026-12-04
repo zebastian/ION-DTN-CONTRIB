@@ -247,6 +247,35 @@ the same way, lest one address hold every slot.  Refusals before the
 handshake are logged at most once a second, since a peer repeats its Initial
 while it waits.
 
+**Congestion control and pacing.**  `-G` chooses every session's congestion
+controller among ngtcp2's: `cubic` (the default), `reno` or `bbr`.  CUBIC
+and Reno read every lost packet as congestion, so the random loss of a radio
+link holds them far below its rate; BBR paces at the bandwidth it measures.
+With ngtcp2 0.12 `bbr` is BBR v2; 1.0 dropped v1 and kept the v2 line under
+the name BBR, so `-G bbr` takes v2 either way.  The controller governs what
+a node sends, so a link that needs `bbr` both ways needs it at both ends.
+Whatever the controller, packets are paced: each pass of the I/O loop
+writes at most ngtcp2's send quantum for a connection and then lets ngtcp2
+set when the next packet may leave, so a window's worth does not go out in
+one burst.  Stream credit stays one acquisition window, the buffer that
+receives it (see Bundle size), so pacing does not raise what a peer may
+send ahead.
+
+One node sending 600 64 KiB bundles to itself with `-W 64:4194304`, over
+netem on the loopback of a private network namespace, 25 ms each way and 1%
+of packets lost:
+
+| controller | Mbit/s |
+|------------|--------|
+| `cubic`, before pacing | 14 |
+| `cubic` | 13 |
+| `reno` | 11 |
+| `bbr` | 179 |
+
+Unimpaired, pacing costs nothing measurable (272 Mbit/s before, 278 after).
+With the default `-W 16:262144` the ring, not the controller, bounds a 50 ms
+round trip, at about 18 Mbit/s whichever is chosen.
+
 **Bundle size.**  No bundle is held whole.  A sender reads a bundle out of
 its ZCO into the connection's transmit ring as the peer acknowledges what the
 ring held - QUIC may retransmit any octet not yet acknowledged, from the
@@ -329,7 +358,8 @@ Unimpaired, the same node carries 431 64 KiB bundles a second.
   corpus. Whatever the DER unwrapper accepts must lie inside the input, and
   an accepted duct name must leave a host that fits and a port in range. A
   failing input is left in `fuzz-artifacts/` and fails the target.
-- `tests/loopback-qbcl` - a single ION node that sends to itself over QUIC:
+- `tests/loopback-qbcl` - under `-G bbr`, which the start-up message must
+  name, a single ION node that sends to itself over QUIC:
   a one-packet bundle, a 200 KB bundle spanning many packets on one stream,
   a 3 MB bundle sent and acquired a window at a time,
   50 bundles (50 streams, so stream credit must be returned as they close),

@@ -81,6 +81,16 @@ extern "C" {
 /* -I: the reason phrase of the close that ends an idle session. */
 #define QBCL_IDLE_REASON      "idle"
 
+/*
+ * -G: the congestion controllers to choose among, ngtcp2's.  CUBIC, the
+ * default, and Reno read every lost packet as congestion; BBR paces at
+ * the bandwidth it measures, so it keeps far more of a link whose losses
+ * are noise rather than congestion.
+ */
+#define QBCL_CC_CUBIC	      0
+#define QBCL_CC_RENO	      1
+#define QBCL_CC_BBR	      2
+
 /* Qubicle application error codes, for QUIC CONNECTION_CLOSE. */
 #define QBCL_NO_ERROR	      0x00
 #define QBCL_PROTOCOL_ERROR   0x01
@@ -113,7 +123,26 @@ typedef struct
 	int	 txWindowBytes; /* -W bytes: the transmit ring. */
 	int	 maxSessions;	/* -L: connections open at once. */
 	int	 sessIdleSec; /* -I: end a session idle this long; 0: never. */
+	int	 ccAlgo;      /* -G: the congestion controller, a QBCL_CC_. */
 } QbclConfig;
+
+/*
+ * The name -G gives a congestion controller, a QBCL_CC_ value.
+ */
+static inline const char *qbclCcName(int ccAlgo)
+{
+	switch (ccAlgo)
+	{
+	case QBCL_CC_RENO:
+		return "reno";
+
+	case QBCL_CC_BBR:
+		return "bbr";
+
+	default:
+		return "cubic";
+	}
+}
 
 /*
  * Parse the options in argv[1..argc-2]; ION appends the duct name as the final
