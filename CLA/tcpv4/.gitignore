@@ -23,6 +23,9 @@ tests/*/recv_payload_*
 tests/*/ping.out
 tests/*/driver.out
 tests/*/hostrun
+tests/*/tcpv4.pcap
+tests/*/capture.err
+tests/*/tshark.err
 # multi-node tests: each node's generated config and log, and ION's node list
 tests/*/node[0-9]/
 tests/*/ion_nodes

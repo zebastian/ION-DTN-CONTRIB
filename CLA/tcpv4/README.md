@@ -466,6 +466,8 @@ tests/loopback-tcpv4-notls/ single-node plaintext loopback (.optional)
 tests/nodeid-tcpv4/         NODE-ID authentication policy (.optional)
 tests/wrongnode-tcpv4/      three nodes: a plan whose address reaches
                             another node (.optional)
+tests/dissect-tcpv4/        Wireshark's tcpcl dissector reads a captured
+                            session (.optional)
 tests/certprofile-tcpv4/    certificate profile / key usage (.optional)
 tests/revocation-tcpv4/     path validation against a CRL (.optional)
 tests/protocol-tcpv4/       error paths, against a synthetic peer (.optional)
@@ -678,6 +680,19 @@ limit while BP was congested.
   all the same. Before, the session with node 3 was kept, and it stood for
   node 2 when node 1 looked for a session to dial, so nothing reached node 2
   even after the plan was corrected.
+- `tests/dissect-tcpv4` — two nodes run a plaintext session (`-T none`) and
+  Wireshark's own TCPCL dissector, an RFC 9174 implementation written apart
+  from this one, must decode its capture: both contact headers (version 4,
+  `CAN_TLS` clear), both `SESS_INIT`s with the nodes' IDs and the `-S` Segment
+  MRU, a bundle as `XFER_SEGMENT`s no longer than that, `START` and the
+  Transfer Length item on the first and `END` on the last, an `XFER_ACK` the
+  dissector relates to each segment, the last for the whole bundle, and node
+  2's idle-timer `SESS_TERM` answered by node 1's `REPLY`, with no frame
+  malformed or marked as an error. It captures with `dumpcap` where the user
+  may (the `wireshark` group, or the private namespaces this repository runs
+  tests in) and with `tcpdump` otherwise, and SKIPs without `tshark` or
+  either. No sample capture is shipped to fall back on: dissecting one would
+  test Wireshark, not the `tcpv4cla` being built.
 - `tests/interop-dtn7-rs` — live cross-project interop against a
   [dtn7-rs](https://github.com/dtn7/dtn7-rs) node, a TCPCLv4 written
   independently, in Rust. It has two phases, each over a single session, to
@@ -975,6 +990,15 @@ export SSLKEYLOGFILE=/tmp/tcpv4.keys
 dumpcap -i lo -f 'tcp port 4556' -w /tmp/tcpv4.pcap
 tshark -o tls.keylog_file:/tmp/tcpv4.keys -r /tmp/tcpv4.pcap
 ```
+
+Have tshark read a capture in two passes (`-2`). In one, the dissector's
+sequence analysis marks every segment of a frame that carries several as
+unacknowledged, and all but the last as missing `END`, since the
+acknowledgments come in later frames. In two, tshark 4.2 dissects only the
+first of those segments unless transfer reassembly is off
+(`-o tcpcl.desegment_transfer:FALSE`). `tests/dissect-tcpv4` (see "Testing")
+reads its capture that way and checks every message a plaintext session
+carries.
 
 ## Diagnostics
 
