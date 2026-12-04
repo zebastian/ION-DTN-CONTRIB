@@ -57,6 +57,32 @@ static void test_node_from_eid(void)
 	assert(qbclNodeFromEid(NULL) == 0);
 }
 
+static void test_parse_mru(void)
+{
+	uint64_t mru = 7;
+	int	 window = 9;
+
+	assert(qbclParseMru("1000000", &mru, &window) == 0);
+	assert(mru == 1000000 && window == 9);
+	assert(qbclParseMru("0:1024", &mru, &window) == 0);
+	assert(mru == UINT64_MAX && window == 1024);
+	assert(qbclParseMru("5:2147483647", &mru, &window) == 0);
+	assert(mru == 5 && window == 2147483647);
+
+	mru = 7;
+	window = 9;
+	assert(qbclParseMru("5:1023", &mru, &window) < 0);
+	assert(qbclParseMru("5:2147483648", &mru, &window) < 0);
+	assert(qbclParseMru("5:", &mru, &window) < 0);
+	assert(qbclParseMru("5:-2000", &mru, &window) < 0);
+	assert(qbclParseMru("5x", &mru, &window) < 0);
+	assert(qbclParseMru("-5", &mru, &window) < 0);
+	assert(qbclParseMru("", &mru, &window) < 0);
+	assert(qbclParseMru("18446744073709551616", &mru, &window) < 0);
+	assert(qbclParseMru(NULL, &mru, &window) < 0);
+	assert(mru == 7 && window == 9);
+}
+
 static void test_ia5_string(void)
 {
 	static const unsigned char shortForm[] = { 0x16, 0x07, 'i', 'p', 'n',
@@ -89,6 +115,7 @@ int main(void)
 {
 	test_duct_name();
 	test_node_from_eid();
+	test_parse_mru();
 	test_ia5_string();
 	return 0;
 }

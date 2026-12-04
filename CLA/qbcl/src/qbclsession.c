@@ -45,18 +45,21 @@
 #define QBCL_MAX_RX_STREAMS 16
 
 /*
- * One inbound bundle under way: the octets read from one unidirectional
- * stream so far.  The bundle is delivered, and the entry released, when
- * the stream's FIN arrives.
+ * One inbound bundle under way, on one unidirectional stream.  Its octets
+ * are gathered into buf, a window of the configured size, and handed to
+ * the bundle agent's acquisition each time the window fills and when the
+ * stream's FIN arrives.  A connection has QBCL_MAX_RX_STREAMS of these,
+ * windows and reception contexts included, from the moment it is set up.
  */
 
-typedef struct QbclRxStream
+typedef struct
 {
-	struct QbclRxStream *next;
-	int64_t		     id;
-	unsigned char	    *buf;
-	int		     len;
-	int		     cap;
+	int64_t	       id;
+	int	       inUse;
+	unsigned char *buf;
+	int	       len;   /* octets in buf. */
+	uint64_t       total; /* octets of the bundle so far. */
+	void	      *acq;   /* reception context. */
 } QbclRxStream;
 
 typedef struct QbclConn
@@ -102,16 +105,18 @@ typedef struct QbclConn
 	 * valid until the transfer completes: ngtcp2 keeps the octets it
 	 * has not yet had acknowledged and may retransmit from them.
 	 */
-	const unsigned char *sendData;
-	int		     sendLen;
-	int		     sendOff;	 /* octets handed to ngtcp2. */
+	const unsigned char *sendData;	 /* ring of sendCap octets. */
+	int		     sendCap;
+	uint64_t	     sendLen;
+	uint64_t	     sendFilled; /* octets read into the ring. */
+	uint64_t	     sendOff;	 /* octets handed to ngtcp2. */
 	int64_t		     sendStream; /* -1 until the stream is opened. */
 	uint64_t	     sendAcked;	 /* octets acknowledged by the peer. */
 	int		     sendFin;	 /* FIN serialized. */
 	int		     sendPending;
 	int		     sendDone;	 /* whole stream acknowledged. */
 
-	QbclRxStream *rxStreams;
+	QbclRxStream rx[QBCL_MAX_RX_STREAMS];
 } QbclConn;
 
 /*
@@ -156,8 +161,7 @@ struct QbclSession
 	QbclConn    *conns;
 	QbclDial    *dials;	/* Per node, under the mutex. */
 	unsigned int randState; /* Backoff randomization (4.1). */
-	QbclBundleCb cb;
-	void	    *cbUser;
+	QbclRxOps    rxOps;
 };
 
 /* Shared state */
@@ -239,14 +243,39 @@ static ngtcp2_tstamp qbclNow(void)
 
 /* Inbound streams */
 
-static QbclRxStream *lookupRxStream(QbclConn *qc, int64_t id)
+/*
+ * The reception slot of an inbound stream, claimed for it on its first
+ * octets if claim is set.  NULL if the stream has none (and, claiming,
+ * if every slot is taken, which the peer's stream credit rules out).
+ */
+
+static QbclRxStream *rxSlot(QbclConn *qc, int64_t id, int claim)
 {
 	QbclRxStream *rxs;
+	int	      i;
 
-	for (rxs = qc->rxStreams; rxs != NULL; rxs = rxs->next)
+	for (i = 0; i < QBCL_MAX_RX_STREAMS; i++)
 	{
-		if (rxs->id == id)
+		if (qc->rx[i].inUse && qc->rx[i].id == id)
 		{
+			return &qc->rx[i];
+		}
+	}
+
+	if (!claim)
+	{
+		return NULL;
+	}
+
+	for (i = 0; i < QBCL_MAX_RX_STREAMS; i++)
+	{
+		rxs = &qc->rx[i];
+		if (!rxs->inUse)
+		{
+			rxs->inUse = 1;
+			rxs->id = id;
+			rxs->len = 0;
+			rxs->total = 0;
 			return rxs;
 		}
 	}
@@ -254,101 +283,93 @@ static QbclRxStream *lookupRxStream(QbclConn *qc, int64_t id)
 	return NULL;
 }
 
-static QbclRxStream *findRxStream(QbclConn *qc, int64_t id)
+/* Abandon the bundle on a slot, if any, and free the slot. */
+
+static void rxRelease(QbclConn *qc, QbclRxStream *rxs)
 {
-	QbclRxStream *rxs = lookupRxStream(qc, id);
-
-	if (rxs != NULL)
+	if (rxs->total > 0)
 	{
-		return rxs;
+		qc->owner->rxOps.cancel(rxs->acq);
 	}
 
-	rxs = MTAKE(sizeof(QbclRxStream));
-	if (rxs == NULL)
-	{
-		return NULL;
-	}
-
-	memset(rxs, 0, sizeof(*rxs));
-	rxs->id = id;
-	rxs->next = qc->rxStreams;
-	qc->rxStreams = rxs;
-	return rxs;
+	rxs->inUse = 0;
+	rxs->len = 0;
+	rxs->total = 0;
 }
 
-static void freeRxStream(QbclConn *qc, int64_t id)
-{
-	QbclRxStream **pp;
+/* Hand the octets gathered on a slot to the bundle agent. */
 
-	for (pp = &qc->rxStreams; *pp != NULL; pp = &(*pp)->next)
+static int rxFlush(QbclConn *qc, QbclRxStream *rxs)
+{
+	if (rxs->len == 0)
 	{
-		if ((*pp)->id == id)
-		{
-			QbclRxStream *dead = *pp;
-
-			*pp = dead->next;
-			if (dead->buf)
-			{
-				MRELEASE(dead->buf);
-			}
-
-			MRELEASE(dead);
-			return;
-		}
+		return 0;
 	}
-}
 
-/*
- * Append stream octets to the bundle under reassembly.  Returns 0 on
- * success, -1 when the bundle would exceed the CLA's maximum (a protocol
- * error), -2 on lack of memory.
- */
-
-static int rxStreamAppend(QbclRxStream *rxs, const uint8_t *data, size_t datalen)
-{
-	if ((size_t) rxs->len + datalen > QBCLA_BUFSZ)
+	if (qc->owner->rxOps.append(rxs->acq, rxs->buf, rxs->len) < 0)
 	{
 		return -1;
 	}
 
-	if (rxs->len + (int) datalen > rxs->cap)
+	rxs->len = 0;
+	return 0;
+}
+
+/*
+ * Give a connection its reception windows and contexts, when it is set
+ * up, so that what it holds does not grow with what the peer sends.
+ */
+
+static int allocRx(QbclConn *qc)
+{
+	QbclSession *s = qc->owner;
+	int	     i;
+
+	for (i = 0; i < QBCL_MAX_RX_STREAMS; i++)
 	{
-		int	       newCap = rxs->cap ? rxs->cap : 4096;
-		unsigned char *nb;
-
-		while (newCap < rxs->len + (int) datalen)
+		qc->rx[i].buf = MTAKE(s->cfg.window);
+		if (qc->rx[i].buf == NULL)
 		{
-			newCap *= 2;
+			putErrmsg("qbcla: no memory for a reception window.",
+					itoa(s->cfg.window));
+			return -1;
 		}
 
-		if (newCap > QBCLA_BUFSZ)
+		qc->rx[i].acq = s->rxOps.open(s->rxOps.user);
+		if (qc->rx[i].acq == NULL)
 		{
-			newCap = QBCLA_BUFSZ;
+			putErrmsg("qbcla: can't open a reception context.", NULL);
+			return -1;
 		}
-
-		nb = MTAKE(newCap);
-		if (nb == NULL)
-		{
-			return -2;
-		}
-
-		if (rxs->len > 0)
-		{
-			memcpy(nb, rxs->buf, rxs->len);
-		}
-
-		if (rxs->buf)
-		{
-			MRELEASE(rxs->buf);
-		}
-
-		rxs->buf = nb;
-		rxs->cap = newCap;
 	}
 
-	memcpy(rxs->buf + rxs->len, data, datalen);
-	rxs->len += (int) datalen;
 	return 0;
+}
+
+static void freeRx(QbclConn *qc)
+{
+	QbclSession *s = qc->owner;
+	int	     i;
+
+	for (i = 0; i < QBCL_MAX_RX_STREAMS; i++)
+	{
+		if (qc->rx[i].inUse)
+		{
+			rxRelease(qc, &qc->rx[i]);
+		}
+
+		if (qc->rx[i].acq != NULL)
+		{
+			s->rxOps.close(qc->rx[i].acq);
+			qc->rx[i].acq = NULL;
+		}
+
+		if (qc->rx[i].buf != NULL)
+		{
+			MRELEASE(qc->rx[i].buf);
+			qc->rx[i].buf = NULL;
+		}
+	}
 }
 
 /* ngtcp2 callbacks */
@@ -470,45 +491,50 @@ static int recvStreamDataCb(ngtcp2_conn *conn, uint32_t flags,
 	QbclConn     *qc = user_data;
 	QbclSession  *s = qc->owner;
 	QbclRxStream *rxs;
+	size_t	      taken = datalen;
 
 	(void) offset;
 	(void) stream_user_data;
 
-	if (datalen > 0)
+	rxs = rxSlot(qc, stream_id, 1);
+	if (rxs == NULL)
 	{
-		rxs = findRxStream(qc, stream_id);
-		if (rxs == NULL)
-		{
-			return NGTCP2_ERR_CALLBACK_FAILURE;
-		}
-
-		switch (rxStreamAppend(rxs, data, datalen))
-		{
-		case 0:
-			break;
-
-		case -1:
-			writeMemo("[?] qbcl: bundle exceeds the CLA maximum.");
-			qc->protoError = 1;
-			return NGTCP2_ERR_CALLBACK_FAILURE;
-
-		default:
-			return NGTCP2_ERR_CALLBACK_FAILURE;
-		}
-
-		ngtcp2_conn_extend_max_offset(conn, datalen);
-		ngtcp2_conn_extend_max_stream_offset(conn, stream_id, datalen);
+		return NGTCP2_ERR_CALLBACK_FAILURE;
 	}
+
+	if (datalen > s->cfg.mru || rxs->total > s->cfg.mru - datalen)
+	{
+		writeMemoNote("[?] qbcl: bundle exceeds the MRU",
+				itoa((int) (s->cfg.mru > INT_MAX ? INT_MAX :
+								   s->cfg.mru)));
+		qc->protoError = 1;
+		return NGTCP2_ERR_CALLBACK_FAILURE;
+	}
+
+	rxs->total += datalen;
+	while (datalen > 0)
+	{
+		size_t room = (size_t) (s->cfg.window - rxs->len);
+		size_t take = datalen < room ? datalen : room;
+
+		memcpy(rxs->buf + rxs->len, data, take);
+		rxs->len += (int) take;
+		data += take;
+		datalen -= take;
+		if (rxs->len == s->cfg.window && rxFlush(qc, rxs) < 0)
+		{
+			return NGTCP2_ERR_CALLBACK_FAILURE;
+		}
+	}
+
+	ngtcp2_conn_extend_max_offset(conn, taken);
+	ngtcp2_conn_extend_max_stream_offset(conn, stream_id, taken);
 
 	if (flags & NGTCP2_STREAM_DATA_FLAG_FIN)
 	{
-		rxs = findRxStream(qc, stream_id);
-		if (rxs == NULL)
-		{
-			return NGTCP2_ERR_CALLBACK_FAILURE;
-		}
-
-		if (rxs->len > 0 && s->cb(s->cbUser, rxs->buf, rxs->len) < 0)
+		if (rxs->total > 0 &&
+				(rxFlush(qc, rxs) < 0 ||
+						s->rxOps.end(rxs->acq) < 0))
 		{
 			return NGTCP2_ERR_CALLBACK_FAILURE;
 		}
@@ -520,7 +546,8 @@ static int recvStreamDataCb(ngtcp2_conn *conn, uint32_t flags,
 		 * could only ever send QBCL_MAX_RX_STREAMS bundles.
 		 */
 
-		freeRxStream(qc, stream_id);
+		rxs->total = 0; /* Delivered: nothing to cancel. */
+		rxRelease(qc, rxs);
 		ngtcp2_conn_extend_max_streams_uni(conn, 1);
 	}
 
@@ -585,9 +612,11 @@ static int streamCloseCb(ngtcp2_conn *conn, uint32_t flags, int64_t stream_id,
 
 	if (!ngtcp2_conn_is_local_stream(conn, stream_id))
 	{
-		if (lookupRxStream(qc, stream_id) != NULL)
+		QbclRxStream *rxs = rxSlot(qc, stream_id, 0);
+
+		if (rxs != NULL)
 		{
-			freeRxStream(qc, stream_id);
+			rxRelease(qc, rxs);
 			ngtcp2_conn_extend_max_streams_uni(conn, 1);
 		}
 
@@ -603,7 +632,7 @@ static int streamCloseCb(ngtcp2_conn *conn, uint32_t flags, int64_t stream_id,
 		}
 		else
 		{
-			qc->sendAcked = (uint64_t) qc->sendLen;
+			qc->sendAcked = qc->sendLen;
 		}
 	}
 
@@ -657,8 +686,8 @@ static void defaultTransportParams(const QbclConfig *cfg,
 	ngtcp2_transport_params_default(params);
 	params->initial_max_streams_uni = QBCL_MAX_RX_STREAMS;
 	params->initial_max_streams_bidi = 0;
-	params->initial_max_stream_data_uni = QBCLA_BUFSZ;
-	params->initial_max_data = QBCLA_BUFSZ * 4;
+	params->initial_max_stream_data_uni = (uint64_t) cfg->window;
+	params->initial_max_data = (uint64_t) cfg->window * QBCL_MAX_RX_STREAMS;
 	params->max_idle_timeout = (ngtcp2_tstamp) cfg->idleSec * NGTCP2_SECONDS;
 }
 
@@ -714,22 +743,39 @@ static int writeConn(QbclConn *qc)
 
 		pthread_mutex_lock(&s->mutex);
 		if (!blocked && qc->sendPending && qc->sendStream >= 0 &&
-				!qc->sendFin)
+				!qc->sendFin && qc->sendOff < qc->sendFilled)
 		{
+			size_t at = (size_t) (qc->sendOff %
+					(uint64_t) qc->sendCap);
+			size_t run = (size_t) (qc->sendFilled - qc->sendOff);
+
+			/*
+			 * The octets read into the ring and not yet
+			 * written, up to its end: what lies past the end
+			 * is written on the next pass, from the start.
+			 */
+
+			if (run > (size_t) qc->sendCap - at)
+			{
+				run = (size_t) qc->sendCap - at;
+			}
+
 			streamId = qc->sendStream;
-			datav.base = (uint8_t *) (uintptr_t) qc->sendData +
-					qc->sendOff;
-			datav.len = (size_t) (qc->sendLen - qc->sendOff);
+			datav.base = (uint8_t *) (uintptr_t) qc->sendData + at;
+			datav.len = run;
 			pv = &datav;
 			pvcnt = 1;
 
 			/*
-			 * The bundle is the whole stream, so every write
-			 * carries FIN; ngtcp2 sets it on the frame that
-			 * takes the last octet.
+			 * The bundle is the whole stream, so the write
+			 * that takes its last octet carries FIN; ngtcp2
+			 * sets it on the frame that takes that octet.
 			 */
 
-			flags = NGTCP2_WRITE_STREAM_FLAG_FIN;
+			if (qc->sendOff + run == qc->sendLen)
+			{
+				flags = NGTCP2_WRITE_STREAM_FLAG_FIN;
+			}
 		}
 
 		pthread_mutex_unlock(&s->mutex);
@@ -779,7 +825,7 @@ static int writeConn(QbclConn *qc)
 		if (pdatalen >= 0)
 		{
 			pthread_mutex_lock(&s->mutex);
-			qc->sendOff += (int) pdatalen;
+			qc->sendOff += (uint64_t) pdatalen;
 			if (qc->sendOff >= qc->sendLen)
 			{
 				/*
@@ -930,10 +976,7 @@ static void freeConn(QbclConn *qc)
 		return;
 	}
 
-	while (qc->rxStreams != NULL)
-	{
-		freeRxStream(qc, qc->rxStreams->id);
-	}
+	freeRx(qc);
 
 	if (qc->conn)
 	{
@@ -1000,7 +1043,7 @@ static void perConnBringup(QbclConn *qc)
 	pthread_mutex_unlock(&s->mutex);
 }
 
-QbclSession *qbclEngineStart(const QbclConfig *cfg, QbclBundleCb cb, void *user)
+QbclSession *qbclEngineStart(const QbclConfig *cfg, const QbclRxOps *rx)
 {
 	QbclSession	*s;
 	struct addrinfo	 hints;
@@ -1022,8 +1065,7 @@ QbclSession *qbclEngineStart(const QbclConfig *cfg, QbclBundleCb cb, void *user)
 
 	memset(s, 0, sizeof(*s));
 	s->cfg = *cfg;
-	s->cb = cb;
-	s->cbUser = user;
+	s->rxOps = *rx;
 	s->fd = -1;
 	s->wakePipe[0] = s->wakePipe[1] = -1;
 	pthread_mutex_init(&s->mutex, NULL);
@@ -1155,6 +1197,12 @@ static int qbclEngineConnect(QbclSession *s, uvast nodeNbr, const char *host,
 	qc->owner = s;
 	qc->clientRole = 1;
 	qc->sendStream = -1;
+	if (allocRx(qc) < 0)
+	{
+		freeConn(qc);
+		return -1;
+	}
+
 	istrcpy(qc->peerHost, host, sizeof(qc->peerHost));
 	qc->peerPort = port;
 	qc->expectNode = nodeNbr;
@@ -1294,8 +1342,7 @@ static void engineWakeWaiters(QbclSession *s)
 	pthread_mutex_lock(&s->mutex);
 	for (qc = s->conns; qc != NULL; qc = qc->next)
 	{
-		if (qc->sendPending && qc->sendFin &&
-				qc->sendAcked >= (uint64_t) qc->sendLen)
+		if (qc->sendPending && qc->sendFin && qc->sendAcked >= qc->sendLen)
 		{
 			qc->sendDone = 1;
 		}
@@ -1549,32 +1596,89 @@ static QbclConn *claimReadyConn(QbclSession *s, uvast nodeNbr, const char *host,
  * buffer valid for as long as ngtcp2 may retransmit from it.
  */
 
-static int doSend(QbclSession *s, QbclConn *qc, const unsigned char *bundle,
-		int len)
+static int doSend(QbclSession *s, QbclConn *qc, uvast len, QbclReadFn read,
+		void *ctx, unsigned char *buf, int bufLen)
 {
+	int failed;
+
 	pthread_mutex_lock(&s->mutex);
-	qc->sendData = bundle;
+	qc->sendData = buf;
+	qc->sendCap = bufLen;
 	qc->sendLen = len;
+	qc->sendFilled = 0;
 	qc->sendOff = 0;
 	qc->sendAcked = 0;
 	qc->sendStream = -1;
 	qc->sendFin = 0;
 	qc->sendDone = 0;
 	qc->sendPending = 1;
-	pthread_mutex_unlock(&s->mutex);
-
-	wakeIo(s);
-
-	pthread_mutex_lock(&s->mutex);
-	while (!qc->sendDone && !qc->failed)
+	for (;;)
 	{
-		pthread_cond_wait(&s->cond, &s->mutex);
+		uint64_t at;
+		uint64_t room;
+		uint64_t want;
+		int	 got;
+
+		/*
+		 * Read more of the bundle into the ring as the peer
+		 * acknowledges what it held: ngtcp2 may retransmit any
+		 * octet it has not had acknowledged, from the ring.
+		 */
+
+		while (!qc->sendDone && !qc->failed &&
+				!(qc->sendFilled < qc->sendLen &&
+						qc->sendFilled - qc->sendAcked <
+								(uint64_t) bufLen))
+		{
+			pthread_cond_wait(&s->cond, &s->mutex);
+		}
+
+		if (qc->sendDone || qc->failed)
+		{
+			break;
+		}
+
+		at = qc->sendFilled % (uint64_t) bufLen;
+		room = (uint64_t) bufLen - (qc->sendFilled - qc->sendAcked);
+		want = qc->sendLen - qc->sendFilled;
+		if (want > room)
+		{
+			want = room;
+		}
+
+		if (want > (uint64_t) bufLen - at)
+		{
+			want = (uint64_t) bufLen - at;
+		}
+
+		pthread_mutex_unlock(&s->mutex);
+		got = read(ctx, buf + at, (int) want);
+		pthread_mutex_lock(&s->mutex);
+		if (got <= 0)
+		{
+			/*
+			 * Part of the bundle may be on the wire; ending
+			 * the connection is what tells the peer to discard
+			 * it.
+			 */
+
+			putErrmsg("qbcla: can't read the bundle.", NULL);
+			qc->failed = 1;
+			break;
+		}
+
+		qc->sendFilled += (uint64_t) got;
+		pthread_mutex_unlock(&s->mutex);
+		wakeIo(s);
+		pthread_mutex_lock(&s->mutex);
 	}
 
 	qc->sendPending = 0;
 	qc->sendData = NULL;
+	failed = qc->failed;
 	pthread_mutex_unlock(&s->mutex);
-	return qc->failed ? -1 : 0;
+	wakeIo(s);
+	return failed ? -1 : 0;
 }
 
 /* Reconnection backoff */
@@ -1672,7 +1776,8 @@ static void noteDial(QbclSession *s, uvast nodeNbr, int established)
 }
 
 int qbclEngineSendTo(QbclSession *s, uvast nodeNbr, const char *host, int port,
-		const unsigned char *bundle, int len)
+		uvast len, QbclReadFn read, void *ctx, unsigned char *buf,
+		int bufLen)
 {
 	QbclConn *qc;
 	int	  exists;
@@ -1735,7 +1840,7 @@ int qbclEngineSendTo(QbclSession *s, uvast nodeNbr, const char *host, int port,
 		dialed = 1;
 	}
 
-	rc = doSend(s, qc, bundle, len);
+	rc = doSend(s, qc, len, read, ctx, buf, bufLen);
 
 	pthread_mutex_lock(&s->mutex);
 	qc->sendBusy = 0;
@@ -1856,6 +1961,12 @@ static QbclConn *acceptConn(QbclSession *s, const uint8_t *pkt, size_t pktlen,
 	memset(qc, 0, sizeof(*qc));
 	qc->owner = s;
 	qc->sendStream = -1;
+	if (allocRx(qc) < 0)
+	{
+		freeConn(qc);
+		return NULL;
+	}
+
 	memcpy(&qc->remote, remote, remoteLen);
 	qc->remoteLen = remoteLen;
 	qc->localLen = sizeof(qc->local);

@@ -5,7 +5,8 @@ qbcla - DTN Qubicle (QUIC) convergence layer task
 =head1 SYNOPSIS
 
 B<qbcla> B<-c> I<cert> B<-k> I<key> [B<-C> I<cafile>] [B<-n>] [B<-A> I<alpn>]
-[B<-r> I<bytes>] [B<-w> I<bytes>] [B<-t> I<idlesec>] I<host>[:I<port>]
+[B<-M> I<mru>[:I<window>]] [B<-r> I<bytes>] [B<-w> I<bytes>] [B<-t> I<idlesec>]
+I<host>[:I<port>]
 
 =head1 DESCRIPTION
 
@@ -91,6 +92,21 @@ for every numeric option.
 
 UDP socket send buffer (B<SO_SNDBUF>), in bytes; 0 (default) leaves the
 operating-system default.
+
+=item B<-M> I<mru>[:I<window>]
+
+The largest bundle this node accepts, in bytes; a peer that sends a larger
+one on a stream is closed with C<QBCL_PROTOCOL_ERROR>.  0 means no limit.  The
+default is what ION will accept: the reception ZCO budget of the node (heap,
+file and bulk), logged at start-up.
+
+I<window> is how much of a bundle is held at once (default 65536, at least
+1024): a sender reads a bundle out of its ZCO into a buffer of this size as
+the peer acknowledges what it held, and each inbound stream gathers octets
+into one of this size before handing them to ION's acquisition, so bundles of
+any size pass through fixed buffers.  It is also each inbound stream's QUIC
+flow-control window.  Each connection holds 16 windows (one per inbound
+stream it may have open) from the moment it is set up, and each sender one.
 
 =item B<-t> I<idlesec>
 

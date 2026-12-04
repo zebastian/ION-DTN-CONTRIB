@@ -37,6 +37,17 @@ int qbclParseDuctName(const char *ductName, char *host, size_t hostCap,
  */
 uint64_t qbclNodeFromEid(const char *eid);
 
+/* The smallest acquisition window -M accepts (octets). */
+#define QBCL_MIN_WINDOW 1024
+
+/*
+ * Parse the -M argument "mru[:window]": the largest bundle accepted, 0
+ * for no limit (UINT64_MAX), and optionally the window, QBCL_MIN_WINDOW
+ * to INT32_MAX octets.  *window is left alone when none is given.
+ * Returns 0, or -1 on a malformed argument (nothing is stored).
+ */
+int qbclParseMru(const char *arg, uint64_t *mru, int *window);
+
 /*
  * Unwrap the IA5String (tag 0x16) that holds the node ID in a
  * BundleEID otherName (RFC 9174 4.4.2.1), given the raw DER of the

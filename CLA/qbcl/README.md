@@ -137,8 +137,15 @@ after the first failure, a second longer after each further one, at most 5 s.
 It logs the first failure of an outage only.  A session the peer opens carries
 bundles as soon as it is up.
 
-**Bundle size.**  Bundles up to 256 KB are handled (`QBCLA_BUFSZ`).  A peer
-that sends more than that on one stream is closed with `QBCL_PROTOCOL_ERROR`.
+**Bundle size.**  No bundle is held whole.  A sender reads a bundle out of
+its ZCO into a buffer of one window (64 KiB by default) as the peer
+acknowledges what the buffer held - QUIC may retransmit any octet not yet
+acknowledged, from that buffer - and each inbound stream gathers octets into a
+window before handing them to ION's acquisition (`bpContinueAcq`).  A
+connection holds 16 windows, one per inbound stream it may have open, from the
+moment it is set up.  The largest bundle accepted (the MRU) defaults to the
+node's reception ZCO budget; a peer that sends more than that on one stream is
+closed with `QBCL_PROTOCOL_ERROR`.  `-M mru[:window]` sets both.
 
 ## Layout
 
@@ -190,6 +197,7 @@ Qubicle is rate, not delivery.
   failing input is left in `fuzz-artifacts/` and fails the target.
 - `tests/loopback-qbcl` - a single ION node that sends to itself over QUIC:
   a one-packet bundle, a 200 KB bundle spanning many packets on one stream,
+  a 3 MB bundle sent and acquired a window at a time,
   50 bundles (50 streams, so stream credit must be returned as they close),
   the peer's Node ID read from its certificate, and a graceful
   CONNECTION_CLOSE on shutdown.  It needs `openssl` and the standard bp test

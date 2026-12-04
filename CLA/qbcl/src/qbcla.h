@@ -27,7 +27,13 @@ extern "C" {
 #define QBCL_DEFAULT_PORT     4570
 
 #define QBCL_ALPN	      "qbcl" /* draft-ek-dtn-qubicle, section 8.1. */
-#define QBCLA_BUFSZ	      (256 * 1024) /* Max bundle handled. */
+/*
+ * Octets of a bundle held at once, by default: a bundle is read from its
+ * ZCO into a sender's buffer of this size, and an inbound stream's octets
+ * are gathered into one of this size before each is handed to ION's
+ * acquisition, so no bundle is held whole, however large.  -M sets it.
+ */
+#define QBCL_DEFAULT_WINDOW   (64 * 1024)
 #define QBCL_DEFAULT_IDLE_SEC 30
 
 /*
@@ -58,16 +64,18 @@ extern "C" {
  */
 typedef struct
 {
-	char host[QBCL_MAX_HOST_LEN];
-	int  port;
-	char certFile[QBCL_MAX_PATH_LEN]; /* server cert (PEM). */
-	char keyFile[QBCL_MAX_PATH_LEN];  /* server key (PEM). */
-	char caFile[QBCL_MAX_PATH_LEN];	  /* trust anchors (PEM). */
-	int  noVerify;			  /* client: skip verify. */
-	char alpn[QBCL_MAX_ALPN_LEN];
-	int  idleSec;			  /* QUIC max_idle_timeout. */
-	int  rcvBufSize; /* SO_RCVBUF, bytes; 0 = OS default. */
-	int  sndBufSize; /* SO_SNDBUF, bytes; 0 = OS default. */
+	char	 host[QBCL_MAX_HOST_LEN];
+	int	 port;
+	char	 certFile[QBCL_MAX_PATH_LEN]; /* server cert (PEM). */
+	char	 keyFile[QBCL_MAX_PATH_LEN];  /* server key (PEM). */
+	char	 caFile[QBCL_MAX_PATH_LEN];   /* trust anchors (PEM). */
+	int	 noVerify;		      /* client: skip verify. */
+	char	 alpn[QBCL_MAX_ALPN_LEN];
+	int	 idleSec;		      /* QUIC max_idle_timeout. */
+	int	 rcvBufSize; /* SO_RCVBUF, bytes; 0 = OS default. */
+	int	 sndBufSize; /* SO_SNDBUF, bytes; 0 = OS default. */
+	uint64_t mru;	     /* Largest bundle accepted; 0 = ION's budget. */
+	int	 window;     /* -M window: octets held at once. */
 } QbclConfig;
 
 /*

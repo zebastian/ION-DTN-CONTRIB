@@ -50,6 +50,54 @@ int qbclParseDuctName(const char *ductName, char *host, size_t hostCap, int *por
 	return 0;
 }
 
+int qbclParseMru(const char *arg, uint64_t *mru, int *window)
+{
+	char		  *end;
+	unsigned long long value;
+	long long	   win = -1;
+
+	if (arg == NULL || *arg < '0' || *arg > '9')
+	{
+		return -1;
+	}
+
+	errno = 0;
+	value = strtoull(arg, &end, 10);
+	if (errno != 0)
+	{
+		return -1;
+	}
+
+	if (*end == ':')
+	{
+		arg = end + 1;
+		if (*arg < '0' || *arg > '9')
+		{
+			return -1;
+		}
+
+		errno = 0;
+		win = strtoll(arg, &end, 10);
+		if (errno != 0 || win < QBCL_MIN_WINDOW || win > INT32_MAX)
+		{
+			return -1;
+		}
+	}
+
+	if (*end != '\0')
+	{
+		return -1;
+	}
+
+	*mru = (value == 0 ? UINT64_MAX : (uint64_t) value);
+	if (win > 0)
+	{
+		*window = (int) win;
+	}
+
+	return 0;
+}
+
 uint64_t qbclNodeFromEid(const char *eid)
 {
 	const char	  *digits;

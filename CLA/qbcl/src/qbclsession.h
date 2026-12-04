@@ -24,17 +24,35 @@ extern "C" {
 typedef struct QbclSession QbclSession;
 
 /*
- * Called (on the engine's I/O thread) with each fully received bundle,
- * i.e. everything read from one unidirectional stream up to its FIN.
- * Returns 0 on success, -1 to fail the connection.
+ * Reception into the bundle agent.  Each connection has one reception
+ * context per inbound stream it may have open, made by open when the
+ * connection is set up and given back to close when it is released, so
+ * a connection's reception memory is fixed.  A bundle arrives as one or
+ * more append calls, a window at a time, and then end; cancel abandons
+ * one whose stream was aborted.  append and end return 0, or -1 to fail
+ * the connection.  All but open run on the engine's I/O thread.
  */
-typedef int (*QbclBundleCb)(void *user, unsigned char *bundle, int len);
+typedef struct
+{
+	void *(*open)(void *user);
+	int (*append)(void *ctx, const unsigned char *data, int len);
+	int (*end)(void *ctx);
+	void (*cancel)(void *ctx);
+	void (*close)(void *ctx);
+	void *user;
+} QbclRxOps;
+
+/*
+ * Reads up to len octets of the bundle being sent into buf: returns the
+ * octets read, or -1 on failure.
+ */
+typedef int (*QbclReadFn)(void *ctx, unsigned char *buf, int len);
 
 /*
  * Bind the UDP socket named by cfg and start the I/O thread.  Returns
  * NULL on failure.
  */
-QbclSession *qbclEngineStart(const QbclConfig *cfg, QbclBundleCb cb, void *user);
+QbclSession *qbclEngineStart(const QbclConfig *cfg, const QbclRxOps *rx);
 
 /*
  * Send one bundle to node nodeNbr, which the egress plan places at
@@ -42,11 +60,14 @@ QbclSession *qbclEngineStart(const QbclConfig *cfg, QbclBundleCb cb, void *user)
  * nodeNbr is used, whether this node opened it or accepted it; failing
  * that a connection to host:port is opened.  Blocks until QUIC has
  * acknowledged the whole stream (the point at which the draft deems the
- * transfer complete).  Returns 0 on success, -1 on failure (the bundle
+ * transfer complete).  The bundle, len octets, is read with read(ctx)
+ * into buf, bufLen octets at a time, as the peer acknowledges what
+ * buf held before.  Returns 0 on success, -1 on failure (the bundle
  * should be re-queued).
  */
 int qbclEngineSendTo(QbclSession *s, uvast nodeNbr, const char *host, int port,
-		const unsigned char *bundle, int len);
+		uvast len, QbclReadFn read, void *ctx, unsigned char *buf,
+		int bufLen);
 
 /*
  * Close every connection with QBCL_NO_ERROR, stop the I/O thread and

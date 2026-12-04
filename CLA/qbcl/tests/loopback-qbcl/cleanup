@@ -4,6 +4,6 @@
 pkill -9 -f "qbcla" 2>/dev/null
 ionstop >/dev/null 2>&1
 killm f >/dev/null 2>&1
-rm -f ion.log testfile* sendfile bigfile counter.out server.pem server.key
+rm -f ion.log testfile* sendfile bigfile hugefile counter.out server.pem server.key
 rm -f config/loopback_runtime.bprc config/loopback_runtime.ipnrc
 exit 0

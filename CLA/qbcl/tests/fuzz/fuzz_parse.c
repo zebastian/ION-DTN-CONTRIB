@@ -51,6 +51,18 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t len)
 	}
 
 	(void) qbclNodeFromEid(text);
+
+	{
+		uint64_t mru = 0;
+		int	 window = 0;
+
+		if (qbclParseMru(text, &mru, &window) == 0)
+		{
+			assert(mru > 0);
+			assert(window == 0 || window >= QBCL_MIN_WINDOW);
+		}
+	}
+
 	free(text);
 	return 0;
 }

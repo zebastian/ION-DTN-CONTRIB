@@ -34,15 +34,32 @@
 #include "zco.h"
 
 /*
- * Receive-side state: the acquisition work area and attendant into which
- * every inbound bundle (on any connection) is injected.
+ * Receive-side state: the induct whose acquisition areas every inbound
+ * bundle (on any connection) is acquired into, and the attendant that
+ * lets an acquisition wait for reception space.
  */
 
 typedef struct
 {
-	AcqWorkArea *work;
+	VInduct	    *vduct;
 	ReqAttendant attendant;
 } ReceiverParms;
+
+/* The reception context of one inbound stream. */
+
+typedef struct
+{
+	AcqWorkArea *work;
+	int	     begun; /* bpBeginAcq called for the bundle. */
+} RxContext;
+
+/* What a sender reads a bundle from. */
+
+typedef struct
+{
+	Sdr	  sdr;
+	ZcoReader reader;
+} ZcoSource;
 
 /*
  * One egress neighbour: a node reachable via a qbcl outduct named
@@ -66,6 +83,7 @@ typedef struct QbclNeighbor
 
 static QbclSession    *Engine;
 static ReceiverParms   Rx;
+static int	       TxWindow; /* A sender's buffer, octets. */
 static QbclNeighbor   *Neighbors;
 static pthread_mutex_t NeighborsMutex = PTHREAD_MUTEX_INITIALIZER;
 static volatile int    Running;
@@ -101,6 +119,7 @@ int parseQbclArgs(int argc, char *argv[], QbclConfig *cfg)
 	memset(cfg, 0, sizeof(QbclConfig));
 	cfg->port = QBCL_DEFAULT_PORT;
 	cfg->idleSec = QBCL_DEFAULT_IDLE_SEC;
+	cfg->window = QBCL_DEFAULT_WINDOW;
 	istrcpy(cfg->alpn, QBCL_ALPN, QBCL_MAX_ALPN_LEN);
 
 	for (i = 1; i < argc - 1; i++)
@@ -143,6 +162,14 @@ int parseQbclArgs(int argc, char *argv[], QbclConfig *cfg)
 				return -1;
 			}
 		}
+		else if (strcmp(argv[i], "-M") == 0 && i + 1 < argc)
+		{
+			if (qbclParseMru(argv[++i], &cfg->mru, &cfg->window) < 0)
+			{
+				putErrmsg("qbcla: bad -M mru[:window].", argv[i]);
+				return -1;
+			}
+		}
 		else if (strcmp(argv[i], "-t") == 0 && i + 1 < argc)
 		{
 			if (contribParseInt(argv[++i], 2, 86400, &cfg->idleSec) <
@@ -163,27 +190,143 @@ int parseQbclArgs(int argc, char *argv[], QbclConfig *cfg)
 }
 
 /*
- * Inject one received bundle into ION.  bpContinueAcq is given the
- * attendant so that, when ZCO reception space is exhausted, it blocks
- * until space frees rather than dropping the bundle; that stalls the
- * engine's I/O thread and so backpressures the QUIC sender.  Runs on the
- * engine I/O thread.  Returns 0 on success, -1 to fail the connection.
+ * Reception into ION.  Each inbound stream a connection may have open has
+ * an acquisition area of its own, taken when the connection is set up:
+ * the streams of a connection interleave, so their bundles are acquired
+ * side by side.  bpContinueAcq is given the attendant so that, when ZCO
+ * reception space is exhausted, it blocks until space frees rather than
+ * dropping the bundle; that stalls the engine's I/O thread and so
+ * backpressures the QUIC sender.  All but rxOpen run on that thread.
  */
 
-static int acquireBundle(void *user, unsigned char *bundle, int len)
+static void *rxOpen(void *user)
 {
 	ReceiverParms *rx = user;
+	RxContext     *ctx = MTAKE(sizeof(RxContext));
 
-	if (bpBeginAcq(rx->work, 0, NULL) < 0 ||
-			bpContinueAcq(rx->work, (char *) bundle, len,
-					&rx->attendant, 0) < 0 ||
-			bpEndAcq(rx->work) < 0)
+	if (ctx == NULL)
 	{
-		putErrmsg("qbcla: can't acquire bundle.", NULL);
+		return NULL;
+	}
+
+	ctx->begun = 0;
+	ctx->work = bpGetAcqArea(rx->vduct);
+	if (ctx->work == NULL)
+	{
+		MRELEASE(ctx);
+		return NULL;
+	}
+
+	return ctx;
+}
+
+static int rxAppend(void *c, const unsigned char *data, int len)
+{
+	RxContext *ctx = c;
+
+	if (!ctx->begun)
+	{
+		if (bpBeginAcq(ctx->work, 0, NULL) < 0)
+		{
+			putErrmsg("qbcla: can't begin acquisition.", NULL);
+			return -1;
+		}
+
+		ctx->begun = 1;
+	}
+
+	if (bpContinueAcq(ctx->work, (char *) (uintptr_t) data, len,
+			    &Rx.attendant, 0) < 0)
+	{
+		putErrmsg("qbcla: can't acquire bundle.", itoa(len));
 		return -1;
 	}
 
 	return 0;
+}
+
+static int rxEnd(void *c)
+{
+	RxContext *ctx = c;
+
+	ctx->begun = 0;
+	if (bpEndAcq(ctx->work) < 0)
+	{
+		putErrmsg("qbcla: can't end acquisition.", NULL);
+		return -1;
+	}
+
+	return 0;
+}
+
+static void rxCancel(void *c)
+{
+	RxContext *ctx = c;
+
+	if (ctx->begun)
+	{
+		oK(bpCancelAcq(ctx->work));
+		ctx->begun = 0;
+	}
+}
+
+static void rxClose(void *c)
+{
+	RxContext *ctx = c;
+
+	rxCancel(ctx);
+	bpReleaseAcqArea(ctx->work);
+	MRELEASE(ctx);
+}
+
+/* Read the next part of a bundle out of its ZCO. */
+
+static int readZco(void *c, unsigned char *buf, int len)
+{
+	ZcoSource *src = c;
+	int	   n;
+
+	if (sdr_begin_xn(src->sdr) == 0)
+	{
+		return -1;
+	}
+
+	n = zco_transmit(src->sdr, &src->reader, len, (char *) buf);
+	if (sdr_end_xn(src->sdr) < 0 || n < 0)
+	{
+		putErrmsg("Can't issue from ZCO.", NULL);
+		return -1;
+	}
+
+	return n;
+}
+
+/*
+ * Fill in the MRU the operator left to us - what ION will accept, the
+ * reception ZCO budget of this node, as tcpv4cla does - and say what it
+ * and the window came to.
+ */
+
+static void resolveMru(QbclConfig *cfg)
+{
+	Sdr    sdr = getIonsdr();
+	double budget;
+	char   txt[160];
+
+	if (cfg->mru == 0)
+	{
+		CHKVOID(sdr_begin_xn(sdr)); /* Just to lock memory. */
+		budget = zco_get_max_heap_occupancy(sdr, ZcoInbound) +
+				zco_get_max_file_occupancy(sdr, ZcoInbound) +
+				zco_get_max_bulk_occupancy(sdr, ZcoInbound);
+		sdr_exit_xn(sdr);
+		cfg->mru = budget > 0.0 ? (uint64_t) budget : UINT64_MAX;
+	}
+
+	isprintf(txt, sizeof(txt),
+			"[i] qbcla: MRU " UVAST_FIELDSPEC ", window %d bytes.",
+			(uvast) cfg->mru, cfg->window);
+	writeMemo(txt);
 }
 
 /*
@@ -217,11 +360,10 @@ static void *senderThread(void *parm)
 	Object		bundleZco;
 	BpAncillaryData ancillaryData;
 	unsigned int	bundleLength;
-	ZcoReader	reader;
-	int		bytesToSend;
+	ZcoSource	src;
 	int		refusals = 0;
 
-	buffer = MTAKE(QBCLA_BUFSZ);
+	buffer = MTAKE(TxWindow);
 	if (buffer == NULL)
 	{
 		putErrmsg("No memory for Qubicle buffer in qbcla.", NULL);
@@ -260,31 +402,18 @@ static void *senderThread(void *parm)
 		bundleLength = zco_length(sdr, bundleZco);
 		sdr_exit_xn(sdr);
 
-		if (bundleLength > QBCLA_BUFSZ)
-		{
-			putErrmsg("Bundle too big for Qubicle CLA buffer.",
-					itoa(bundleLength));
-			if (bpHandleXmitFailure(bundleZco) < 0)
-			{
-				break;
-			}
+		/*
+		 * The bundle is read out of its ZCO a bufferful at a time,
+		 * as the peer acknowledges what the buffer held, so a
+		 * bundle of any size is sent from a buffer of fixed size.
+		 */
 
-			continue;
-		}
-
-		zco_start_transmitting(bundleZco, &reader);
-		zco_track_file_offset(&reader);
-		CHKNULL(sdr_begin_xn(sdr));
-		bytesToSend = zco_transmit(sdr, &reader, QBCLA_BUFSZ,
-				(char *) buffer);
-		if (sdr_end_xn(sdr) < 0 || bytesToSend < 0)
-		{
-			putErrmsg("Can't issue from ZCO.", NULL);
-			break;
-		}
-
+		src.sdr = sdr;
+		zco_start_transmitting(bundleZco, &src.reader);
+		zco_track_file_offset(&src.reader);
 		if (qbclEngineSendTo(Engine, nb->nodeNbr, nb->host, nb->port,
-				    buffer, bytesToSend) < 0)
+				    bundleLength, readZco, &src, buffer,
+				    TxWindow) < 0)
 		{
 			/*
 			 * No session took the bundle, so it goes back to
@@ -495,6 +624,7 @@ int main(int argc, char *argv[])
 	VInduct	     *vduct;
 	PsmAddress    vductElt;
 	QbclConfig    cfg;
+	QbclRxOps     rxOps;
 	char	      hostName[QBCL_MAX_HOST_LEN];
 	QbclNeighbor *nb;
 
@@ -545,26 +675,26 @@ int main(int argc, char *argv[])
 	 */
 
 	memset((char *) &Rx, 0, sizeof(Rx));
-	Rx.work = bpGetAcqArea(vduct);
-	if (Rx.work == NULL)
-	{
-		putErrmsg("qbcla can't get acquisition work area.", NULL);
-		return -1;
-	}
-
+	Rx.vduct = vduct;
 	if (ionStartAttendant(&Rx.attendant) < 0)
 	{
 		putErrmsg("qbcla can't initialize blocking acquisition.", NULL);
-		bpReleaseAcqArea(Rx.work);
 		return -1;
 	}
 
-	Engine = qbclEngineStart(&cfg, acquireBundle, &Rx);
+	resolveMru(&cfg);
+	TxWindow = cfg.window;
+	rxOps.open = rxOpen;
+	rxOps.append = rxAppend;
+	rxOps.end = rxEnd;
+	rxOps.cancel = rxCancel;
+	rxOps.close = rxClose;
+	rxOps.user = &Rx;
+	Engine = qbclEngineStart(&cfg, &rxOps);
 	if (Engine == NULL)
 	{
 		putErrmsg("qbcla: can't start QUIC engine.", NULL);
 		ionStopAttendant(&Rx.attendant);
-		bpReleaseAcqArea(Rx.work);
 		return -1;
 	}
 
@@ -629,7 +759,6 @@ int main(int argc, char *argv[])
 	ionPauseAttendant(&Rx.attendant); /* Unblock a stalled acquisition. */
 	qbclEngineStop(Engine);
 	ionStopAttendant(&Rx.attendant);
-	bpReleaseAcqArea(Rx.work);
 
 	while (Neighbors != NULL)
 	{

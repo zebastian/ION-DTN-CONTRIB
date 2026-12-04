@@ -120,6 +120,31 @@ else
 fi
 kill $RP 2>/dev/null; wait $RP 2>/dev/null
 
+# --- Phase 2b: a bundle larger than any buffer --------------------------
+# qbcla holds a window of a bundle at a time (64 KiB by default), on the
+# sending and on the receiving side, so a 3 MB bundle - once refused as
+# larger than the CLA's buffer - must be sent and acquired in windows.
+echo "Phase 2b: 3 MB file (larger than any buffer, sent in windows)..."
+head -c 3000000 /dev/urandom > hugefile
+rm -f testfile*
+bprecvfile ipn:1.2 & RP=$!
+sleep 1
+bpsendfile ipn:1.1 ipn:1.2 hugefile
+i=0
+until [ -f testfile1 ] && cmp -s hugefile testfile1; do
+    i=$((i + 1))
+    [ "$i" -ge 60 ] && break
+    sleep 0.5
+done
+if [ -f testfile1 ] && cmp -s hugefile testfile1; then
+    echo "  PASS: 3 MB bundle delivered whole."
+else
+    fail "3 MB bundle not delivered."
+    grep "qbcl" ion.log | tail -5 | sed 's/^/      | /'
+fi
+kill $RP 2>/dev/null; wait $RP 2>/dev/null
+rm -f hugefile
+
 # --- Phase 3: more bundles than the initial stream credit --------------
 # Each bundle takes a unidirectional stream of its own, and only 16 may be
 # open at once, so 50 bundles only arrive if closed streams return credit.
