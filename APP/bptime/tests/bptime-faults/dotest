@@ -1,0 +1,130 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 Sebastian Jennen
+#
+# What goes wrong on a space link, in one long contact between node 1,
+# which serves time, and node 2, which syncs to it, 2 s apart through a
+# UDP proxy (the light time growing by 2 ms each second):
+#
+#   1. a plan update during a session: one about another node leaves
+#      the session alone; one about the contact between the two nodes
+#      ends it, rejected
+#   2. an unplanned outage, 4 s inside the scheduled contact (pointing
+#      loss, a rain fade): the session loses replies and is rejected,
+#      and bptimed tries again in the same pass, accepted
+#   3. a slow uplink: the plan's contact from node 1 replaced by one at
+#      500 B/s, which the proxy sends at as a radio does, one datagram
+#      after the other; requests at 100 kB/s.  Uncorrected, the offset
+#      would be off by half the difference of the two legs' sending
+#      times, which two-way timing cannot see.  bptime spaces its
+#      requests so that no reply waits for the one before, and bptimed
+#      takes the sending times out from the plan's rates and the bytes
+#      as ION reckons them.  What is left is what that reckoning misses
+#      of the datagrams (ION adds blocks it doesn't count): the test
+#      holds the offset to that, within 3 ms
+#
+
+# shellcheck source=../common/lib.sh
+. ../common/lib.sh
+
+trap 'stop_all' EXIT
+
+banner "Testing bptime and bptimed on a space link that" \
+    "misbehaves: plan updates, an outage, a slow uplink."
+
+find_programs
+
+echo "Killing old ION..."
+./cleanup
+sleep 1
+
+echo "Starting nodes 1 and 2..."
+start_nodes 1 2
+
+BASE=$(($(date +%s) + 3))
+{
+    echo "a range +0 +3600 1 2 2"
+    echo "a contact $(stamp "$BASE") $(stamp $((BASE + 400))) 1 2 100000"
+    echo "a contact $(stamp "$BASE") $(stamp $((BASE + 400))) 2 1 100000"
+} > plan.ionrc
+load_plan plan.ionrc 1 2
+
+proxy proxy.pid 2.0 0.002 4871 4861 4872 4862 --outage "$HERE/outage"
+serve 1 ipn:1.123
+
+until_time $((BASE + 1))
+
+# --- 1: plan updates --------------------------------------------------
+# probe_with <change file> <output>: a session, and 7 s into it, when its
+# plan is taken but its burst isn't over, the change on node 2
+probe_with()
+{
+    (cd node2 && exec bptime probe ipn:2.124 ipn:1.123) > "$2" 2>&1 &
+    _pw_pid=$!
+    sleep 7
+    load_plan "$1" 2
+    wait "$_pw_pid"
+}
+
+echo "1: plan updates during a session..."
+echo "a contact +600 +610 2 5 100000" > other.ionrc
+probe_with other.ionrc other.json
+rc=$?
+[ "$rc" -eq 0 ] || fail "a change about node 5: exit $rc, not 0"
+check "a change about node 5 leaves the session alone" accepted other.json
+
+echo "a contact +600 +610 2 1 100000" > between.ionrc
+probe_with between.ionrc between.json
+rc=$?
+[ "$rc" -eq 2 ] || fail "a change between the nodes: exit $rc, not 2"
+check "a change between nodes 1 and 2 ends the session" \
+    rejected between.json "contact plan between 2 and 1"
+
+# --- 2: an outage, and a second try ---------------------------------
+echo "2: an outage inside the contact..."
+(cd node2 && exec python3 "$BPTIMED" ipn:2.124 --poll 1 --dry-run) \
+    > outage.json 2>&1 &
+echo $! > bptimed.pid
+if await outage.json session_start 100; then
+    sleep 5
+    touch outage
+    sleep 4
+    rm -f outage
+fi
+# The first session ends some 16 s after its last request; bptimed tries
+# again 60 s later, and that session takes some 15 s.
+waited=0
+while [ "$(grep -c session_end outage.json)" -lt 2 ] && [ "$waited" -lt 150 ]; do
+    waited=$((waited + 1))
+    sleep 1
+done
+kill "$(cat bptimed.pid)" 2>/dev/null
+rm -f bptimed.pid
+check "a session losing replies is rejected, the next one accepted" \
+    retried outage.json "replies received" 1 "$LIMIT"
+
+# --- 3: a slow uplink -------------------------------------------------
+echo "3: replies at 500 B/s, requests at 100 kB/s..."
+kill "$(cat proxy.pid)" 2>/dev/null
+rm -f proxy.pid
+NOW=$(date +%s)
+{
+    echo "d contact $(stamp "$BASE") 1 2"
+    echo "a contact $(stamp $((NOW + 1))) $(stamp $((BASE + 400))) 1 2 500"
+} > slow.ionrc
+load_plan slow.ionrc 1 2
+proxy proxy.pid 2.0 0.002 4871 4861 4872 4862 \
+    --up-rate 100000 --down-rate 500 --sizes "$HERE/rates.sizes"
+until_time $((NOW + 4))
+(cd node2 && python3 "$BPTIMED" ipn:2.124 --once --poll 1 --dry-run) \
+    > rates.json 2>&1
+rc=$?
+bptimed_ok "$rc" || fail "bptimed: exit $rc"
+check "the sending times taken out, as far as ION counts the bytes" \
+    biased rates.json rates.sizes 100000 500 "$LIMIT"
+
+echo "Cleaning up..."
+stop_all
+./cleanup
+
+exit "$FAIL"

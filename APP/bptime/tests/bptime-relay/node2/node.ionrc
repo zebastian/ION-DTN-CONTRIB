@@ -1,0 +1,7 @@
+1 2 node.ionconfig
+s
+m horizon +0
+# The orbiter takes its clock to be 1 s behind UTC, so its ION time
+# leads the others' by 1 s: it is -1 s off Earth's (node 1's) time, and
+# the lander (node 3) is +1 s off its own.
+m utcdelta -1

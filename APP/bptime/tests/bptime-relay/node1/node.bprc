@@ -1,0 +1,10 @@
+1
+a scheme ipn 'ipnfw' 'ipnadminep'
+a endpoint ipn:1.0 q
+# Earth's time service.
+a endpoint ipn:1.123 q
+a protocol udp 1400 100
+a induct  udp 127.0.0.1:5061 udpcli
+# To the orbiter, 2 s away, by way of a delay proxy.
+a outduct udp 127.0.0.1:5072 udpclo
+s

@@ -7,6 +7,8 @@ The only configuration is DTN endpoints:
 
     bptimed ipn:20.124                 # own client endpoint
             [--service 123]            # service number neighbors serve on
+            [--peer ipn:1.123 ...]     # or: the time sources, in order
+            [--server-period 6720]     # the source's orbit (s), if it orbits
 
 Every few seconds bptimed asks ION which neighbors the node is in contact
 with (`bptime neighbors`). When a contact to a neighbor opens, it runs one
@@ -23,35 +25,55 @@ seconds. A rejected session is retried while the pass lasts (at most 3
 attempts). A neighbor that never answers (it doesn't run `bptime serve`) is
 skipped until its next pass.
 
-Every neighbor that answers is treated as a time authority (no strata yet):
-run `bptime serve` only on nodes whose clock should be trusted.
+With --peer, bptimed syncs only to the sources named, trying them in the
+order given. Without, every neighbor that answers is a time authority,
+nearest first: run `bptime serve` only on nodes whose clock should be
+trusted, and name the sources where a nearer node serves none (a relay).
 
 The estimator, for one accepted session of t1..t4 exchanges with a direct
 neighbor, possibly spread over several contacts:
 
-  1. RTT model     R(t) = (t4-t1) - (t3-t2) against the exchange midpoint.
+  0. send times    The time each request and reply took to send at the
+                   contact plan's rate (bytes as ION reckons them, from
+                   the probe) is taken out of its leg: two-way timing
+                   can't tell a constant asymmetry from a clock offset.
+  1. RTT model     R(t) = (t4-t1) - (t3-t2), less the send times, against
+                   the exchange midpoint.
                    Candidates: polynomials of degree 1..3 and, for long
                    sessions, a polynomial plus one sinusoid whose period is
                    estimated from the data (an orbit, found without an
                    ephemeris). Chosen by BIC. Replies delayed well above
-                   the model (queuing) are dropped, up to 20 % of the
-                   session.
+                   the model (queuing) are left out and the models fitted
+                   again, in rounds; with the exchanges the probe left out
+                   (round trip off the plan), at most half the session.
   2. leg split     Delta = d_up - d_down = -[rho(T4) - rho(T1)], from the
                    model: h*P'(t) for the polynomial part, tan(w h)/w*S'(t)
                    for the sinusoid (exact), h = (R + dwell)/2. The
                    responder is taken as at rest. Applied only where it is
                    statistically significant.
+                   With --server-period, a session spans that period
+                   (up to 12 h) and the RTT model also carries a
+                   sinusoid at it, taken as the server's own motion and
+                   left out of Delta. The result is used if it is the
+                   more certain (see estimate()).
   3. per sample    theta = (t2 - t1) - (R + Delta)/2      (server - client)
                    tagged at t1 + d_up on the client clock
   4. offset        theta(t) = a + b*t over the session; residual, frequency
                    and uncertainty checks. sigma = statistics (+) leg-split
                    error (+) model spread (how far any other RTT model
-                   within 6 BIC units would move the result).
+                   within 6 BIC units would move the result). The
+                   statistics count fewer samples when successive
+                   residuals are correlated (a clock whose frequency
+                   changes during the session).
 
 Frame note: two-way timing observes only relative motion. Treating the
-responder as at rest is one convention; it differs from barycentric (TDB)
-simultaneity by up to ~R*v/c/2 (tens of ms Earth<->Mars, microseconds for
-near-Earth links). frame="none" gives the plain NTP formula for comparison.
+responder as at rest is one convention: in a frame in which it moves at u
+along the line of sight, the offset differs by rho*u/c (rho the one-way
+light time). Against the frame of the body a ground station turns with,
+that is up to ~2 ms Earth<->Mars; against the barycentric frame (TDB), tens
+of ms; microseconds for near-Earth links. --server-period recovers the
+frame of the body a server orbits, if a session spans enough of the orbit.
+frame="none" gives the plain NTP formula for comparison.
 """
 
 import argparse
@@ -68,6 +90,12 @@ C = 299792458.0
 SOCK_MAGIC = 0x534F434B
 MAX_TRIES = 3
 MAX_FREQ = 500e-6  # no clock drifts faster: 500 ppm
+MAX_ROUNDS = 6  # of leaving out delayed replies
+MAX_SPAN = 43200.0  # the probe's longest session (s)
+# frame: the share of the relative motion along the line of sight that
+# the client is taken to carry; the server carries the rest. (The legs
+# differ by the client's motion alone.)
+FRAME_SHARE = {"ground": 1.0, "symmetric": 0.5, "none": 0.0}
 
 
 # --------------------------------------------------------------------------
@@ -97,13 +125,16 @@ class RttModel:
     difference rho(t+h) - rho(t-h), h = (R + dwell)/2:
          polynomial part:  h * P'(t)                (exact up to quadratic)
          periodic part:    tan(w h)/w * S'(t)       (exact for a sinusoid)
-    The period, if any, is estimated from the data (no ephemeris)."""
+    The period, if any, is estimated from the data (no ephemeris).
+    spin, if given, adds a sinusoid at that angular rate, known: the
+    server's own rotation, whose part of the range is the server's."""
 
-    def __init__(self, xs, ys, deg, omega=None):
+    def __init__(self, xs, ys, deg, omega=None, spin=None):
         self.x0 = sum(xs) / len(xs)
         span = max(xs) - min(xs)
         self.sc = span / 2 if span > 0 else 1.0
         self.w = omega
+        self.spin = spin
         self.deg = max(0, deg) if span > 0 else 0
         rows = [self._basis(x) for x in xs]
         n = len(rows[0])
@@ -120,28 +151,33 @@ class RttModel:
     def _basis(self, x):
         u = (x - self.x0) / self.sc
         out = [u**k for k in range(self.deg + 1)]
-        if self.w:
-            ph = self.w * (x - self.x0)
-            out += [math.cos(ph), math.sin(ph)]
+        for w in (self.w, self.spin):
+            if w:
+                ph = w * (x - self.x0)
+                out += [math.cos(ph), math.sin(ph)]
         return out
 
-    def _diff_vector(self, x, h):
+    def _diff_vector(self, x, h, server=True):
+        """The difference's gradient in the coefficients; without the
+        server's part (its spin) unless 'server'."""
         u = (x - self.x0) / self.sc
         g = [h * k * u ** (k - 1) / self.sc if k else 0.0 for k in range(self.deg + 1)]
-        if self.w:
-            f = math.tan(self.w * h) / self.w
-            ph = self.w * (x - self.x0)
-            g += [-f * self.w * math.sin(ph), f * self.w * math.cos(ph)]
+        for w, keep in ((self.w, True), (self.spin, server)):
+            if w:
+                f = math.tan(w * h) / w if keep else 0.0
+                ph = w * (x - self.x0)
+                g += [-f * w * math.sin(ph), f * w * math.cos(ph)]
         return g
 
     def predict(self, x):
         return sum(c * b for c, b in zip(self.c, self._basis(x)))
 
-    def rho_diff(self, x, h):
-        return sum(gi * ci for gi, ci in zip(self._diff_vector(x, h), self.c))
+    def rho_diff(self, x, h, server=True):
+        g = self._diff_vector(x, h, server)
+        return sum(gi * ci for gi, ci in zip(g, self.c))
 
-    def rho_diff_sigma(self, x, h, sigma_y):
-        g = self._diff_vector(x, h)
+    def rho_diff_sigma(self, x, h, sigma_y, server=True):
+        g = self._diff_vector(x, h, server)
         if not any(g):
             return 0.0
         v = _solve(self.A, g)
@@ -152,22 +188,27 @@ class RttModel:
 
     @property
     def name(self):
+        out = f"poly{self.deg}"
         if self.w:
-            return f"poly{self.deg}+sin(P={2 * math.pi / self.w:.0f}s)"
-        return f"poly{self.deg}"
+            out += f"+sin(P={2 * math.pi / self.w:.0f}s)"
+        if self.spin:
+            out += "+spin"
+        return out
 
 
-def _candidates(tc, R, h_max):
+def _candidates(tc, R, h_max, spin=None):
     """Candidate RTT models: polynomials of degree 1..3 and, when the
     session is long and dense enough, polynomial (deg 1..2) + one sinusoid
     whose period is searched over [4 * median spacing, span]. Periods that
     put w*h near pi/2 (where the sum->difference transfer blows up) are
-    skipped: those components are not observable from two-way timing."""
+    skipped: those components are not observable from two-way timing.
+    spin, the server's rotation (rad/s), goes into every candidate."""
     n = len(tc)
     out = []
+    extra = 2 if spin else 0
     for deg in (1, 2, 3):
-        if n - (deg + 1) >= 3:
-            out.append(RttModel(tc, R, deg))
+        if n - (deg + 1 + extra) >= 3:
+            out.append(RttModel(tc, R, deg, spin=spin))
     span = max(tc) - min(tc)
     if n < 10 or span <= 0:
         return out
@@ -176,17 +217,21 @@ def _candidates(tc, R, h_max):
     pmax = span
     if pmin >= pmax:
         return out
+
+    def near(w):  # less than a cycle apart over the session: one sinusoid
+        return spin is not None and abs(w - spin) * span < 2 * math.pi
+
     for deg in (1, 2):
-        if n - (deg + 4) < 3:
+        if n - (deg + 4 + extra) < 3:
             continue
         best = None
         steps = 240
         for i in range(steps + 1):  # log grid, then refine
             P = pmin * (pmax / pmin) ** (i / steps)
             w = 2 * math.pi / P
-            if abs(math.cos(w * h_max)) < 0.3:
+            if abs(math.cos(w * h_max)) < 0.3 or near(w):
                 continue
-            m = RttModel(tc, R, deg, w)
+            m = RttModel(tc, R, deg, w, spin)
             if best is None or m.rss < best.rss:
                 best = m
         if best is None:
@@ -195,13 +240,13 @@ def _candidates(tc, R, h_max):
         for _ in range(30):  # golden-section refine
             a = hi - (hi - lo) * 0.618
             b = lo + (hi - lo) * 0.618
-            if RttModel(tc, R, deg, a).rss < RttModel(tc, R, deg, b).rss:
+            if RttModel(tc, R, deg, a, spin).rss < RttModel(tc, R, deg, b, spin).rss:
                 hi = b
             else:
                 lo = a
         w = (lo + hi) / 2
-        if abs(math.cos(w * h_max)) >= 0.3:
-            out.append(RttModel(tc, R, deg, w))
+        if abs(math.cos(w * h_max)) >= 0.3 and not near(w):
+            out.append(RttModel(tc, R, deg, w, spin))
     return out
 
 
@@ -209,30 +254,40 @@ class Reject(Exception):
     pass
 
 
-def _offset_from(rfit, samples, tc, R, w, t21, rel, frame, timestamp_sigma):
-    """Steps 2-4 for one RTT model. Returns (tags, theta, sig_delta, info)."""
+def _offset_from(rfit, samples, tc, R, w, t21, legs, rel, frame, timestamp_sigma):
+    """Steps 2-4 for one RTT model. R is the light time; legs[i] is the
+    (up, down) send times. Returns (tags, theta, sig_delta, info)."""
     sig_R = max(rfit.rms, 2 * timestamp_sigma)
+    share = FRAME_SHARE[frame]
     deltas, sds = [], []
     for i in range(len(samples)):
-        h = (R[i] + w[i]) / 2
-        deltas.append(-rfit.rho_diff(tc[i], h))
-        sds.append(rfit.rho_diff_sigma(tc[i], h, sig_R))
+        h = (R[i] + sum(legs[i]) + w[i]) / 2
+        # The legs differ by the client's motion: the server's spin, if
+        # modelled, is not the client's.
+        deltas.append(-share * rfit.rho_diff(tc[i], h, server=False))
+        sds.append(share * rfit.rho_diff_sigma(tc[i], h, sig_R, server=False))
     mean_d = sum(deltas) / len(deltas)
     mean_sd = sum(sds) / len(sds)
     # Applied only where significant: near Earth the asymmetry is
     # microseconds and estimating it would only add noise.
-    corrected = frame == "ground" and abs(mean_d) > 2 * mean_sd
+    corrected = share > 0 and abs(mean_d) > 2 * mean_sd
     theta, tags, sig_delta = [], [], []
     for i, s in enumerate(samples):
         if corrected:
             delta, sd = deltas[i], sds[i]
         else:  # residual bias is bounded by the (insignificant) asymmetry
-            delta, sd = 0.0, (abs(deltas[i]) if frame == "ground" else 0.0)
-        d_up = (R[i] + delta) / 2
+            delta, sd = 0.0, abs(deltas[i])
+        d_up = (R[i] + delta) / 2 + legs[i][0]
         theta.append(t21[i] - d_up)
         tags.append(rel(s["t1"]) + d_up)  # epoch of theta, client clock
         sig_delta.append(sd / 2)
     return tags, theta, sig_delta, {"corrected": corrected, "mean_delta": mean_d}
+
+
+def _send_time(sample, size, rate):
+    """How long the bundle took to send at the plan's rate; 0 unknown."""
+    r = sample.get(rate) or 0
+    return sample.get(size, 0) / r if r > 0 else 0.0
 
 
 def _linfit(xs, ys):
@@ -247,19 +302,33 @@ def _linfit(xs, ys):
     return ybar, b, xbar, sres, sxx
 
 
-def estimate(
+def _fit(
     samples,
     frame="ground",
     max_rtt_resid=0.010,
     max_offset_resid=0.010,
     max_freq=MAX_FREQ,
-    min_samples=6,
+    min_samples=8,
     max_sigma=0.020,
     timestamp_sigma=0.0,
     bic_window=6.0,
-    max_outlier_frac=0.2,
+    max_dropped_frac=0.5,
+    server_period=None,
 ):
-    """samples: list of dicts with integer-ns t1..t4.
+    """samples: list of dicts with integer-ns t1..t4, and optionally
+      ok                    False: the probe found the round trip off the
+                            plan; the exchange is left out
+      req_bytes, rate_up    the request's bytes on the link and the plan's
+      rsp_bytes, rate_down  rate (bytes/s), and the reply's: the time each
+                            took to send is taken out of its leg
+    frame: who carries the relative motion along the line of sight (see
+    FRAME_SHARE): "ground", the client, the server at rest; "symmetric",
+    half each; "none", the server, as plain NTP has it.
+    server_period: the server's own period (s), its orbit or its body's
+    rotation. The RTT model then carries a sinusoid at that period, which
+    is taken as the server's motion. It is used only when the session
+    spans an eighth of the period: shorter, a sinusoid can't be told from
+    the client's own motion.
 
     Returns the offset (true - local, s) at two epochs on the client clock:
       tag_local / offset / sigma:           centroid of the measurement
@@ -271,8 +340,11 @@ def estimate(
     largest offset difference between the chosen RTT model and any other
     candidate within bic_window of it.
     Raises Reject if the session does not meet the quality limits."""
-    if frame not in ("ground", "none"):
+    if frame not in FRAME_SHARE:
         raise ValueError(frame)
+    total = len(samples)
+    off_plan = sum(1 for s in samples if not s.get("ok", True))
+    samples = [s for s in samples if s.get("ok", True)]
     if len(samples) < min_samples:
         raise Reject(f"only {len(samples)} samples, need {min_samples}")
     ref_ns = samples[0]["t1"]
@@ -280,41 +352,52 @@ def estimate(
     def rel(ns):  # exact int math, then float
         return (ns - ref_ns) / 1e9
 
-    tc, R, w, t21 = [], [], [], []
+    tc, R, w, t21, legs = [], [], [], [], []
     for s in samples:
+        up = _send_time(s, "req_bytes", "rate_up")
+        down = _send_time(s, "rsp_bytes", "rate_down")
         tc.append((rel(s["t1"]) + rel(s["t4"])) / 2)
-        R.append(((s["t4"] - s["t1"]) - (s["t3"] - s["t2"])) / 1e9)
+        R.append(((s["t4"] - s["t1"]) - (s["t3"] - s["t2"])) / 1e9 - up - down)
         w.append((s["t3"] - s["t2"]) / 1e9)
         t21.append((s["t2"] - s["t1"]) / 1e9)
+        legs.append((up, down))
 
-    # Queuing inside a contact can only *add* delay. Samples whose RTT sits
-    # far above the model (robust 5-sigma, at least 3 ms) are dropped from
-    # the fit, up to max_outlier_frac of the session; beyond that the
-    # session is rejected. (Every request still had to be answered inside
-    # the contact: that is enforced by the probe, not relaxed here.)
-    h_max = max((r + d) / 2 for r, d in zip(R, w))
-    cands = _candidates(tc, R, h_max)
-    if not cands:
-        raise Reject("too few samples for any RTT model")
-    cands.sort(key=lambda m: m.bic)
-    res = [y - cands[0].predict(x) for x, y in zip(tc, R)]
-    med = sorted(res)[len(res) // 2]
-    mad = sorted(abs(r - med) for r in res)[len(res) // 2] * 1.4826
-    cut = max(5 * mad, 0.003)
-    bad = [i for i, r in enumerate(res) if r - med > cut]
-    if len(bad) > max_outlier_frac * len(samples):
-        raise Reject(
-            f"{len(bad)} of {len(samples)} replies delayed > "
-            f"{cut * 1e3:.1f} ms (queuing)"
-        )
-    if bad:
+    # Queuing inside a contact can only *add* delay. Replies whose RTT sits
+    # far above the model (robust 5-sigma, at least 3 ms) are left out and
+    # the models fitted again, in rounds, so that one far-off reply can't
+    # hide another. With those the probe left out, at most max_dropped_frac
+    # of the session may go, and min_samples must stay. (Every request
+    # still had to be answered inside the contact: that is enforced by the
+    # probe, not relaxed here.)
+    h_max = max((r + sum(lg) + d) / 2 for r, lg, d in zip(R, legs, w))
+    spin = None
+    if server_period and max(tc) - min(tc) >= server_period / 8:
+        spin = 2 * math.pi / server_period
+    delayed = 0
+    for rounds in range(MAX_ROUNDS + 1):
+        cands = _candidates(tc, R, h_max, spin)
+        if not cands:
+            raise Reject("too few samples for any RTT model")
+        cands.sort(key=lambda m: m.bic)
+        res = [y - cands[0].predict(x) for x, y in zip(tc, R)]
+        med = sorted(res)[len(res) // 2]
+        mad = sorted(abs(r - med) for r in res)[len(res) // 2] * 1.4826
+        cut = max(5 * mad, 0.003)
+        bad = {i for i, r in enumerate(res) if r - med > cut}
+        if not bad or rounds == MAX_ROUNDS:
+            break
+        delayed += len(bad)
+        if off_plan + delayed > max_dropped_frac * total:
+            raise Reject(
+                f"{off_plan + delayed} of {total} replies held up "
+                f"({off_plan} off the plan, {delayed} delayed > "
+                f"{cut * 1e3:.1f} ms; queuing)"
+            )
         keep = [i for i in range(len(samples)) if i not in bad]
         samples = [samples[i] for i in keep]
-        tc, R, w, t21 = ([v[i] for i in keep] for v in (tc, R, w, t21))
+        tc, R, w, t21, legs = ([v[i] for i in keep] for v in (tc, R, w, t21, legs))
         if len(samples) < min_samples:
-            raise Reject(f"only {len(samples)} samples after dropping delayed ones")
-        cands = _candidates(tc, R, h_max)
-        cands.sort(key=lambda m: m.bic)
+            raise Reject(f"only {len(samples)} samples after leaving out delayed ones")
     rfit = cands[0]
     if rfit.rms > max_rtt_resid:
         raise Reject(
@@ -323,7 +406,7 @@ def estimate(
         )
 
     tags, theta, sig_delta, info = _offset_from(
-        rfit, samples, tc, R, w, t21, rel, frame, timestamp_sigma
+        rfit, samples, tc, R, w, t21, legs, rel, frame, timestamp_sigma
     )
     a, b, tbar, sres, sxx = _linfit(tags, theta)
     if sres > max_offset_resid:
@@ -336,12 +419,12 @@ def estimate(
     # model spread: how much would a comparably plausible RTT model move it?
     spread = 0.0
     freq_spread = 0.0
-    if frame == "ground":
+    if FRAME_SHARE[frame] > 0:
         for m in cands[1:]:
             if m.bic - rfit.bic > bic_window or m.rms > max_rtt_resid:
                 continue
             tg, th, _, _ = _offset_from(
-                m, samples, tc, R, w, t21, rel, frame, timestamp_sigma
+                m, samples, tc, R, w, t21, legs, rel, frame, timestamp_sigma
             )
             a2, b2, tb2, _, _ = _linfit(tg, th)
             spread = max(
@@ -351,12 +434,26 @@ def estimate(
             )
             freq_spread = max(freq_spread, abs(b2 - b))
 
+    # Residuals that wander together (a clock whose frequency changes
+    # during the session, with the temperature over an orbit) tell less
+    # than as many independent ones: with a lag-1 correlation r between
+    # successive residuals, significant at 2/sqrt(n), the n samples count
+    # as n(1-r)/(1+r), and the statistical errors grow to match.
+    order = sorted(range(n), key=lambda i: tags[i])
+    e = [theta[i] - a - b * (tags[i] - tbar) for i in order]
+    ss = sum(x * x for x in e)
+    corr = sum(e[i] * e[i + 1] for i in range(n - 1)) / ss if ss > 0 else 0.0
+    widen = 1.0
+    if corr > 2 / math.sqrt(n):
+        r = min(corr, 0.9)
+        widen = math.sqrt((1 + r) / (1 - r))
+
     # No clock drifts by max_freq, so a frequency beyond it marks a bad
     # session - but only if the session determines the frequency that
     # well. A short one, with ms of timestamp jitter, does not: there the
     # frequency is beyond the limit only if it is so by more than three
     # standard errors and the model spread.
-    freq_tol = (3 * sres / math.sqrt(sxx) if sxx > 0 else 0.0) + freq_spread
+    freq_tol = (3 * widen * sres / math.sqrt(sxx) if sxx > 0 else 0.0) + freq_spread
     if abs(b) > max_freq + freq_tol:
         raise Reject(
             f"frequency error {b * 1e6:.1f} ppm > {max_freq * 1e6:.0f} ppm "
@@ -364,8 +461,12 @@ def estimate(
         )
 
     sys_d = sum(sig_delta) / len(sig_delta)
-    stat_c = sres / math.sqrt(n)
-    stat_l = sres * math.sqrt(1 / n + (t_last - tbar) ** 2 / sxx) if sxx > 0 else stat_c
+    stat_c = widen * sres / math.sqrt(n)
+    stat_l = (
+        widen * sres * math.sqrt(1 / n + (t_last - tbar) ** 2 / sxx)
+        if sxx > 0
+        else stat_c
+    )
     sigma = math.sqrt(stat_c**2 + sys_d**2 + spread**2)
     sigma_last = math.sqrt(stat_l**2 + sys_d**2 + spread**2)
     if sigma > max_sigma:
@@ -387,12 +488,19 @@ def estimate(
         "asymmetry_corrected": info["corrected"],
         "asymmetry_mean": info["mean_delta"],
         "offset_resid": sres,
+        "resid_corr": corr,
         "range_rate_mps": 0.5 * rfit.slope(tc[-1]) * C,
-        "rtt_last": R[-1],
+        "rtt_last": R[-1] + sum(legs[-1]),
         "n": n,
-        "delayed_dropped": len(bad),
+        "off_plan_dropped": off_plan,
+        "delayed_dropped": delayed,
+        "send_time_correction": sum((d - u) / 2 for u, d in legs) / n,
         "frame": frame,
-        "plain_ntp_offset_mean": sum(x - r / 2 for x, r in zip(t21, R)) / len(R),
+        "server_period_fitted": spin is not None,
+        "plain_ntp_offset_mean": sum(
+            x - (r + sum(lg)) / 2 for x, r, lg in zip(t21, R, legs)
+        )
+        / n,
     }
 
 
@@ -470,9 +578,61 @@ def apply(est, delta_utc, args):
     return f"sample sent to chrony ({args.sock})", age
 
 
+def estimate(samples, server_period=None, **kw):
+    """The session's offset; see _fit() for samples, the arguments and
+    the result. server_period: the server's own period (s), if it moves
+    periodically about the body in whose frame the offset is wanted: a
+    relay's orbit, or a station's rotation (86164.1 s on Earth). In that
+    frame, taking the server as at rest is off by rho*u/c, u its speed
+    along the line of sight.
+
+    Fitted both ways: with the server at rest, and with a sinusoid at
+    server_period taken as the server's motion. The latter is used if its
+    sigma is the smaller, or if the two differ by more than three times
+    its sigma: the difference is then what taking the server as at rest
+    costs, not noise. Where the session spans little of the period, the
+    sinusoid can't be told from the client's own motion, and its sigma
+    says so.
+    Adds frame_correction (the difference, s) and server_period_used."""
+    try:
+        rest, why = _fit(samples, **kw), None
+    except Reject as e:
+        rest, why = None, e
+    moved = None
+    if server_period:
+        try:
+            moved = _fit(samples, server_period=server_period, **kw)
+        except Reject:
+            pass
+    if moved is None or not moved["server_period_fitted"]:
+        if rest is None:
+            raise why
+        rest.update(frame_correction=None, server_period_used=False)
+        return rest
+    if rest is None:
+        moved.update(frame_correction=None, server_period_used=True)
+        return moved
+    d = moved["offset"] - (
+        rest["offset"] + rest["freq"] * (moved["tag_local"] - rest["tag_local"])
+    )
+    use = moved["sigma"] < rest["sigma"] or abs(d) > 3 * moved["sigma"]
+    out = moved if use else rest
+    out.update(frame_correction=d, server_period_used=use)
+    return out
+
+
+def probe_command(args, peer_eid):
+    """The probe's command line. With --server-period, a session spans
+    an orbit, if one fits into the probe's longest session."""
+    cmd = [args.bptime, "probe", args.eid, peer_eid]
+    if args.server_period and args.server_period <= MAX_SPAN:
+        cmd += ["--min-span", f"{args.server_period:.0f}"]
+    return cmd
+
+
 def session(args, peer_eid):
     p = subprocess.run(
-        [args.bptime, "probe", args.eid, peer_eid],
+        probe_command(args, peer_eid),
         capture_output=True,
         text=True,
         timeout=args.probe_timeout,
@@ -488,6 +648,13 @@ def session(args, peer_eid):
         "windows": sess.get("windows", 1),
         "received": sess["received"],
         "first_rtt": sess["first_rtt"],
+        "min_interval": sess.get("min_interval"),
+        "min_span": sess.get("min_span"),
+        "span": (
+            (sess["samples"][-1]["t1"] - sess["samples"][0]["t1"]) / 1e9
+            if sess.get("samples")
+            else 0.0
+        ),
         "stopped_because": sess["stopped_because"],
     }
     if not sess["ok"]:
@@ -495,7 +662,8 @@ def session(args, peer_eid):
         return out, sess
     try:
         est = estimate(
-            [s for s in sess["samples"] if s["ok"]],
+            sess["samples"],
+            server_period=args.server_period,
             min_samples=args.min_samples,
             max_sigma=args.max_sigma,
         )
@@ -510,9 +678,14 @@ def session(args, peer_eid):
         freq_ppm=est["freq"] * 1e6,
         rtt_model=est["rtt_model"],
         model_spread=est["model_spread"],
+        off_plan_dropped=est["off_plan_dropped"],
         delayed_dropped=est["delayed_dropped"],
+        send_time_correction=est["send_time_correction"],
+        resid_corr=est["resid_corr"],
         asymmetry_corrected=est["asymmetry_corrected"],
         asymmetry_mean=est["asymmetry_mean"],
+        frame_correction=est["frame_correction"],
+        server_period_used=est["server_period_used"],
         plain_ntp_offset=est["plain_ntp_offset_mean"],
         sample_age=age,
         action=action,
@@ -520,10 +693,23 @@ def session(args, peer_eid):
     return out, sess
 
 
+def sources(nb, args):
+    """The neighbors to sync with and their EIDs, in the order to try them:
+    the --peer sources in the order given, else every neighbor, nearest (by
+    plan OWLT) first."""
+    if args.peers:
+        by_node = {n["node"]: n for n in nb["neighbors"]}
+        return [(by_node[node], eid) for node, eid in args.peers if node in by_node]
+    return [
+        (n, f"ipn:{n['node']}.{args.service}")
+        for n in sorted(nb["neighbors"], key=lambda n: n["owlt"] or 0)
+    ]
+
+
 def pick(nb, passes, own_node, args):
-    """The neighbor to sync with now, nearest (by plan OWLT) first, or None."""
+    """The neighbor to sync with now and its EID, or None."""
     now = nb["now"]
-    for n in sorted(nb["neighbors"], key=lambda n: n["owlt"] or 0):
+    for n, eid in sources(nb, args):
         key = (n["node"], n["contact_start"])
         if n["node"] == own_node or n["in_until"] <= now:
             continue  # no contact back
@@ -538,7 +724,7 @@ def pick(nb, passes, own_node, args):
             continue
         if st["last_ok"] is None and st["tries"] >= MAX_TRIES:
             continue
-        return key, n, st
+        return key, n, st, eid
     return None
 
 
@@ -553,6 +739,24 @@ def main():
         type=int,
         default=123,
         help="service number on which neighbors run `bptime serve`",
+    )
+    ap.add_argument(
+        "--peer",
+        action="append",
+        default=[],
+        metavar="EID",
+        help="a time source, ipn:<node>.<service>; may be given more than "
+        "once, tried in the order given (default: every neighbor, nearest "
+        "first, on --service)",
+    )
+    ap.add_argument(
+        "--server-period",
+        type=float,
+        metavar="S",
+        help="the time sources' own period (s), if they orbit (a relay "
+        "orbiter's orbit): sessions then span an orbit (up to 12 h), and "
+        "the orbit is taken out, giving the time in the frame of the body "
+        "it orbits (default: the source taken as at rest)",
     )
     ap.add_argument("--sock", default="/run/chrony.bptime.sock")
     ap.add_argument(
@@ -581,7 +785,7 @@ def main():
         default=3.0,
         help="don't start a session with less contact left (s)",
     )
-    ap.add_argument("--min-samples", type=int, default=6)
+    ap.add_argument("--min-samples", type=int, default=8)
     ap.add_argument("--max-sigma", type=float, default=0.020)
     ap.add_argument(
         "--max-sample-age",
@@ -592,10 +796,17 @@ def main():
     ap.add_argument("--probe-timeout", type=float, default=12 * 3600)
     args = ap.parse_args()
     own_node, _ = eid_parts(args.eid)
+    args.peers = [(eid_parts(eid)[0], eid) for eid in args.peer]
 
     # (node, contact_start) -> {"tries", "last_ok", "retry_at", "dead"}
     passes = {}
-    log(event="start", eid=args.eid, service=args.service)
+    log(
+        event="start",
+        eid=args.eid,
+        service=args.service,
+        peers=args.peer,
+        server_period=args.server_period,
+    )
     while True:
         try:
             nb = neighbors(args.bptime)
@@ -614,8 +825,7 @@ def main():
             time.sleep(args.poll)
             continue
 
-        _key, n, st = chosen
-        peer = f"ipn:{n['node']}.{args.service}"
+        _key, n, st, peer = chosen
         log(
             event="session_start",
             peer=peer,

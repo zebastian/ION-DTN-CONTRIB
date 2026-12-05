@@ -1,0 +1,7 @@
+1 100
+# To engine 2 by way of the delay proxy.  An aggregation size limit of
+# one byte closes each block as soon as a bundle is in it: bptime's
+# timestamps would otherwise include up to the aggregation time limit
+# on each leg.  64 sessions each way: a burst keeps some 16 in flight.
+a span 2 64 64 1400 1 1 'udplso 127.0.0.1:4972'
+s 'udplsi 127.0.0.1:4961'

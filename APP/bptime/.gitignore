@@ -18,7 +18,10 @@ tests/*/ion_nodes
 tests/*/*.out
 tests/*/*.json
 tests/*/*.pid
-tests/*/plan.ionrc
+tests/*/*.ionrc
+tests/*/*.sizes
+tests/*/outage
+tests/*/check.out
 tests/*/*/ion.log
 tests/*/*/*.out
 tests/*/*/*.pid

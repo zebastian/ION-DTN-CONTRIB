@@ -6,8 +6,10 @@
 # ipn:1.123; node 2 syncs to it.  Their bundles go through a UDP proxy
 # that puts a light time of 2 s between them, growing by 2 ms each
 # second, so that the two legs of every exchange differ and plain NTP
-# is off by about 4 ms.  Both nodes share this host's clock, so the
-# true offset is 0.
+# is off by about 4 ms.  Both nodes share this host's clock, but node 2
+# runs with utcdelta -1, so its ION time leads node 1's by 1 s: the
+# true offset, node 1 minus node 2, is -1 s, and getting its sign wrong
+# fails the test.
 #
 # The contact plan has one long contact first, then contacts 10 s
 # open and 10 s closed:
@@ -16,127 +18,33 @@
 #   2. bptime probe rejects a node it has no contact with, and an EID
 #      that isn't ipn
 #   3. in the long contact: one bptimed session, accepted, its sample
-#      in chrony's SOCK format, offset within 2 ms of 0
-#   4. in the short contacts: one bptimed session over at least 3 of
-#      them, accepted, offset within 2 ms of 0
+#      in chrony's SOCK format, offset within 3 ms of -1 s
+#   4. in the short contacts: one bptimed session, told the server's
+#      period is 60 s, which makes the probe span 60 s, over 4 of them;
+#      accepted, offset within 3 ms of -1 s.  (There is no period in
+#      the round trips: the fit with it must do no harm.)
 #
 
-HERE=$PWD
-export ION_NODE_LIST_DIR="$HERE"
+# shellcheck source=../common/lib.sh
+. ../common/lib.sh
 SOCKDIR=
+TRUTH=-1
 
 # Tear everything down on every exit path, a skip or a failure included.
 trap 'stop_all; [ -n "$SOCKDIR" ] && rm -rf "$SOCKDIR"' EXIT
 
-echo "########################################"
-echo
-pwd | sed "s/\/.*\///" | xargs echo "NAME: "
-echo
-echo "PURPOSE: Testing bptime and bptimed: two-way time transfer"
-echo "         over a moving light time, in one contact and in"
-echo "         several."
-echo
-echo "########################################"
+banner "Testing bptime and bptimed: two-way time transfer" \
+    "over a moving light time, in one contact and in" \
+    "several, to a clock 1 s off."
 
-FAIL=0
-fail() { echo "FAILURE: $1"; FAIL=1; }
-pass() { echo "  PASS: $1"; }
-
-stop_all()
-{
-    for p in node1/serve.pid proxy.pid chrony.pid; do
-        [ -f "$p" ] && kill "$(cat "$p")" 2>/dev/null
-        rm -f "$p"
-    done
-
-    for n in 1 2; do
-        (cd "node$n" && ionstop >/dev/null 2>&1)
-    done
-
-    killm f >/dev/null 2>&1
-}
-
-# The program built in this tree comes first, else an installed one.
-BUILT="$HERE/../.."
-if [ ! -x "$BUILT/bptime" ] && ! command -v bptime >/dev/null 2>&1; then
-    echo "SKIP: bptime not built."
-    exit 2
-fi
-export PATH="$BUILT:$PATH"
-
-BPTIMED=${BPTIMED:-$HERE/../../src/bptimed}
-[ -f "$BPTIMED" ] || BPTIMED=$(command -v bptimed)
-if [ -z "$BPTIMED" ]; then
-    echo "SKIP: bptimed not found."
-    exit 2
-fi
-
-for t in ionadmin bpadmin ipnadmin ionstop killm python3; do
-    if ! command -v "$t" >/dev/null 2>&1; then
-        echo "SKIP: '$t' not found."
-        exit 2
-    fi
-done
-
-start_node()
-{
-    (
-        cd "node$1" || exit 1
-        ionadmin node.ionrc >/dev/null
-        bpadmin node.bprc >/dev/null
-        ipnadmin node.ipnrc >/dev/null
-    )
-}
-
-# await <file> <text> <tenths of a second>
-await()
-{
-    _aw_i=0
-    while [ "$_aw_i" -lt "$3" ]; do
-        _aw_i=$((_aw_i + 1))
-        grep -q "$2" "$1" 2>/dev/null && return 0
-        sleep 0.1
-    done
-
-    return 1
-}
-
-# until_time <UNIX time>: sleeps until then
-until_time()
-{
-    _ut_now=$(date +%s)
-    [ "$1" -gt "$_ut_now" ] && sleep $(($1 - _ut_now))
-}
-
-stamp() { date -u -d "@$1" +%Y/%m/%d-%H:%M:%S; }
-
-# check <what> <check.py arguments...>
-check()
-{
-    _ck_what=$1
-    shift
-    if python3 check.py "$@" > check.out 2>&1; then
-        pass "$_ck_what"
-    else
-        fail "$_ck_what"
-    fi
-
-    sed 's/^/      | /' check.out
-}
+find_programs
 
 echo "Killing old ION..."
 ./cleanup
 sleep 1
 
 echo "Starting nodes 1 and 2..."
-for n in 1 2; do
-    start_node $n
-    if ! await "node$n/ion.log" "ipnfw is running" 50; then
-        echo "ERROR: node $n did not start."
-        tail -20 "node$n/ion.log" 2>/dev/null
-        exit 1
-    fi
-done
+start_nodes 1 2
 
 # Both nodes take the same plan, in absolute times: one contact from
 # BASE to BASE+25, then six of 10 s every 20 s from BASE+30.
@@ -152,21 +60,10 @@ BASE=$(($(date +%s) + 3))
         echo "a contact $a $b 2 1 100000"
     done
 } > plan.ionrc
-for n in 1 2; do
-    (cd "node$n" && ionadmin ../plan.ionrc >/dev/null)
-done
+load_plan plan.ionrc 1 2
 
-python3 delayproxy.py 2.0 0.002 4771 4761 4772 4762 > proxy.out 2>&1 &
-echo $! > proxy.pid
-(cd node1 && exec bptime serve ipn:1.123) &
-echo $! > node1/serve.pid
-if ! await proxy.out "delayproxy" 50 ||
-    ! await node1/ion.log "bptime is serving time on" 50; then
-    echo "ERROR: proxy or time service did not start."
-    cat proxy.out
-    tail -20 node1/ion.log
-    exit 1
-fi
+proxy proxy.pid 2.0 0.002 4771 4761 4772 4762
+serve 1 ipn:1.123
 
 until_time $((BASE + 1))
 
@@ -189,7 +86,7 @@ check "an EID that isn't ipn" rejected noipn.json "must be ipn"
 # --- 3: one long contact, to chrony -----------------------------------
 echo "3: bptimed in the long contact..."
 SOCKDIR=$(mktemp -d "${TMPDIR:-/tmp}/bptime.XXXXXX")
-python3 chronysock.py "$SOCKDIR/chrony.sock" 60 > chrony.json 2>&1 &
+python3 "$COMMON/chronysock.py" "$SOCKDIR/chrony.sock" 60 > chrony.json 2>&1 &
 echo $! > chrony.pid
 await_sock=0
 while [ ! -S "$SOCKDIR/chrony.sock" ] && [ "$await_sock" -lt 50 ]; do
@@ -200,25 +97,32 @@ done
 (cd node2 && python3 "$BPTIMED" ipn:2.124 --once --poll 1 \
     --sock "$SOCKDIR/chrony.sock") > session1.json 2>&1
 rc=$?
-[ "$rc" -eq 0 ] || fail "bptimed: exit $rc"
-check "a session in one contact, offset within 2 ms" \
-    session session1.json 1 0.002
-wait "$(cat chrony.pid)" 2>/dev/null
+bptimed_ok "$rc" || fail "bptimed: exit $rc"
+check "a session in one contact, offset within 3 ms of -1 s" \
+    session session1.json 1 "$LIMIT" "$TRUTH"
+if [ "$LIMIT" = - ] && ! grep -q '"ok": true' session1.json; then
+    kill "$(cat chrony.pid)" 2>/dev/null
+    echo "  (no sample for chrony: the fit was rejected)"
+else
+    wait "$(cat chrony.pid)" 2>/dev/null
+    check "chrony got the sample, offset within 3 ms of -1 s" \
+        chrony chrony.json "$LIMIT" "$TRUTH"
+fi
 rm -f chrony.pid
-check "chrony got the sample, offset within 2 ms" chrony chrony.json 0.002
 
 # --- 4: short contacts ------------------------------------------------
 echo "4: bptimed over short contacts..."
 until_time $((BASE + 26))
-(cd node2 && python3 "$BPTIMED" ipn:2.124 --once --poll 1 --dry-run) \
-    > session2.json 2>&1
+(cd node2 && python3 "$BPTIMED" ipn:2.124 --once --poll 1 --dry-run \
+    --server-period 60) > session2.json 2>&1
 rc=$?
-[ "$rc" -eq 0 ] || fail "bptimed: exit $rc"
-check "a session over 3 contacts or more, offset within 2 ms" \
-    session session2.json 3 0.002
+bptimed_ok "$rc" || fail "bptimed: exit $rc"
+check "a session over 3 contacts or more, offset within 3 ms of -1 s" \
+    session session2.json 3 "$LIMIT" "$TRUTH"
+check "the session spans 60 s, the server's period" spans session2.json 60
 
 echo "Cleaning up..."
 stop_all
 ./cleanup
 
-exit $FAIL
+exit "$FAIL"

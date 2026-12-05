@@ -143,6 +143,26 @@ double bptimeContactStart(const BptimePlan *plan, uint64_t from, uint64_t to,
 	return start;
 }
 
+double bptimeRate(const BptimePlan *plan, uint64_t from, uint64_t to, double t)
+{
+	const BptimeContact *c;
+	double		     rate = 0.0;
+	int		     i;
+
+	for (i = 0; i < plan->nContacts; i++)
+	{
+		c = &plan->contacts[i];
+		if (c->from == from && c->to == to && c->start <= t &&
+				t < c->end && bptimeUsable(&plan->use, c) &&
+				c->rate > 0.0 && (rate == 0.0 || c->rate < rate))
+		{
+			rate = c->rate;
+		}
+	}
+
+	return rate;
+}
+
 static double rangeOwlt(const BptimePlan *plan, uint64_t from, uint64_t to,
 		double t)
 {
@@ -172,7 +192,7 @@ static int sameContact(const BptimeContact *x, const BptimeContact *y)
 {
 	return x->from == y->from && x->to == y->to && x->start == y->start &&
 			x->end == y->end && x->confidence == y->confidence &&
-			x->type == y->type;
+			x->type == y->type && x->rate == y->rate;
 }
 
 static int sameRange(const BptimeRange *x, const BptimeRange *y)

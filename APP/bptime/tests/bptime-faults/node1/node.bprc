@@ -1,0 +1,10 @@
+1
+a scheme ipn 'ipnfw' 'ipnadminep'
+a endpoint ipn:1.0 q
+# The time service: bptime serve answers on it.
+a endpoint ipn:1.123 q
+a protocol udp 1400 100
+a induct  udp 127.0.0.1:4861 udpcli
+# To node 2 by way of the delay proxy.
+a outduct udp 127.0.0.1:4872 udpclo
+s

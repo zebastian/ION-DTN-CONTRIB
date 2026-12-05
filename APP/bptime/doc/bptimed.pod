@@ -4,8 +4,10 @@ bptimed - contact-triggered time sync for an ION-DTN node
 
 =head1 SYNOPSIS
 
-B<bptimed> [B<--service> I<n>] [B<--sock> I<path>] [B<--direct>
-[B<--use-freq>]] [B<--dry-run>] [B<--once>] I<own endpoint ID>
+B<bptimed> [B<--service> I<n> | B<--peer> I<endpoint ID>...]
+[B<--server-period> I<s>]
+[B<--sock> I<path>] [B<--direct> [B<--use-freq>]] [B<--dry-run>]
+[B<--once>] I<own endpoint ID>
 
 =head1 DESCRIPTION
 
@@ -14,18 +16,34 @@ contacts.  Every few seconds it asks B<bptime neighbors> which neighbors
 the node is in contact with.  When a contact to one opens, it runs one
 session with B<ipn:>I<neighbor>B<.>I<service> through B<bptime probe>,
 from I<own endpoint ID>, nearest neighbor (by the plan's light time)
-first.  It fits each accepted session and hands the offset to chrony's
-SOCK refclock, or steps the clock.
+first; with B<--peer>, only with the sources named, in the order given.
+It fits each accepted session and hands the offset to chrony's SOCK
+refclock, or steps the clock.
 
-The fit models the round-trip time over the session: polynomials and,
-for long sessions, one sinusoid whose period it finds in the data (an
-orbit, with no ephemeris).  From the model it splits each round trip
-into its two legs, which differ when the distance changes, and it
-reports an uncertainty that includes how far any other plausible model
-would move the result.  A session whose uncertainty is above 20 ms is
-rejected, and so is one whose frequency is off by more than 500 ppm,
-more than the session's own frequency uncertainty: no clock drifts that
-fast.
+The fit first takes out of each leg the time its bundle took to send at
+the contact plan's rate, for the bytes ION reckons it takes: two-way
+timing alone can't tell slow command uplinks and fast downlinks from a
+clock offset.  It models the round-trip time over the session:
+polynomials and, for long sessions, one sinusoid whose period it finds
+in the data (an orbit, with no ephemeris).  Replies far above the model
+(queued) are left out, round by round; with those the probe left out, at
+most half the session, and 8 exchanges must stay.  From the model it
+splits each round trip into its two legs, which differ when the distance
+changes, and it reports an uncertainty that includes how far any other
+plausible model would move the result, and that grows when successive
+residuals are correlated (a clock whose frequency changes during the
+session).  A session whose uncertainty is above 20 ms is rejected, and
+so is one whose frequency is off by more than 500 ppm, more than the
+session's own frequency uncertainty: no clock drifts that fast.
+
+The split takes the server as at rest: two-way timing sees how the
+distance changes, not which node moves.  In a frame in which the server
+moves at I<u> along the line of sight, the offset differs by
+I<rho>*I<u>/I<c>, I<rho> the one-way light time: microseconds near
+Earth, up to a few ms at Mars or Jupiter against the frame of the body a
+ground station turns with, tens of ms against the solar system's.  With
+B<--server-period>, sessions with a server that orbits span its orbit,
+and the orbit is taken out.
 
 There is one session per contact pass and another every 6 h in a long
 pass.  A rejected session is retried up to three times in the pass; a
@@ -41,6 +59,28 @@ B<bptimed> logs one line of JSON per event to standard output.
 
 The service number on which the neighbors run B<bptime serve>
 (default 123).
+
+=item B<--peer> I<endpoint ID>
+
+A time source, B<ipn:>I<node>B<.>I<service>; may be given more than once.
+Sources are tried in the order given, and no other neighbor is.  Name
+them where a nearer neighbor serves no time, as a relay's lander does
+for its orbiter.
+
+=item B<--server-period> I<s>
+
+The sources' own period, in seconds, if they orbit: a relay orbiter's
+orbital period.  Each session then spans that period at least, over as
+many contacts as it takes (B<bptime probe --min-span>), and the
+round-trip model carries a sinusoid at that period, taken as the
+server's motion, which gives the time in the frame of the body it
+orbits.  The result is used if its uncertainty is below that of the
+server taken as at rest, or if the two differ by more than three times
+its uncertainty.  A period over 12 h, the longest session, doesn't
+lengthen sessions, and the sinusoid is fitted only where a session spans
+an eighth of it: a station turning with its planet is left at rest.  The
+log's B<span> is the session's, B<frame_correction> the difference
+between the two results, and B<server_period_used> says which was used.
 
 =item B<--sock> I<path>
 
@@ -68,7 +108,7 @@ Exit after the first session: 0 if it was accepted, 2 if not.
 
 Tuning, for tests: B<--bptime> I<program> (default B<$BPTIME>, else
 B<bptime> on the B<PATH>), B<--poll> I<s> (5), B<--resync> I<s> (21600),
-B<--min-window> I<s> (3), B<--min-samples> I<n> (6), B<--max-sigma> I<s>
+B<--min-window> I<s> (3), B<--min-samples> I<n> (8), B<--max-sigma> I<s>
 (0.020), B<--max-sample-age> I<s> (4096), B<--probe-timeout> I<s> (43200).
 
 =head1 CHRONY

@@ -1,0 +1,13 @@
+1
+a scheme ipn 'ipnfw' 'ipnadminep'
+a endpoint ipn:2.0 q
+# The orbiter serves time to the lander...
+a endpoint ipn:2.123 q
+# ...and syncs its own to Earth.
+a endpoint ipn:2.124 q
+a protocol udp 1400 100
+a induct  udp 127.0.0.1:5062 udpcli
+# To Earth, and to the lander 50 ms away, each by way of a delay proxy.
+a outduct udp 127.0.0.1:5071 udpclo
+a outduct udp 127.0.0.1:5082 udpclo
+s

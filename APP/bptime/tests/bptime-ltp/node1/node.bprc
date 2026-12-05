@@ -1,0 +1,9 @@
+1
+a scheme ipn 'ipnfw' 'ipnadminep'
+a endpoint ipn:1.0 q
+# The time service: bptime serve answers on it.
+a endpoint ipn:1.123 q
+a protocol ltp 1400 100
+a induct ltp 1 ltpcli
+a outduct ltp 2 ltpclo
+s

@@ -1,0 +1,105 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 Sebastian Jennen
+#
+# bptime over LTP, the convergence layer of deep-space links: node 1
+# serves time, node 2 syncs to it, 2 s apart through a UDP proxy that
+# carries the LTP segments.  Each span closes a block as soon as a
+# bundle is in it (see node.ltprc): with aggregation, bptime's
+# timestamps would include up to a second's wait on each leg.
+#
+#   1. without loss: a session, fitted as bptimed would, within 5 ms.
+#      LTP adds 10 to 35 ms on each leg, varying, more than UDP's few,
+#      so the limit is wider than the other tests' 3 ms.  Now and then
+#      it holds a request back by a few hundred ms; the fit leaves such
+#      exchanges out, and if too many are, rejects the session.  bptimed
+#      would try again, and so does the test, up to three times, but
+#      only after a rejected fit
+#   2. the first request's data segment lost: LTP sends it again when
+#      its checkpoint timer runs out, and that exchange takes some 8 s
+#      instead of 4.  bptime leaves it out, as any round trip 3 s off
+#      the plan, and the rest of the session is fitted, within 5 ms.
+#      The proxy picks the segment by its size (requests take 144
+#      bytes, LTP's reports 6 to 15), after waiting for the first
+#      session's LTP traffic to end: the report of its last reply,
+#      acknowledged 4 s after the reply arrives
+#
+
+# shellcheck source=../common/lib.sh
+. ../common/lib.sh
+
+trap 'stop_all' EXIT
+
+banner "Testing bptime and bptimed over LTP, without loss" \
+    "and with a segment lost."
+
+NEED=ltpadmin
+find_programs
+
+echo "Killing old ION..."
+./cleanup
+sleep 1
+
+echo "Starting nodes 1 and 2..."
+start_nodes 1 2
+
+BASE=$(($(date +%s) + 3))
+{
+    echo "a range +0 +3600 1 2 2"
+    echo "a contact $(stamp "$BASE") $(stamp $((BASE + 300))) 1 2 100000"
+    echo "a contact $(stamp "$BASE") $(stamp $((BASE + 300))) 2 1 100000"
+} > plan.ionrc
+load_plan plan.ionrc 1 2
+
+proxy proxy.pid 2.0 0 4971 4961 4972 4962
+serve 1 ipn:1.123
+
+until_time $((BASE + 1))
+
+# --- 1: without loss --------------------------------------------------
+echo "1: a session over LTP..."
+if [ "$LIMIT" = - ]; then
+    LTP_LIMIT=-
+else
+    LTP_LIMIT=0.005
+fi
+tries=1
+while :; do
+    (cd node2 && bptime probe ipn:2.124 ipn:1.123) > clean.json 2>&1
+    rc=$?
+    if [ "$rc" -ne 0 ] || [ "$LTP_LIMIT" = - ] || [ "$tries" -ge 3 ]; then
+        break
+    fi
+    python3 "$COMMON/check.py" fitted clean.json "$BPTIMED" "$LTP_LIMIT" \
+        > check.out 2>&1
+    grep -q "^fit rejected" check.out || break
+    echo "  try $tries: $(grep "^fit rejected" check.out); again..."
+    tries=$((tries + 1))
+    sleep 2
+done
+[ "$rc" -eq 0 ] || fail "a session over LTP: exit $rc"
+check "a session over LTP, fitted as bptimed would, within 5 ms" \
+    fitted clean.json "$BPTIMED" "$LTP_LIMIT"
+
+# --- 2: a segment lost ----------------------------------------------
+echo "2: the first request's segment lost..."
+sleep 8
+kill "$(cat proxy.pid)" 2>/dev/null
+rm -f proxy.pid
+sleep 1
+proxy proxy.pid 2.0 0 4971 4961 4972 4962 --drop up:1:100 \
+    --sizes "$HERE/lossy.sizes"
+(cd node2 && bptime probe ipn:2.124 ipn:1.123) > lossy.json 2>&1
+rc=$?
+[ "$rc" -eq 0 ] || fail "a segment lost: exit $rc, not 0"
+check "the proxy dropped the segment" dropped lossy.sizes
+check "the exchange sent again, 3 s off the plan, is left out" \
+    offplan lossy.json 0
+check "the rest, fitted as bptimed would, within 5 ms" \
+    fitted lossy.json "$BPTIMED" "$LTP_LIMIT"
+
+echo "Cleaning up..."
+stop_all
+./cleanup
+
+exit "$FAIL"

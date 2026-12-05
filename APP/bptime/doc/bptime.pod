@@ -44,15 +44,20 @@ none).
 
 Runs one session with the direct neighbor I<peer endpoint ID>, which must
 be an B<ipn> endpoint, and prints it as one line of JSON: every exchange
-with its t1 to t4, its round-trip time and the contact it was sent in;
-whether the session was accepted, and if not, why.
+with its t1 to t4, its round-trip time and the contact it was sent in,
+the bytes its request and reply take on the link as ION reckons them
+against a contact's volume, the plan's rates each way, and whether it is
+left out and why; whether the session was accepted, and if not, why.
 
 =back
 
 A session sizes itself.  One request goes out at once, more at doubling
 gaps until the first reply gives the round-trip time (RTT), then one
 every max(RTT/8, 0.25 s) until the burst spans at least twice the RTT and
-holds at least 16 requests.  A request goes out only while the contact to
+holds at least 16 requests.  On a slow link the requests go out further
+apart: never closer than twice the time the longer of a request and a
+reply takes to send at the plan's rates, so that none waits behind the
+one before.  A request goes out only while the contact to
 the peer is open and the contact back will be open for the reply, and
 never in the first 2 s of a contact.  If the contact closes first, the
 session pauses and goes on in the next contact with the peer, as long as
@@ -61,8 +66,10 @@ a session split like this goes on until it has used at least 3 contacts.
 
 A session is rejected if a request goes unanswered or is answered twice,
 if a request left outside the contact to the peer or a reply outside the
-contact back, if a round-trip time differs from what the plan's ranges
-give by more than 3 s, or if the plan between the two nodes changed.
+contact back, or if the plan between the two nodes changed.  An exchange
+whose round-trip time differs from what the plan's ranges give by more
+than 3 s (a segment sent again, a bundle held back) is left out; if most
+are, the session is rejected, as its path is not the plan's.
 
 Requests and replies are text, one per bundle, sent at expedited
 priority:
@@ -72,14 +79,16 @@ priority:
 
 =head1 OPTIONS
 
-The options of B<probe> are tuning knobs for tests; the defaults need no
-change.
+The options of B<probe> are tuning knobs for tests, but for
+B<--min-span>, which B<bptimed --server-period> sets; the defaults need
+no change.
 
 =over 4
 
 =item B<--min-interval> I<s>
 
-Shortest time between requests (default 0.25).
+Shortest time between requests (default 0.25), unless the plan's rates
+ask for more.
 
 =item B<--min-samples> I<n>
 
@@ -106,13 +115,22 @@ Longest pause between two contacts of a session (default 7200).
 
 Longest session (default 43200).
 
+=item B<--min-span> I<s>
+
+Time the session spans at least, from its first request to its last
+(default 0): it goes on over as many contacts as that takes.  Requests
+are then at least I<s>/256 apart, so that the span takes at most half of
+the 512 a session may hold.  A span longer than B<--max-duration> ends
+there.
+
 =item B<--min-arcs> I<n>
 
 Contacts a split session uses at least (default 3).
 
 =item B<--rtt-tol> I<s>
 
-How far a round trip may be from the plan's ranges (default 3).
+How far a round trip may be from the plan's ranges before its exchange is
+left out (default 3).
 
 =item B<--min-confidence> I<c>
 

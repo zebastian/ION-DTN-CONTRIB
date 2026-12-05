@@ -2,9 +2,9 @@
 # SPDX-License-Identifier: MIT
 # SPDX-FileCopyrightText: 2026 Sebastian Jennen
 export ION_NODE_LIST_DIR="$PWD"
-for p in node1/serve.pid proxy.pid chrony.pid; do
+for p in ./*.pid node*/*.pid; do
     [ -f "$p" ] && kill "$(cat "$p")" >/dev/null 2>&1
 done
 killm f >/dev/null 2>&1
 rm -f ion.log ion_nodes node*/ion.log node*/*.pid ./*.pid ./*.out ./*.json \
-    plan.ionrc
+    ./*.sizes ./*.ionrc outage

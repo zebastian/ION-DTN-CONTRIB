@@ -20,10 +20,12 @@ bptime_LDADD = $(ION_LIBS) -lpthread -lm
 # The message codec and the contact-plan checks need no ION, so their
 # tests build with the source dir alone.  The simulation runs bptimed's
 # estimator over sessions with exact light times, from low Earth orbit
-# to Mars.
+# to Jupiter; the frame simulation, over both nodes moving in an inertial
+# frame, against the time in that frame.
 
 check_PROGRAMS = bptime_msg_test bptime_plan_test
-TESTS = bptime_msg_test bptime_plan_test tests/bptime_sim_test.py
+TESTS = bptime_msg_test bptime_plan_test tests/bptime_sim_test.py \
+	tests/bptime_frame_sim.py
 bptime_msg_test_SOURCES = tests/bptime_msg_test.c src/bptime_msg.c
 bptime_msg_test_CPPFLAGS = -I$(srcdir)/src
 bptime_plan_test_SOURCES = tests/bptime_plan_test.c src/bptime_plan.c
@@ -92,6 +94,7 @@ EXTRA_DIST = \
 	README.md \
 	install-deps.sh \
 	tests/bptime_sim_test.py \
+	tests/bptime_frame_sim.py \
 	tests/fuzz/corpus/msg/request \
 	tests/fuzz/corpus/msg/reply \
 	tests/fuzz/corpus/msg/extremes \
@@ -99,12 +102,13 @@ EXTRA_DIST = \
 	tests/fuzz/corpus/msg/minus-zero \
 	tests/fuzz/corpus/msg/overflow \
 	tests/fuzz/corpus/msg/trailing \
+	tests/common/lib.sh \
+	tests/common/check.py \
+	tests/common/chronysock.py \
+	tests/common/delayproxy.py \
 	tests/bptime-2node/dotest \
 	tests/bptime-2node/cleanup \
 	tests/bptime-2node/.DURATION \
-	tests/bptime-2node/delayproxy.py \
-	tests/bptime-2node/chronysock.py \
-	tests/bptime-2node/check.py \
 	tests/bptime-2node/node1/node.ionconfig \
 	tests/bptime-2node/node1/node.ionrc \
 	tests/bptime-2node/node1/node.bprc \
@@ -113,4 +117,43 @@ EXTRA_DIST = \
 	tests/bptime-2node/node2/node.ionrc \
 	tests/bptime-2node/node2/node.bprc \
 	tests/bptime-2node/node2/node.ipnrc \
+	tests/bptime-faults/dotest \
+	tests/bptime-faults/cleanup \
+	tests/bptime-faults/.DURATION \
+	tests/bptime-faults/node1/node.ionconfig \
+	tests/bptime-faults/node1/node.ionrc \
+	tests/bptime-faults/node1/node.bprc \
+	tests/bptime-faults/node1/node.ipnrc \
+	tests/bptime-faults/node2/node.ionconfig \
+	tests/bptime-faults/node2/node.ionrc \
+	tests/bptime-faults/node2/node.bprc \
+	tests/bptime-faults/node2/node.ipnrc \
+	tests/bptime-ltp/dotest \
+	tests/bptime-ltp/cleanup \
+	tests/bptime-ltp/.DURATION \
+	tests/bptime-ltp/node1/node.ionconfig \
+	tests/bptime-ltp/node1/node.ionrc \
+	tests/bptime-ltp/node1/node.ltprc \
+	tests/bptime-ltp/node1/node.bprc \
+	tests/bptime-ltp/node1/node.ipnrc \
+	tests/bptime-ltp/node2/node.ionconfig \
+	tests/bptime-ltp/node2/node.ionrc \
+	tests/bptime-ltp/node2/node.ltprc \
+	tests/bptime-ltp/node2/node.bprc \
+	tests/bptime-ltp/node2/node.ipnrc \
+	tests/bptime-relay/dotest \
+	tests/bptime-relay/cleanup \
+	tests/bptime-relay/.DURATION \
+	tests/bptime-relay/node1/node.ionconfig \
+	tests/bptime-relay/node1/node.ionrc \
+	tests/bptime-relay/node1/node.bprc \
+	tests/bptime-relay/node1/node.ipnrc \
+	tests/bptime-relay/node2/node.ionconfig \
+	tests/bptime-relay/node2/node.ionrc \
+	tests/bptime-relay/node2/node.bprc \
+	tests/bptime-relay/node2/node.ipnrc \
+	tests/bptime-relay/node3/node.ionconfig \
+	tests/bptime-relay/node3/node.ionrc \
+	tests/bptime-relay/node3/node.bprc \
+	tests/bptime-relay/node3/node.ipnrc \
 	$(POD1)

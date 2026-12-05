@@ -1,0 +1,87 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 Sebastian Jennen
+#
+# A relay chain, as at Mars: Earth (node 1) serves time; an orbiter
+# (node 2), 2 s from Earth (growing by 2 ms each second), syncs to it
+# and serves the lander (node 3), 50 ms away, which has no contact with
+# Earth.  The orbiter runs with utcdelta -1, so its ION time leads the
+# others' by 1 s.
+#
+#   1. the lander's neighbors are the orbiter alone, and it can't run a
+#      session with Earth, which it reaches only through the orbiter
+#   2. at once: the orbiter's bptimed runs a session with Earth, and
+#      the orbiter serves the lander, whose bptimed runs a session with
+#      it.  The orbiter is -1 s off Earth, the lander +1 s off the
+#      orbiter, each within 3 ms.  The orbiter's bptimed is told its
+#      source (--peer): by itself it would try the lander first, the
+#      nearer neighbor, which serves no time
+#
+
+# shellcheck source=../common/lib.sh
+. ../common/lib.sh
+
+trap 'stop_all' EXIT
+
+banner "Testing bptime along a relay chain: Earth, an" \
+    "orbiter that syncs and serves, a lander."
+
+find_programs
+
+echo "Killing old ION..."
+./cleanup
+sleep 1
+
+echo "Starting nodes 1, 2 and 3..."
+start_nodes 1 2 3
+
+BASE=$(($(date +%s) + 3))
+{
+    echo "a range +0 +3600 1 2 2"
+    echo "a range +0 +3600 2 3 0"
+    for pair in "1 2" "2 1" "2 3" "3 2"; do
+        echo "a contact $(stamp "$BASE") $(stamp $((BASE + 300))) $pair 100000"
+    done
+} > plan.ionrc
+load_plan plan.ionrc 1 2 3
+
+proxy earth.pid 2.0 0.002 5071 5061 5072 5062
+proxy mars.pid 0.05 0 5083 5062 5082 5063
+serve 1 ipn:1.123
+serve 2 ipn:2.123
+
+until_time $((BASE + 1))
+
+# --- 1: direct neighbors only -----------------------------------------
+echo "1: the lander's neighbors..."
+(cd node3 && bptime neighbors) > neighbors.json 2>&1
+check "the lander is in contact with the orbiter" \
+    neighbors neighbors.json 2 0
+(cd node3 && bptime probe ipn:3.124 ipn:1.123) > toearth.json 2>&1
+rc=$?
+[ "$rc" -eq 2 ] || fail "lander to Earth: exit $rc, not 2"
+check "the lander can't run a session with Earth" \
+    rejected toearth.json "no scheduled contact 3->1"
+
+# --- 2: the chain -----------------------------------------------------
+echo "2: the orbiter syncs to Earth while the lander syncs to it..."
+(cd node2 && exec python3 "$BPTIMED" ipn:2.124 --peer ipn:1.123 --once \
+    --poll 1 --dry-run) > orbiter.json 2>&1 &
+orbiter=$!
+(cd node3 && python3 "$BPTIMED" ipn:3.124 --once --poll 1 --dry-run) \
+    > lander.json 2>&1
+rc=$?
+bptimed_ok "$rc" || fail "the lander's bptimed: exit $rc"
+wait "$orbiter"
+rc=$?
+bptimed_ok "$rc" || fail "the orbiter's bptimed: exit $rc"
+check "the orbiter, told its source, is -1 s off Earth, within 3 ms" \
+    session orbiter.json 1 "$LIMIT" -1
+check "the lander is +1 s off the orbiter, within 3 ms" \
+    session lander.json 1 "$LIMIT" 1
+
+echo "Cleaning up..."
+stop_all
+./cleanup
+
+exit "$FAIL"

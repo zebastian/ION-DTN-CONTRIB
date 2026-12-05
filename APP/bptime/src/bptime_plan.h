@@ -4,8 +4,8 @@
 /*
  * bptime_plan.h: what bptime needs to know of the contact plan
  * between two nodes: whether a link is open in each direction, when
- * it closes, its one-way light time, and whether the plan changed
- * during a session.
+ * it closes, its rate, its one-way light time, and whether the plan
+ * changed during a session.
  *
  * Needs nothing of ION, so that it can be tested without a node;
  * bptime fills a BptimePlan from ION's contact and range indexes.
@@ -44,6 +44,7 @@ typedef struct
 	double		  end;
 	double		  confidence; /* 0 .. 1 */
 	BptimeContactType type;
+	double		  rate;	      /* bytes/s; 0: not given */
 } BptimeContact;
 
 typedef struct
@@ -108,6 +109,13 @@ double bptimeCoverageEnd(const BptimePlan *plan, uint64_t from, uint64_t to,
  */
 double bptimeContactStart(const BptimePlan *plan, uint64_t from, uint64_t to,
 		double t);
+
+/*
+ * The rate, bytes/s, of the usable contact from 'from' to 'to' that
+ * holds time 't' (the slowest, if several do), or 0 if none does or
+ * the plan gives none.
+ */
+double bptimeRate(const BptimePlan *plan, uint64_t from, uint64_t to, double t);
 
 /*
  * The one-way light time from 'from' to 'to' at time 't', or -1 if no

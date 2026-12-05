@@ -1,0 +1,4 @@
+1 100
+# To engine 1 by way of the delay proxy; see node 1's node.ltprc.
+a span 1 64 64 1400 1 1 'udplso 127.0.0.1:4971'
+s 'udplsi 127.0.0.1:4962'

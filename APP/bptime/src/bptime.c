@@ -25,7 +25,10 @@
  * A session sizes itself.  One request goes out at once, more at
  * doubling gaps until the first reply gives the round-trip time,
  * then one every max(RTT/8, 0.25 s) until the burst spans at least
- * twice the RTT and holds at least 16 requests.  A request goes out
+ * twice the RTT and holds at least 16 requests.  On a slow link the
+ * requests go out further apart, never closer than twice the time a
+ * reply or a request takes to send at the contact plan's rates, so
+ * that none waits behind the one before.  A request goes out
  * only while the contact to the peer is open and the contact back
  * will be open for the reply, and never in the first 2 s of a
  * contact: ION switches contacts on a one-second clock, and bundles
@@ -40,9 +43,16 @@
  *
  * The session is rejected if a request goes unanswered or is
  * answered twice, if a request left outside the contact to the peer
- * or a reply outside the contact back, if a round-trip time differs
- * from the contact plan's ranges by more than 3 s, or if the plan
- * between the two nodes changed.
+ * or a reply outside the contact back, or if the plan between the
+ * two nodes changed.  An exchange whose round trip differs from the
+ * contact plan's ranges by more than 3 s (a segment sent again, a
+ * bundle held back) is marked, not used; most of them, and the
+ * session is rejected: the path is not the one in the plan.
+ *
+ * Each exchange carries the bytes its request and reply take on the
+ * link, as ION reckons them against a contact's volume, and the
+ * plan's rates each way, so that bptimed can take the time they took
+ * to send out of the legs.
  *
  * Times are UTC as ION sees it: CLOCK_REALTIME less the node's
  * utcdelta, in integer nanoseconds.
@@ -79,6 +89,7 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#include "bpP.h"
 #include "bptime_msg.h"
 #include "bptime_plan.h"
 #include "ion.h"
@@ -98,21 +109,27 @@
 #endif
 
 /* The most requests in one session. */
-#define MAX_SAMPLES    512
+#define MAX_SAMPLES	512
 
 /* The most neighbors 'bptime neighbors' lists. */
-#define MAX_NEIGHBORS  256
+#define MAX_NEIGHBORS	256
 
-#define MAX_REASONS    32
-#define REASON_LEN     200
-#define EID_LEN	       256
+#define MAX_REASONS	32
+#define REASON_LEN	200
+#define EID_LEN		256
 
 /* Lifetime of a reply, s. */
-#define REPLY_LIFETIME 86400
+#define REPLY_LIFETIME	86400
 
-#define EXIT_ACCEPTED  0
-#define EXIT_ERROR     1
-#define EXIT_REJECTED  2
+/*
+ * ION's nominal size of a primary block, which its guessBundleSize()
+ * adds to the payload (NOMINAL_PRIMARY_BLKSIZE in libbpP.c).
+ */
+#define PRIMARY_BLKSIZE 29
+
+#define EXIT_ACCEPTED	0
+#define EXIT_ERROR	1
+#define EXIT_REJECTED	2
 
 static BpSAP sap = NULL;
 
@@ -266,6 +283,7 @@ static int takeSnapshot(BptimePlan *plan, const BptimeUse *use, uint64_t a,
 		contact.end = (double) cx->toTime;
 		contact.confidence = cx->confidence;
 		contact.type = contactType(cx->type);
+		contact.rate = (double) cx->xmitRate;
 		(void) bptimeAddContact(plan, &contact);
 	}
 
@@ -516,6 +534,7 @@ static int findNeighbors(const BptimeUse *use, uint64_t local, double now,
 		contact.end = (double) cx->toTime;
 		contact.confidence = cx->confidence;
 		contact.type = contactType(cx->type);
+		contact.rate = (double) cx->xmitRate;
 		if (contact.from != local || contact.to == local ||
 				contact.start > now || contact.end <= now ||
 				!bptimeUsable(use, &contact))
@@ -625,6 +644,8 @@ typedef struct
 	int64_t t4;
 	int	window; /* the contact it was sent in, from 0 */
 	int	answered;
+	int	reqLen; /* payload bytes of the request */
+	int	rspLen; /* and of the reply */
 } Sample;
 
 typedef struct
@@ -643,6 +664,7 @@ typedef struct
 	double		  maxWait;	/* for the first reply, s */
 	double		  maxGap;	/* between contacts, s */
 	double		  maxDuration;	/* of the session, s */
+	double		  minSpan;	/* the session spans at least, s */
 	double		  startGuard;	/* skipped at a contact's start */
 	double		  rttTolerance; /* against the plan's ranges, s */
 	int		  minWindows;	/* contacts used, once split */
@@ -715,6 +737,18 @@ static double owlEstimate(const Session *s, double rtt)
 	}
 
 	return s->planOwlt > 0.0 ? s->planOwlt : 0.0;
+}
+
+/*
+ * The bytes a bundle with a 'payload'-byte payload takes on the link,
+ * as ION reckons them against a contact's volume: guessBundleSize()
+ * (no extension blocks), then computeECCC() for the convergence-layer
+ * stack.
+ */
+
+static double linkBytes(int payload)
+{
+	return (double) computeECCC((unsigned int) (PRIMARY_BLKSIZE + payload));
 }
 
 /*
@@ -823,10 +857,11 @@ static int awaitNextContact(Session *s, int nSent, double first, double *now)
 
 /*
  * The sender: before the first reply, requests at doubling gaps
- * (0.25, 0.5, 1 s, ...); after it, one every max(RTT/8, minInterval).
- * A session in one contact ends once the burst spans 2 RTT and holds
- * minSamples.  A session split over several contacts ends when the
- * contact closes in which both that and minWindows are met.
+ * (0.25, 0.5, 1 s, ...); after it, one every max(RTT/8, minInterval,
+ * minSpan/256).  A session in one contact ends once the burst spans 2 RTT
+ * and minSpan and holds minSamples.  A session split over several
+ * contacts ends when the contact closes in which both that and
+ * minWindows are met.
  */
 
 static void *sendRequests(void *arg)
@@ -846,6 +881,7 @@ static void *sendRequests(void *arg)
 	int	  sized = 0;
 	int	  split = 0;
 	int	  met;
+	int	  len;
 	int	  n;
 
 	next = nowSeconds();
@@ -874,6 +910,13 @@ static void *sendRequests(void *arg)
 				interval = s->minInterval;
 			}
 
+			/* A long span takes at most half the samples. */
+
+			if (interval < s->minSpan / (MAX_SAMPLES / 2.0))
+			{
+				interval = s->minSpan / (MAX_SAMPLES / 2.0);
+			}
+
 			next = last + interval;
 			now = nowSeconds();
 			if (next < now)
@@ -889,11 +932,17 @@ static void *sendRequests(void *arg)
 								interval;
 			}
 
+			if (first + s->minSpan > targetEnd)
+			{
+				targetEnd = first + s->minSpan;
+			}
+
 			sized = 1;
 		}
 
 		met = sized && n >= s->minSamples &&
-				last - first >= 2.0 * rtt - interval - 1e-6;
+				last - first >= 2.0 * rtt - interval - 1e-6 &&
+				last - first >= s->minSpan - interval - 1e-6;
 		if (sized && !split && next > targetEnd + 1e-6)
 		{
 			break;
@@ -964,13 +1013,14 @@ static void *sendRequests(void *arg)
 		msg.t1 = t1;
 		msg.t2 = 0;
 		msg.t3 = 0;
+		len = bptimeFormatMsg(&msg, text, sizeof(text));
 		pthread_mutex_lock(&s->lock);
 		s->samples[n].t1 = t1;
 		s->samples[n].window = s->windows - 1;
+		s->samples[n].reqLen = len > 0 ? len : 0;
 		s->nSent = n + 1;
 		pthread_mutex_unlock(&s->lock);
-		if (bptimeFormatMsg(&msg, text, sizeof(text)) < 0 ||
-				sendText(s->peerEid, text, s->lifetime) < 0)
+		if (len < 0 || sendText(s->peerEid, text, s->lifetime) < 0)
 		{
 			s->sendErrors++;
 		}
@@ -1079,6 +1129,7 @@ static void collectReplies(Session *s, int *strays, int *duplicates)
 			sample->t2 = msg.t2;
 			sample->t3 = msg.t3;
 			sample->t4 = t4;
+			sample->rspLen = len;
 			sample->answered = 1;
 			s->nAnswered++;
 			if (s->rtt < 0.0)
@@ -1154,13 +1205,14 @@ static void runSession(Session *s, int *strays, int *duplicates)
 }
 
 /*
- * Why an answered sample can't be trusted, or NULL: its request or
- * reply left outside a contact, or its round trip is far from what
- * the plan's ranges give.
+ * Why an answered sample can't be used, or NULL.  Its request or reply
+ * left outside a contact: '*fatal' is set, as the session can't be
+ * trusted.  Its round trip is far from what the plan's ranges give:
+ * the exchange was held up, and only it is left out.
  */
 
 static const char *sampleFault(const Session *s, const Sample *sample,
-		char *buf, size_t size)
+		char *buf, size_t size, int *fatal)
 {
 	double t1 = seconds(sample->t1);
 	double t3 = seconds(sample->t3);
@@ -1169,6 +1221,7 @@ static const char *sampleFault(const Session *s, const Sample *sample,
 	double out = bptimeOwlt(s->atStart, s->local, s->peer, t1);
 	double back = bptimeOwlt(s->atStart, s->peer, s->local, t3);
 
+	*fatal = 1;
 	if (!bptimeCovered(s->atStart, s->local, s->peer, t1, t1))
 	{
 		return "request sent outside the contact to the peer";
@@ -1178,6 +1231,8 @@ static const char *sampleFault(const Session *s, const Sample *sample,
 	{
 		return "reply sent outside the contact back";
 	}
+
+	*fatal = 0;
 
 	if (out >= 0.0 && back >= 0.0 &&
 			fabs(rtt - (out + back)) > s->rttTolerance)
@@ -1222,6 +1277,8 @@ static void printSession(const Session *s, int strays, int planChanges)
 	static char	   faultText[MAX_SAMPLES][REASON_LEN];
 	const Sample	  *sample;
 	int		   first = 1;
+	int		   offPlan = 0;
+	int		   fatal = 0;
 	int		   i;
 
 	for (i = 0; i < s->nSent; i++)
@@ -1230,13 +1287,29 @@ static void printSession(const Session *s, int strays, int planChanges)
 		if (s->samples[i].answered)
 		{
 			faults[i] = sampleFault(s, &s->samples[i], faultText[i],
-					REASON_LEN);
+					REASON_LEN, &fatal);
 		}
 
-		if (faults[i])
+		if (faults[i] && fatal)
 		{
 			reject("sample %d: %s", i, faults[i]);
 		}
+		else if (faults[i])
+		{
+			offPlan++;
+		}
+	}
+
+	/*
+	 * A few exchanges held up are left out; when most are off the
+	 * plan, the path is not the plan's.
+	 */
+
+	if (offPlan > 0 && 2 * offPlan > s->nAnswered)
+	{
+		reject("%d of %d round trips off the plan by more than %.0f s "
+		       "(queued or rerouted?)",
+				offPlan, s->nAnswered, s->rttTolerance);
 	}
 
 	printf("{\"proto\":\"%s\",\"session\":%" PRIu64 ",\"peer_eid\":",
@@ -1254,10 +1327,12 @@ static void printSession(const Session *s, int strays, int planChanges)
 		printf("%.0f", s->planOwlt);
 	}
 
-	printf(",\"windows\":%d,\"first_rtt\":%.6f,\"sent\":%d,"
-	       "\"received\":%d,\"stopped_because\":\"%s\","
+	printf(",\"windows\":%d,\"first_rtt\":%.6f,\"min_interval\":%.3f,"
+	       "\"min_span\":%.0f,"
+	       "\"sent\":%d,\"received\":%d,\"stopped_because\":\"%s\","
 	       "\"stray_replies\":%d,\"plan_changes\":%d,\"samples\":[",
-			s->windows, s->rtt, s->nSent, s->nAnswered,
+			s->windows, s->rtt, s->minInterval, s->minSpan,
+			s->nSent, s->nAnswered,
 			s->stopReason[0] ? s->stopReason : "burst complete",
 			strays, planChanges);
 	for (i = 0; i < s->nSent; i++)
@@ -1270,12 +1345,27 @@ static void printSession(const Session *s, int strays, int planChanges)
 
 		printf("%s{\"seq\":%d,\"t1\":%" PRId64 ",\"t2\":%" PRId64
 		       ",\"t3\":%" PRId64 ",\"t4\":%" PRId64
-		       ",\"rtt\":%.9f,\"win\":%d,\"ok\":%s}",
+		       ",\"rtt\":%.9f,\"win\":%d,\"req_bytes\":%.0f,"
+		       "\"rsp_bytes\":%.0f,\"rate_up\":%.0f,"
+		       "\"rate_down\":%.0f,\"ok\":%s",
 				first ? "" : ",", i, sample->t1, sample->t2,
 				sample->t3, sample->t4,
 				seconds((sample->t4 - sample->t1) -
 						(sample->t3 - sample->t2)),
-				sample->window, faults[i] ? "false" : "true");
+				sample->window, linkBytes(sample->reqLen),
+				linkBytes(sample->rspLen),
+				bptimeRate(s->atStart, s->local, s->peer,
+						seconds(sample->t1)),
+				bptimeRate(s->atStart, s->peer, s->local,
+						seconds(sample->t3)),
+				faults[i] ? "false" : "true");
+		if (faults[i])
+		{
+			printf(",\"fault\":");
+			printJsonString(faults[i]);
+		}
+
+		putchar('}');
 		first = 0;
 	}
 
@@ -1287,6 +1377,47 @@ static void printSession(const Session *s, int strays, int planChanges)
 
 	printf("]}\n");
 	fflush(stdout);
+}
+
+/*
+ * The least time between requests: twice what the longer of a request
+ * and a reply takes to send at the plan's rates when the session
+ * starts, at 'now', so that a slow link holds none behind the one
+ * before.  0 if the plan gives no rates.
+ */
+
+static double sendSpacing(const Session *s, double now)
+{
+	BptimeMsg msg;
+	char	  text[BPTIME_MSG_MAX];
+	double	  rate;
+	double	  longest = 0.0;
+	int	  len;
+
+	memset(&msg, 0, sizeof(msg));
+	msg.type = BptimeRequest;
+	msg.session = s->session;
+	msg.seq = MAX_SAMPLES - 1;
+	msg.t1 = utcNs();
+	len = bptimeFormatMsg(&msg, text, sizeof(text));
+	rate = bptimeRate(s->atStart, s->local, s->peer, now);
+	if (len > 0 && rate > 0.0)
+	{
+		longest = linkBytes(len) / rate;
+	}
+
+	msg.type = BptimeReply;
+	msg.t2 = msg.t1;
+	msg.t3 = msg.t1;
+	len = bptimeFormatMsg(&msg, text, sizeof(text));
+	rate = bptimeRate(s->atStart, s->peer, s->local,
+			now + owlEstimate(s, -1.0));
+	if (len > 0 && rate > 0.0 && linkBytes(len) / rate > longest)
+	{
+		longest = linkBytes(len) / rate;
+	}
+
+	return 2.0 * longest;
 }
 
 /* A non-negative number for option 'name'. */
@@ -1380,6 +1511,10 @@ static int parseOptions(Session *s, int argc, char **argv)
 		{
 			rc = numberArg(o, v, &s->maxDuration);
 		}
+		else if (strcmp(o, "--min-span") == 0)
+		{
+			rc = numberArg(o, v, &s->minSpan);
+		}
 		else if (strcmp(o, "--start-guard") == 0)
 		{
 			rc = numberArg(o, v, &s->startGuard);
@@ -1418,6 +1553,7 @@ static int probe(int argc, char **argv)
 	Session *s = &theSession;
 	char	*ownEid = argv[0];
 	double	 outEnd;
+	double	 spacing;
 	double	 now;
 	int	 strays = 0;
 	int	 duplicates = 0;
@@ -1482,6 +1618,12 @@ static int probe(int argc, char **argv)
 	s->lifetime = (int) (s->planOwlt >= 0.0 ? 6.0 * s->planOwlt : 0.0) + 3600;
 	s->session = ((uint64_t) utcNs() ^ (uint64_t) getpid()) &
 			0xffffffffffffULL;
+	spacing = sendSpacing(s, now);
+	if (spacing > s->minInterval)
+	{
+		s->minInterval = spacing;
+	}
+
 	if (s->peer == 0)
 	{
 		reject("peer EID must be ipn:<node>.<service>");

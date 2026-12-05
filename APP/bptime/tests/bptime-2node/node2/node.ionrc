@@ -1,3 +1,8 @@
 1 2 node.ionconfig
 s
 m horizon +0
+# Node 2 takes its clock to be 1 s behind UTC, so its ION time leads
+# node 1's by 1 s: the offset bptime must find, node 1 minus node 2, is
+# -1 s.  Leading, node 2 sees each contact end a second early, on the
+# safe side.
+m utcdelta -1

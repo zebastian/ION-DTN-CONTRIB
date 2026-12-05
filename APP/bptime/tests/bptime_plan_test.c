@@ -37,6 +37,7 @@ static void contact(BptimePlan *p, uint64_t from, uint64_t to, double start,
 	c.end = end;
 	c.confidence = 1.0;
 	c.type = BptimeScheduled;
+	c.rate = 100000.0;
 	(void) bptimeAddContact(p, &c);
 }
 
@@ -56,7 +57,7 @@ static void range(BptimePlan *p, uint64_t from, uint64_t to, double start,
 static void testUsable(void)
 {
 	BptimeUse     predictedToo = { 0.5, 1 };
-	BptimeContact c = { 1, 2, 0.0, 10.0, 1.0, BptimeScheduled };
+	BptimeContact c = { 1, 2, 0.0, 10.0, 1.0, BptimeScheduled, 0.0 };
 
 	CHECK(bptimeUsable(&scheduledOnly, &c), "scheduled");
 	c.confidence = 0.9;
@@ -127,6 +128,25 @@ static void testOwlt(void)
 	CHECK(bptimeOwlt(&plan, 2, 3, 50.0) < 0.0, "no range");
 }
 
+static void testRate(void)
+{
+	bptimeClearPlan(&plan, &scheduledOnly);
+	contact(&plan, 1, 2, 0.0, 100.0);
+	contact(&plan, 1, 2, 50.0, 150.0);
+	plan.contacts[1].rate = 250.0;
+	contact(&plan, 1, 2, 200.0, 300.0);
+	plan.contacts[2].rate = 0.0;
+	contact(&plan, 1, 2, 300.0, 400.0);
+	plan.contacts[3].confidence = 0.5;
+	CHECK(bptimeRate(&plan, 1, 2, 10.0) == 100000.0, "given");
+	CHECK(bptimeRate(&plan, 1, 2, 60.0) == 250.0, "the slower of two");
+	CHECK(bptimeRate(&plan, 1, 2, 120.0) == 250.0, "the later contact");
+	CHECK(bptimeRate(&plan, 1, 2, 250.0) == 0.0, "no rate given");
+	CHECK(bptimeRate(&plan, 1, 2, 350.0) == 0.0, "not usable");
+	CHECK(bptimeRate(&plan, 2, 1, 10.0) == 0.0, "no contact that way");
+	CHECK(bptimeRate(&plan, 1, 2, 150.0) == 0.0, "end exclusive");
+}
+
 static void testBetween(void)
 {
 	CHECK(bptimeBetween(1, 2, 1, 2), "a to b");
@@ -174,6 +194,11 @@ static void testPlanChanges(void)
 	after.ranges[0].owlt = 3.0;
 	CHECK(bptimePlanChanges(&before, &after, 1, 2, 50.0, 60.0) == 2,
 			"range changed");
+
+	basePlan(&after);
+	after.contacts[1].rate = 500.0;
+	CHECK(bptimePlanChanges(&before, &after, 1, 2, 50.0, 60.0) == 2,
+			"rate changed");
 
 	/* Other nodes' contacts are not the path between 1 and 2. */
 
@@ -242,6 +267,7 @@ int main(void)
 	testCovered();
 	testContactStart();
 	testOwlt();
+	testRate();
 	testBetween();
 	testPlanChanges();
 	testFull();
