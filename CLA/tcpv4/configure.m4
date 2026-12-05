@@ -85,9 +85,12 @@ AS_IF([test "x$enable_cla_tcpv4" = xyes], [
 
   # Mbed TLS speaks TLS 1.3 from 3.6 on, and only when the build was
   # configured for it; its pkg-config data says neither, so the headers are
-  # asked directly.  The CLA shares one TLS configuration between the
-  # handshakes of concurrent sessions, so the threading layer has to be in
-  # the build as well - as it is in the usual distribution packages.
+  # asked directly.  3.6.0 will not do: its mbedtls_ssl_setup() refuses a
+  # TLS 1.3-only client whose verify mode is optional, as the backend's is,
+  # since it judges the peer's certificate itself; 3.6.1 lifted that.  The
+  # CLA shares one TLS configuration between the handshakes of concurrent
+  # sessions, so the threading layer has to be in the build as well - as it
+  # is in the usual distribution packages.
   AS_IF([test "x$tcpv4_tls_found" = x], [
    AS_IF([test "x$tcpv4_tls" = xmbedtls || test "x$tcpv4_tls" = xauto], [
     AS_IF([test "x$MBEDTLS_LIBS" != x || test "x$MBEDTLS_CFLAGS" != x],
@@ -98,7 +101,7 @@ AS_IF([test "x$enable_cla_tcpv4" = xyes], [
          tcpv4_mbedtls_libs=`$PKG_CONFIG --libs mbedtls mbedx509 mbedcrypto`],
         [tcpv4_mbedtls_cflags=
          tcpv4_mbedtls_libs="-lmbedtls -lmbedx509 -lmbedcrypto"])])
-    AC_MSG_CHECKING([for Mbed TLS >= 3.6 with TLS 1.3 and threading])
+    AC_MSG_CHECKING([for Mbed TLS >= 3.6.1 with TLS 1.3 and threading])
     tcpv4_save_CPPFLAGS="$CPPFLAGS"
     tcpv4_save_LIBS="$LIBS"
     CPPFLAGS="$CPPFLAGS $tcpv4_mbedtls_cflags"
@@ -106,8 +109,8 @@ AS_IF([test "x$enable_cla_tcpv4" = xyes], [
     AC_LINK_IFELSE(
       [AC_LANG_PROGRAM([[#include <mbedtls/ssl.h>
 #include <mbedtls/x509_crt.h>
-#if MBEDTLS_VERSION_NUMBER < 0x03060000
-#error "Mbed TLS is older than 3.6"
+#if MBEDTLS_VERSION_NUMBER < 0x03060100
+#error "Mbed TLS is older than 3.6.1"
 #endif
 #ifndef MBEDTLS_SSL_PROTO_TLS1_3
 #error "Mbed TLS was built without TLS 1.3"
@@ -126,12 +129,12 @@ AS_IF([test "x$enable_cla_tcpv4" = xyes], [
     CPPFLAGS="$tcpv4_save_CPPFLAGS"
     LIBS="$tcpv4_save_LIBS"
     AS_IF([test "x$tcpv4_tls_found" = x && test "x$tcpv4_tls" = xmbedtls],
-      [AC_MSG_ERROR([Mbed TLS >= 3.6, built with MBEDTLS_SSL_PROTO_TLS1_3 and MBEDTLS_THREADING_C, not found. Point at one with MBEDTLS_CFLAGS/MBEDTLS_LIBS or PKG_CONFIG_PATH, build against GnuTLS with --with-tcpv4-tls=gnutls, or pass --disable-cla-tcpv4.])])
+      [AC_MSG_ERROR([Mbed TLS >= 3.6.1, built with MBEDTLS_SSL_PROTO_TLS1_3 and MBEDTLS_THREADING_C, not found. Point at one with MBEDTLS_CFLAGS/MBEDTLS_LIBS or PKG_CONFIG_PATH, build against GnuTLS with --with-tcpv4-tls=gnutls, or pass --disable-cla-tcpv4.])])
    ])
   ])
 
   AS_IF([test "x$tcpv4_tls_found" = x],
-    [AC_MSG_ERROR([No TLS 1.3 library found for the TCPCLv4 CLA (RFC 9174 4.4.3 requires one). Install libssl-dev (OpenSSL >= 3.0), libgnutls28-dev or Mbed TLS >= 3.6, or pass --disable-cla-tcpv4.])])
+    [AC_MSG_ERROR([No TLS 1.3 library found for the TCPCLv4 CLA (RFC 9174 4.4.3 requires one). Install libssl-dev (OpenSSL >= 3.0), libgnutls28-dev or Mbed TLS >= 3.6.1, or pass --disable-cla-tcpv4.])])
   tcpv4_tls_note=" (TLS: $tcpv4_tls_found)"
 ])
 AC_SUBST([TCPV4_CFLAGS])

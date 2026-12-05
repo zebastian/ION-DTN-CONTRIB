@@ -9,8 +9,8 @@
 #   mbedtls    build deps: Mbed TLS dev, an alternative TLS backend
 #              (--with-tcpv4-tls=mbedtls).  Note that the packaged Mbed TLS
 #              is 3.6 or later only on recent distributions; the backend
-#              needs 3.6 or 4.x for TLS 1.3, and configure says so if it is
-#              older.
+#              needs 3.6.1 or later, or 4.x, and configure says so if it
+#              is older.
 #   test       test deps:  openssl, for the loopback test's certificate.
 
 set -eu
