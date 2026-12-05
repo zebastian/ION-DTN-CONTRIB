@@ -234,6 +234,15 @@ typedef struct Tcpv4Conn
 	int		hasSendMutex;
 
 	/*
+	 * This end's SESS_TERM is on the wire (RFC 9174 6.1), or failed
+	 * on its way there; under sendMutex, which tcpv4SendSessTerm
+	 * holds across the test and the write.  The SESS_TERM a thread
+	 * has decided on but not yet written counts for nothing: the
+	 * receiver may have to answer the peer's first.
+	 */
+	int termSent;
+
+	/*
 	 * Transmission.  A sender thread appends to txQueue and
 	 * returns; this session's transmit thread moves each transfer
 	 * to txWindow before it writes the transfer's first octet and
@@ -332,11 +341,10 @@ typedef struct Tcpv4Conn
 	 * Second counters advanced by the clock thread and reset by
 	 * the session's own threads; TCPV4_GET/SET/BUMP.
 	 */
-	int secSinceTx;	  /* Since any message was sent. */
-	int secSinceRx;	  /* Since any message was received. */
-	int secSinceData; /* Since any non-KEEPALIVE message either way. */
+	int secSinceTx;	   /* Since any message was sent. */
+	int secSinceRx;	   /* Since any message was received. */
+	int secSinceData;  /* Since any non-KEEPALIVE message either way. */
 	int secNegotiating;
-	int termSent;
 
 	Tcpv4Counters ctr; /* TCPV4_ADD/GET; see Tcpv4Counters. */
 } Tcpv4Conn;
@@ -452,6 +460,12 @@ const char *tcpv4RefuseReasonName(uint8_t reason);
 int tcpv4RecvMsgReject(Tcpv4Conn *conn, uint8_t *rejectedType);
 
 int tcpv4SendKeepalive(Tcpv4Conn *conn);
+
+/*
+ * Send this end's one SESS_TERM (RFC 9174 6.1), with the REPLY flag if
+ * reply.  Returns 0 once it is written, 1 when this end's SESS_TERM had
+ * gone already and nothing was sent, -1 on failure.
+ */
 int tcpv4SendSessTerm(Tcpv4Conn *conn, uint8_t reason, int reply);
 int tcpv4SendMsgReject(Tcpv4Conn *conn, uint8_t reason, uint8_t rejectedType);
 int tcpv4SendXferAck(Tcpv4Conn *conn, uint8_t flags, uint64_t transferId,

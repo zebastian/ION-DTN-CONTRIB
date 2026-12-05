@@ -595,11 +595,21 @@ int tcpv4SendKeepalive(Tcpv4Conn *conn)
 	return 0;
 }
 
+/*
+ * RFC 9174 6.1 has each end send one SESS_TERM: its own, or the REPLY
+ * to the peer's when that came first.  Which came first is settled
+ * here, under sendMutex, by whether this end's has been written - not
+ * by whether some thread has decided to write it - so that the clock
+ * thread ending an idle session, the receiver answering the peer and
+ * the engine shutting down cannot each take the other to have sent it.
+ */
+
 int tcpv4SendSessTerm(Tcpv4Conn *conn, uint8_t reason, int reply)
 {
 	Tcpv4SessTerm term;
 	uint8_t	      buf[3];
 	int	      len;
+	int	      result;
 
 	memset(&term, 0, sizeof(term));
 	term.flags = reply ? TMSG_TERM_FLAG_REPLY : 0;
@@ -610,8 +620,24 @@ int tcpv4SendSessTerm(Tcpv4Conn *conn, uint8_t reason, int reply)
 		return -1;
 	}
 
+	pthread_mutex_lock(&conn->sendMutex);
+	if (conn->termSent)
+	{
+		pthread_mutex_unlock(&conn->sendMutex);
+		return 1;
+	}
+
+	result = connSendLocked(conn, buf, len);
+	conn->termSent = 1;
+	pthread_mutex_unlock(&conn->sendMutex);
 	writeMemoNote("[i] tcpv4cla sending SESS_TERM to", conn->peerName);
-	return tcpv4ConnSend(conn, buf, len);
+	if (result == 0)
+	{
+		TCPV4_SET(conn->secSinceTx, 0);
+		tcpv4Count(conn, TCPV4_CTR_WIRE_TX, 1, (uvast) len);
+	}
+
+	return result;
 }
 
 int tcpv4SendMsgReject(Tcpv4Conn *conn, uint8_t reason, uint8_t rejectedType)

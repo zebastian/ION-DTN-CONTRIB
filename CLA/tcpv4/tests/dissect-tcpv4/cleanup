@@ -4,5 +4,6 @@
 export ION_NODE_LIST_DIR="$PWD"
 pkill -9 -x tcpv4cla 2>/dev/null
 killm f >/dev/null 2>&1
-rm -rf node1 node2 ion_nodes ion.log tcpv4.pcap capture.err tshark.err
+rm -rf node1 node2 node3 ion_nodes ion.log tcpv4.pcap tcpv4-loop.pcap \
+    capture.err tshark.err
 exit 0

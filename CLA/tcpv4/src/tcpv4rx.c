@@ -901,17 +901,14 @@ void tcpv4DeliveryStop(Tcpv4Conn *conn)
 static int startTermination(Tcpv4Conn *conn, uint8_t reason)
 {
 	Tcpv4Engine *e = conn->owner;
-	int	     already;
 
 	pthread_mutex_lock(&e->mutex);
-	already = conn->termSent;
-	conn->termSent = 1;
 	conn->state = TCS_ENDING;
 	pthread_cond_broadcast(&e->cond);
 	pthread_mutex_unlock(&e->mutex);
 
 	tcpv4TxStop(conn);
-	return already ? 0 : tcpv4SendSessTerm(conn, reason, 0);
+	return tcpv4SendSessTerm(conn, reason, 0) < 0 ? -1 : 0;
 }
 
 /*
@@ -924,7 +921,6 @@ static int handleSessTerm(Tcpv4Conn *conn)
 	Tcpv4Engine  *e = conn->owner;
 	Tcpv4SessTerm term;
 	uint8_t	      buf[3];
-	int	      replyNeeded;
 
 	buf[0] = TMSG_SESS_TERM;
 	if (tcpv4ConnRecv(conn, buf + 1, 2) != 2)
@@ -938,9 +934,7 @@ static int handleSessTerm(Tcpv4Conn *conn)
 	}
 
 	pthread_mutex_lock(&e->mutex);
-	replyNeeded = !(term.flags & TMSG_TERM_FLAG_REPLY) && !conn->termSent;
 	conn->state = TCS_ENDING;
-	conn->termSent = 1;
 	pthread_cond_broadcast(&e->cond);
 	pthread_mutex_unlock(&e->mutex);
 
@@ -953,25 +947,41 @@ static int handleSessTerm(Tcpv4Conn *conn)
 
 	tcpv4TxStop(conn);
 
-	if (replyNeeded)
+	if (term.flags & TMSG_TERM_FLAG_REPLY)
 	{
-		/*
-		 * RFC 9174 6.1: the acknowledging SESS_TERM repeats
-		 * the content of the message being acknowledged, with
-		 * the REPLY flag set.
-		 */
+		return 1; /* Our own termination was acknowledged. */
+	}
 
-		oK(tcpv4SendSessTerm(conn, term.reason, 1));
+	/*
+	 * RFC 9174 6.1: an end that receives a SESS_TERM without having
+	 * sent one answers it, repeating its content with the REPLY flag
+	 * set.  That includes one this end's clock thread or shutdown
+	 * has decided on but not yet written: it is answered here, and
+	 * the SESS_TERM decided on is then not sent.
+	 */
 
+	switch (tcpv4SendSessTerm(conn, term.reason, 1))
+	{
+	case 0:
 		/*
 		 * Stay in the loop: the peer may still finish an
 		 * in-progress transfer before it closes.
 		 */
 
 		return 0;
-	}
 
-	return 1; /* Our own termination was acknowledged. */
+	case 1:
+		/*
+		 * This end's SESS_TERM was on the wire before the
+		 * peer's arrived: the two crossed, and each end has
+		 * sent the one it owes.
+		 */
+
+		return 1;
+
+	default:
+		return -1;
+	}
 }
 
 /*

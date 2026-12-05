@@ -82,8 +82,11 @@ a plan 20 quota/20                  # bundles for node 20 go to the shaper
   agree about its state.
 - **Termination** (§6): `SESS_TERM` with the REPLY flag exchanged on shutdown,
   no new transfer begun once one has been sent, and optional idle session
-  termination (`-t`).  A connection arriving past the session limit (`-L`) is
-  told `SESS_TERM` "Busy" rather than simply dropped.  Stopping `tcpv4cla`
+  termination (`-t`).  Each end sends one `SESS_TERM`: its own, or the REPLY
+  to the peer's should that arrive before its own is written, even when its
+  idle timer or shutdown has already decided to end the session.  A
+  connection arriving past the session limit (`-L`) is told `SESS_TERM`
+  "Busy" rather than simply dropped.  Stopping `tcpv4cla`
   doesn't wait for a peer that doesn't answer: it interrupts a dial under way
   and cuts short a sender's pause before its next try, since `bpStop` kills a
   convergence layer that hasn't ended 5 s after it was asked to.
@@ -705,7 +708,15 @@ limit while BP was congested.
   Transfer Length item on the first and `END` on the last, an `XFER_ACK` the
   dissector relates to each segment, the last for the whole bundle, and node
   2's idle-timer `SESS_TERM` answered by node 1's `REPLY`, with no frame
-  malformed or marked as an error. It captures with `dumpcap` where the user
+  malformed or marked as an error. Then node 3, which dials itself, idles out
+  ten sessions with `-t 1` at both ends, so that both ends' timers run out in
+  the same tick of its clock thread; in every session each end must send
+  exactly one `SESS_TERM`, never a `REPLY` first. Two that cross, which §6.1
+  allows, pass (the dissector flags the second, so its analysis is left out
+  there). Before, the clock thread counted a `SESS_TERM` it had yet to write
+  as sent, and an end that read the peer's in the meantime took it for the
+  answer to its own and closed: in four to six sessions of ten, the dialling
+  end sent no `SESS_TERM` at all. It captures with `dumpcap` where the user
   may (the `wireshark` group, or the private namespaces this repository runs
   tests in) and with `tcpdump` otherwise, and SKIPs without `tshark` or
   either. No sample capture is shipped to fall back on: dissecting one would
