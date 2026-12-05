@@ -3649,6 +3649,14 @@ static int quicEngineConnect(QuicSession *s, const char *nodeId,
 		return -1;
 	}
 
+	/*
+	 * Zeroed first, padding and all: scid is copied whole into the
+	 * connection, which is in ION's working memory, shared by every
+	 * ION process, and no byte of the stack should go there.
+	 */
+
+	memset(&dcid, 0, sizeof(dcid));
+	memset(&scid, 0, sizeof(scid));
 	dcid.datalen = NGTCP2_MAX_CIDLEN;
 	scid.datalen = NGTCP2_MAX_CIDLEN;
 	oK(quicTlsRand(dcid.data, dcid.datalen));
@@ -5158,6 +5166,13 @@ static QuicConn *acceptConn(QuicSession *s, const uint8_t *pkt, size_t pktlen,
 		return NULL;
 	}
 
+	/*
+	 * Zeroed first, padding and all: scid is copied whole into the
+	 * connection, which is in ION's working memory, shared by every
+	 * ION process, and no byte of the stack should go there.
+	 */
+
+	memset(&scid, 0, sizeof(scid));
 	scid.datalen = NGTCP2_MAX_CIDLEN;
 	oK(quicTlsRand(scid.data, scid.datalen));
 	memcpy(&qc->scid, &scid, sizeof(ngtcp2_cid));
