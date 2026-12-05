@@ -118,7 +118,9 @@ one it presents must verify.
 
 PEM file of certificate revocation lists, against which peers'
 certificates are checked (RFC 9174 4.4.4.1, RFC 5280 6.3).  A file that does
-not load stops the daemon, and B<-R> with B<-n> is refused.
+not load stops the daemon, and so does a list that does not verify against
+the trust anchors: one no trusted CA signed, one whose issuer may not sign
+lists, or one past its next update.  B<-R> with B<-n> is refused.
 
 =item B<-n>
 

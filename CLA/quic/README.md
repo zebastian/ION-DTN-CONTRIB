@@ -281,7 +281,10 @@ has been revoked by its issuer`. RFC 9174 names OCSP for this, which
 given in advance, where an OCSP responder may be out of its reach. A `-R`
 file that does not load **stops the daemon**, rather than leave the node
 believing it checks revocation when it does not, and `-R` with `-n` is
-refused for the same reason.
+refused for the same reason. So is a list that does not verify against the
+trust anchors: one that no trusted CA signed would withdraw nothing they
+issued. GnuTLS checks each list as it loads it, and takes one past its next
+update, or one whose issuer may not sign lists, as not verifying either.
 
 GnuTLS is the only ngtcp2 crypto backend currently packaged on common distros.
 The TLS code is isolated behind `quictls.h`, so an OpenSSL or wolfSSL backend
@@ -550,7 +553,8 @@ bench/bench-quic-impaired    throughput over a delayed, lossy link, per
   self-signed certificate has no issuer to withdraw it: an empty CRL lets a
   bundle through, a CRL naming the node's certificate brings up no session
   and the log says it was revoked, and a `-R` file that is not a CRL stops
-  the daemon, saying why.
+  the daemon, saying why, as does a CRL that a CA the node does not trust
+  signed.
 - `tests/unplanned-quic` — one node sending to itself through a `quic`
   outduct that no plan cites, twice: behind `quotaclo` with no rules, and
   behind `zclo -T`, whose carriers are anonymous bundles. A file and 30

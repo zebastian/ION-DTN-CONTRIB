@@ -12,13 +12,16 @@
 # a disconnected node where an OCSP responder cannot.
 #
 # One node sends to itself, with a certificate a real CA issued, since
-# a self-signed one has no issuer to withdraw it.  Three phases:
+# a self-signed one has no issuer to withdraw it.  Four phases:
 #
 #   1. the CRL names nothing: the session comes up and carries a bundle.
 #   2. the CA revokes the node's certificate and reissues the CRL: no
 #      session, and the log says why.
 #   3. -R names a file that is not a CRL: the daemon refuses to start,
 #      rather than run believing it checks revocation when it does not.
+#   4. -R names a CRL that a CA the node does not trust signed: refused
+#      too, since nothing vouches for it, and it would withdraw nothing
+#      the trusted CA issued.
 #
 # Requires openssl plus the standard bp test tools.
 #
@@ -37,6 +40,8 @@ CA="$CADIR/ca.pem"
 CERT="$CADIR/n.pem"
 KEY="$CADIR/n.key"
 CRL="$CADIR/crl.pem"
+OCA="$CADIR/oca.pem"
+OCRL="$CADIR/ocrl.pem"
 
 echo "########################################"
 echo
@@ -116,9 +121,16 @@ openssl ca -batch -config "$CADIR/ca.cnf" -extensions node_ext \
     -in "$CADIR/n.csr" -out "$CERT" >/dev/null 2>&1
 openssl ca -batch -config "$CADIR/ca.cnf" -gencrl -out "$CRL" >/dev/null 2>&1
 
-if [ ! -s "$CA" ] || [ ! -s "$CERT" ] || [ ! -s "$KEY" ] || [ ! -s "$CRL" ]
-then
-    echo "SKIP: could not build a CA, certificate and CRL."
+# Another CA, which the node does not trust, and a list it signed.
+openssl req -x509 -config "$CADIR/ca.cnf" -extensions ca_ext \
+    -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+    -keyout "$CADIR/oca.key" -out "$OCA" -days 2 \
+    -subj "/CN=quiccla-other-ca" >/dev/null 2>&1
+openssl ca -batch -config "$CADIR/ca.cnf" -gencrl -cert "$OCA" \
+    -keyfile "$CADIR/oca.key" -out "$OCRL" >/dev/null 2>&1
+if [ ! -s "$CA" ] || [ ! -s "$CERT" ] || [ ! -s "$KEY" ] ||
+        [ ! -s "$CRL" ] || [ ! -s "$OCRL" ]; then
+    echo "SKIP: could not build the CAs, the certificate and the CRLs."
     exit 2
 fi
 
@@ -239,6 +251,20 @@ stop_node
 echo "Phase 3: an unusable CRL file stops the daemon..."
 if start_node "$CA"; then
     fail "the daemon started with a CRL file that is not a CRL."
+else
+    pass "the daemon refused to start."
+fi
+if grep -F -q "can't load CRL file" ion.log; then
+    pass "the reason was reported."
+else
+    fail "no reason was reported."
+fi
+stop_node
+
+# --- 4: a CRL nothing vouches for ---------------------------------------
+echo "Phase 4: a CRL from a CA the node does not trust stops the daemon..."
+if start_node "$OCRL"; then
+    fail "the daemon started with a CRL no trusted CA signed."
 else
     pass "the daemon refused to start."
 fi

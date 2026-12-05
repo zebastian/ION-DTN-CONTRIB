@@ -103,14 +103,20 @@ QuicTlsCreds *quicTlsCredsNew(const QuicClaConfig *cfg, int isServer)
 	 * A list is a file, which a disconnected node can be given in
 	 * advance, where an OCSP responder may be out of its reach.  A
 	 * file that does not load is fatal: the node would otherwise
-	 * run believing it checks revocation when it does not.
+	 * run believing it checks revocation when it does not.  So is
+	 * a list no trusted CA signed, which would withdraw nothing
+	 * they issued: GnuTLS checks a list against the anchors as it
+	 * is added, and only with the flag set before it.
 	 */
 
 	if (cfg->crlFile[0] != '\0')
 	{
-		int rc = gnutls_certificate_set_x509_crl_file(creds->cred,
-				cfg->crlFile, GNUTLS_X509_FMT_PEM);
+		int rc;
 
+		gnutls_certificate_set_flags(creds->cred,
+				GNUTLS_CERTIFICATE_VERIFY_CRLS);
+		rc = gnutls_certificate_set_x509_crl_file(creds->cred,
+				cfg->crlFile, GNUTLS_X509_FMT_PEM);
 		if (rc < 1) /* Negative on error, 0 if it held no list. */
 		{
 			putErrmsg("quiccla: can't load CRL file.",
@@ -120,9 +126,6 @@ QuicTlsCreds *quicTlsCredsNew(const QuicClaConfig *cfg, int isServer)
 			MRELEASE(creds);
 			return NULL;
 		}
-
-		gnutls_certificate_set_flags(creds->cred,
-				GNUTLS_CERTIFICATE_VERIFY_CRLS);
 	}
 
 	if (cfg->certFile[0] != '\0' && cfg->keyFile[0] != '\0')
