@@ -6,7 +6,7 @@ bptimed - contact-triggered time sync for an ION-DTN node
 
 B<bptimed> [B<--service> I<n> | B<--peer> I<endpoint ID>...]
 [B<--server-period> I<s>]
-[B<--sock> I<path>] [B<--direct> [B<--use-freq>]] [B<--dry-run>]
+[B<--sock> I<path> | B<--direct> [B<--use-freq>] | B<--utcdelta>] [B<--dry-run>]
 [B<--once>] I<own endpoint ID>
 
 =head1 DESCRIPTION
@@ -18,7 +18,7 @@ session with B<ipn:>I<neighbor>B<.>I<service> through B<bptime probe>,
 from I<own endpoint ID>, nearest neighbor (by the plan's light time)
 first; with B<--peer>, only with the sources named, in the order given.
 It fits each accepted session and hands the offset to chrony's SOCK
-refclock, or steps the clock.
+refclock, steps the clock, or changes ION's B<utcdelta>.
 
 The fit first takes out of each leg the time its bundle took to send at
 the contact plan's rate, for the bytes ION reckons it takes: two-way
@@ -52,6 +52,26 @@ and the orbit is taken out.
 There is one session per contact pass and another every 6 h in a long
 pass.  A rejected session is retried up to three times in the pass; a
 neighbor that never answers is left alone until its next pass.
+
+A node whose clock is off by more than a contact, as after a reset,
+can't sync that way: ION sends only in the contacts its own clock sees
+open, and the link is up in the ones that are.  B<bptime serve> sends a
+beacon early in each contact to a node that has asked before: when it
+left by the server's clock, and the plan's light time.  Between sessions
+B<bptimed> waits for one (B<bptime listen>), and a session that has no
+reply yet ends on one that puts the offset more than 3 s off.  If no
+session has been accepted in twice B<--resync> (none yet, after a
+restart) and a beacon from a source puts the offset more than 3 s off,
+that offset goes out as a session's would (logged as B<coarse>): good to
+a second or so, after which the plan's contacts are the link's again
+and sessions run, from 2 s after the step: in the first second ION's
+clock daemons can stall a send for some 0.4 s.  A clock that was ahead has cost the contacts that
+ended by it: ION drops a contact once it is over, by its own clock, and
+the plan must be loaded again for those.  A clock more than a day ahead
+may lose the beacons too: by it they have expired, and ION purges them
+within a second, maybe before they are delivered, unless the node runs
+with B<m clocksync 0> (see B<ionrc>(5)), which times a bundle's lifetime
+from its arrival.
 
 B<bptimed> logs one line of JSON per event to standard output.
 
@@ -99,6 +119,12 @@ set the clock.
 
 With B<--direct>: carry the offset forward to now with the session's
 frequency estimate, bounded at 500 ppm.
+
+=item B<--utcdelta>
+
+Change ION's B<utcdelta> instead, by the offset rounded to whole seconds
+(B<bptime utcdelta>): ION's way with a clock that must not be stepped,
+good to half a second.
 
 =item B<--dry-run>
 

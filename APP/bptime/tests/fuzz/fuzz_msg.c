@@ -4,8 +4,8 @@
 /*
  * fuzz_msg.c: libFuzzer target for bptime's messages.
  *
- * The input is a bundle payload, as `bptime serve` and `bptime probe`
- * receive it from other nodes.  Whatever parses must format back to
+ * The input is a bundle payload, as `bptime serve`, `bptime probe` and
+ * `bptime listen` receive it from other nodes.  Whatever parses must format back to
  * the very same bytes, since a message has one spelling only.  The
  * reply a server makes from a parsed request, with the most extreme
  * times there are, must fit BPTIME_MSG_MAX and parse back to the
@@ -38,8 +38,12 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 		return 0;
 	}
 
-	check(msg.type == BptimeRequest || msg.type == BptimeReply);
-	check(msg.type == BptimeReply || (msg.t2 == 0 && msg.t3 == 0));
+	check(msg.type == BptimeRequest || msg.type == BptimeReply ||
+			msg.type == BptimeBeacon);
+	check(msg.type != BptimeRequest || (msg.t2 == 0 && msg.t3 == 0));
+	check(msg.type == BptimeBeacon || msg.owlt == 0);
+	check(msg.type != BptimeBeacon ||
+			(msg.session == 0 && msg.t1 == 0 && msg.t2 == 0));
 	len = bptimeFormatMsg(&msg, text, sizeof(text));
 	check(len >= 0 && (size_t) len == size && memcmp(text, data, size) == 0);
 	if (msg.type == BptimeRequest)

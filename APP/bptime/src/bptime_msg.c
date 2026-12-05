@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 Sebastian Jennen
 
-/* bptime_msg.c: bptime's request and reply as text (see bptime_msg.h). */
+/* bptime_msg.c: bptime's messages as text (see bptime_msg.h). */
 
 #include "bptime_msg.h"
 #include <inttypes.h>
@@ -12,6 +12,7 @@
 
 #define REQUEST_TAG BPTIME_PROTO " REQ "
 #define REPLY_TAG   BPTIME_PROTO " RSP "
+#define BEACON_TAG  BPTIME_PROTO " BCN "
 
 int bptimeFormatMsg(const BptimeMsg *msg, char *buf, size_t size)
 {
@@ -31,6 +32,12 @@ int bptimeFormatMsg(const BptimeMsg *msg, char *buf, size_t size)
 					  " %" PRId64 " %" PRId64,
 				msg->session, msg->seq, msg->t1, msg->t2,
 				msg->t3);
+		break;
+
+	case BptimeBeacon:
+		n = snprintf(buf, size,
+				BEACON_TAG "%" PRIu32 " %" PRId64 " %" PRId64,
+				msg->seq, msg->t3, msg->owlt);
 		break;
 
 	default:
@@ -149,6 +156,21 @@ int bptimeParseMsg(const char *text, size_t len, BptimeMsg *msg)
 	else if (literal(&c, REPLY_TAG) == 0)
 	{
 		msg->type = BptimeReply;
+	}
+	else if (literal(&c, BEACON_TAG) == 0)
+	{
+		msg->type = BptimeBeacon;
+		if (unsignedNumber(&c, UINT32_MAX, &seq) < 0 ||
+				literal(&c, " ") < 0 ||
+				signedNumber(&c, &msg->t3) < 0 ||
+				literal(&c, " ") < 0 ||
+				signedNumber(&c, &msg->owlt) < 0)
+		{
+			return -1;
+		}
+
+		msg->seq = (uint32_t) seq;
+		return c.at == c.end ? 0 : -1;
 	}
 	else
 	{

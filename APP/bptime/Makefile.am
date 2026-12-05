@@ -97,6 +97,7 @@ EXTRA_DIST = \
 	tests/bptime_frame_sim.py \
 	tests/fuzz/corpus/msg/request \
 	tests/fuzz/corpus/msg/reply \
+	tests/fuzz/corpus/msg/beacon \
 	tests/fuzz/corpus/msg/extremes \
 	tests/fuzz/corpus/msg/leading-zero \
 	tests/fuzz/corpus/msg/minus-zero \
@@ -167,4 +168,15 @@ EXTRA_DIST = \
 	tests/bptime-ground/node2/node.ionrc \
 	tests/bptime-ground/node2/node.bprc \
 	tests/bptime-ground/node2/node.ipnrc \
+	tests/bptime-coldstart/dotest \
+	tests/bptime-coldstart/cleanup \
+	tests/bptime-coldstart/.DURATION \
+	tests/bptime-coldstart/node1/node.ionconfig \
+	tests/bptime-coldstart/node1/node.ionrc \
+	tests/bptime-coldstart/node1/node.bprc \
+	tests/bptime-coldstart/node1/node.ipnrc \
+	tests/bptime-coldstart/node2/node.ionconfig \
+	tests/bptime-coldstart/node2/node.ionrc \
+	tests/bptime-coldstart/node2/node.bprc \
+	tests/bptime-coldstart/node2/node.ipnrc \
 	$(POD1)

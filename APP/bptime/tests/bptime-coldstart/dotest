@@ -1,0 +1,118 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 Sebastian Jennen
+#
+# A cold start: node 2's clock off by more than a contact, as after a
+# reset, and bptimed setting it right.  Node 1 serves time.  The link,
+# 1 s of light time through a UDP proxy, is up only in the plan's
+# contacts, 20 s every 50 s: the proxy drops what is sent between them.
+# ION on node 2 sends only in the contacts its own clock sees open, so
+# once that clock is off by more than a contact, its requests go out
+# while the link is down.  bptime serve sends a beacon early in each
+# contact to a node that has asked before; bptimed takes the offset
+# from it, corrects ION's utcdelta (--utcdelta), and syncs in that same
+# contact.  Node 2's utcdelta stands in for the clock error.
+#
+#   1. contact 0: a session, so that node 1 knows node 2
+#   2. node 2 60 s behind: by its own clock, its next contact opens
+#      after node 1's next beacon, which bptimed takes between sessions
+#      (bptime listen); utcdelta back to 0, and a session in contact 1,
+#      within 3 ms
+#   3. node 2 25 s behind: by its own clock, a contact opens between two
+#      of the link's, and bptimed starts a session that gets no reply;
+#      node 1's beacon in contact 2 ends it, utcdelta back to 0, and a
+#      session in contact 2, within 3 ms
+#
+
+# shellcheck source=../common/lib.sh
+. ../common/lib.sh
+
+trap 'stop_all' EXIT
+
+banner "Testing bptime and bptimed from a cold start: a clock" \
+    "off by more than a contact, set right by node 1's beacons."
+
+find_programs
+
+echo "Killing old ION..."
+./cleanup
+sleep 1
+
+echo "Starting nodes 1 and 2..."
+start_nodes 1 2
+
+# Contacts k = 0..3, both ways: [B + k*P, B + k*P + L].
+B=$(($(date +%s) + 3))
+P=50
+L=20
+{
+    echo "a range $(stamp $((B - 100))) $(stamp $((B + 3600))) 1 2 1"
+    for k in 0 1 2 3; do
+        from=$(stamp $((B + k * P)))
+        to=$(stamp $((B + k * P + L)))
+        echo "a contact $from $to 1 2 $PLAN_RATE"
+        echo "a contact $from $to 2 1 $PLAN_RATE"
+    done
+} > plan.ionrc
+load_plan plan.ionrc 1 2
+
+# The link, by the true time: up in the contacts, down between them.
+link_up()
+{
+    for k in 0 1 2 3; do
+        until_time $((B + k * P))
+        rm -f outage
+        until_time $((B + k * P + L))
+        touch outage
+    done
+}
+touch outage
+link_up &
+echo $! > link.pid
+
+proxy proxy.pid 1.0 0 5271 5261 5272 5262 --outage "$HERE/outage"
+serve 1 ipn:1.123
+
+# --- 1: node 1 learns of node 2 --------------------------------------
+echo "1: a session in contact 0..."
+until_time $((B + 1))
+(cd node2 && bptime probe ipn:2.124 ipn:1.123) > probe.json 2>&1
+rc=$?
+[ "$rc" -eq 0 ] || fail "a session in contact 0: exit $rc, not 0"
+check "a session in contact 0, accepted" accepted probe.json
+
+# cold <seconds behind> <sessions> <log> <until>: node 2's clock set
+# that far behind, and bptimed on it until it has ended that many
+# sessions, or until then
+cold()
+{
+    (cd node2 && bptime utcdelta "$1") > "${3%.json}.out" 2>&1
+    (cd node2 && exec python3 "$BPTIMED" ipn:2.124 --poll 1 --utcdelta) \
+        > "$3" 2>&1 &
+    echo $! > bptimed.pid
+    while [ "$(grep -c '"session_end"' "$3")" -lt "$2" ] &&
+        [ "$(date +%s)" -lt "$4" ]; do
+        sleep 1
+    done
+    kill "$(cat bptimed.pid)" 2>/dev/null
+    wait "$(cat bptimed.pid)" 2>/dev/null
+    rm -f bptimed.pid
+}
+
+# --- 2: a beacon between sessions -------------------------------------
+echo "2: node 2 60 s behind, a beacon in contact 1..."
+cold 60 1 listen.json $((B + P + L))
+check "60 s behind: a beacon between sessions, a session in contact 1" \
+    cold listen.json listen 60 "$LIMIT"
+
+# --- 3: a beacon that ends a session ----------------------------------
+echo "3: node 2 25 s behind, a session between contacts..."
+cold 25 2 probe2.json $((B + 2 * P + L))
+check "25 s behind: a beacon ends a session, a session in contact 2" \
+    cold probe2.json probe 25 "$LIMIT"
+
+echo "Cleaning up..."
+stop_all
+./cleanup
+
+exit "$FAIL"

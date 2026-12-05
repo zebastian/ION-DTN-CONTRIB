@@ -4,11 +4,15 @@ bptime - two-way time transfer between ION-DTN neighbors
 
 =head1 SYNOPSIS
 
-B<bptime serve> I<own endpoint ID>
+B<bptime serve> I<own endpoint ID> [B<--beacon> I<endpoint ID>]...
 
 B<bptime neighbors>
 
 B<bptime probe> I<own endpoint ID> I<peer endpoint ID> [I<options>]
+
+B<bptime listen> I<own endpoint ID> [I<seconds>]
+
+B<bptime utcdelta> [I<change>]
 
 =head1 DESCRIPTION
 
@@ -32,6 +36,17 @@ Run it on the nodes whose clock others should follow: every node that
 answers is trusted.  It runs until SIGINT or SIGTERM, or until BP stops,
 and notes start and stop in the ION log.
 
+It also sends beacons, for nodes whose clock is too far off to ask.  ION
+sends only in the contacts its own clock sees open: a node whose clock
+is off by more than a contact sends its requests while the link is down,
+but can still receive.  2 s or more into each contact to a node that has
+asked for time before, or is named with B<--beacon> (up to 64 nodes in
+all), once a second has passed with no request to answer, it sends one
+beacon to the endpoint that asked, or the one named: the time it leaves
+and the plan's one-way light time to that node.  It sends
+none in a contact in which the node has asked, or that closes within a
+second, or if the plan gives no light time.
+
 =item B<neighbors>
 
 Prints, as one line of JSON, the nodes this node has a scheduled contact
@@ -48,6 +63,26 @@ with its t1 to t4, its round-trip time and the contact it was sent in,
 the bytes its request and reply take on the link as ION reckons them
 against a contact's volume, the plan's rates each way, and whether it is
 left out and why; whether the session was accepted, and if not, why.
+A beacon from the peer is reported too.  If one comes before any reply
+and puts the offset more than 3 s (B<--rtt-tol>) off, it ends the
+session, rejected: this node's clock is likely off by more than a
+contact.
+
+=item B<listen>
+
+Prints each beacon that reaches I<own endpoint ID> as one line of JSON,
+with the time it came (t4) by this node's clock, until SIGINT or
+SIGTERM, or for I<seconds>.  Beacons that were waiting when it started
+are dropped: when they came, no one can tell.  The offset a beacon gives
+is t3 plus the light time less t4, good to a second or so: the plan
+gives light times in whole seconds.
+
+=item B<utcdelta>
+
+Changes ION's B<utcdelta> by I<change> seconds, if given, and prints it
+before and after as one line of JSON.  ION's time is the clock less
+B<utcdelta>: it is how ION corrects a clock it must not step (see
+B<ionrc>(5)).
 
 =back
 
@@ -76,6 +111,7 @@ priority:
 
     BPTIME/1 REQ <session> <seq> <t1>
     BPTIME/1 RSP <session> <seq> <t1> <t2> <t3>
+    BPTIME/1 BCN <seq> <t3> <owlt>
 
 =head1 OPTIONS
 

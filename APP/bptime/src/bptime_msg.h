@@ -2,17 +2,21 @@
 // SPDX-FileCopyrightText: 2026 Sebastian Jennen
 
 /*
- * bptime_msg.h: the two messages of bptime's time transfer, as they
+ * bptime_msg.h: the messages of bptime's time transfer, as they
  * travel in bundle payloads.  Plain C, no ION, so the tests and the
  * fuzzer build with the source dir alone.
  *
  *   BPTIME/1 REQ <session> <seq> <t1>
  *   BPTIME/1 RSP <session> <seq> <t1> <t2> <t3>
+ *   BPTIME/1 BCN <seq> <t3> <owlt>
  *
  * The prober sends a request at t1 by its own clock.  The server
  * notes when the request arrived (t2) and when its reply leaves (t3)
- * by its own clock, and echoes session, seq and t1.  Times are
- * integer nanoseconds of UTC as each node's ION sees it.
+ * by its own clock, and echoes session, seq and t1.  A beacon is the
+ * server's own: it leaves at t3, at the start of a contact to a node
+ * whose clock may be too far off for it to ask, and carries the plan's
+ * one-way light time to that node (owlt).  Times are integer
+ * nanoseconds of UTC as each node's ION sees it.
  *
  * Every message has exactly one spelling: decimal numbers, single
  * spaces, no leading zeros, no "-0", and nothing after the last
@@ -38,22 +42,25 @@ extern "C" {
 typedef enum
 {
 	BptimeRequest = 1,
-	BptimeReply = 2
+	BptimeReply = 2,
+	BptimeBeacon = 3
 } BptimeMsgType;
 
 typedef struct
 {
 	BptimeMsgType type;
 	uint64_t      session; /* the prober's session */
-	uint32_t      seq;     /* request number in the session, from 0 */
+	uint32_t      seq;     /* request number in the session, from 0;
+				  a beacon's: the server's count */
 	int64_t	      t1;      /* request sent, prober's clock */
 	int64_t	      t2;      /* request received, server's clock */
-	int64_t	      t3;      /* reply sent, server's clock */
+	int64_t	      t3;      /* reply or beacon sent, server's clock */
+	int64_t	      owlt;    /* a beacon's: the plan's light time */
 } BptimeMsg;
 
 /*
  * Writes 'msg' to 'buf' as text, NUL-terminated.  A request carries
- * no t2 and t3.  Returns the length without the NUL, or -1 if the
+ * no t2 and t3, a beacon only seq, t3 and owlt.  Returns the length without the NUL, or -1 if the
  * type is unknown or 'size' is too small.
  */
 int bptimeFormatMsg(const BptimeMsg *msg, char *buf, size_t size);

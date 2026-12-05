@@ -17,8 +17,8 @@ itself from the measured round trip, may go on over several contacts with
 the same neighbor (as long as the contact plan between the two stays the
 same), and accepts the session only if every request and reply went over a
 live contact. An accepted session is fitted (estimate() below), and the
-offset goes to chrony's SOCK refclock (default) or steps the clock
-(--direct).
+offset goes to chrony's SOCK refclock (default), steps the clock
+(--direct), or changes ION's utcdelta in whole seconds (--utcdelta).
 
 One session per contact pass; a long pass is synced again every --resync
 seconds. A rejected session is retried while the pass lasts (at most 3
@@ -29,6 +29,19 @@ With --peer, bptimed syncs only to the sources named, trying them in the
 order given. Without, every neighbor that answers is a time authority,
 nearest first: run `bptime serve` only on nodes whose clock should be
 trusted, and name the sources where a nearer node serves none (a relay).
+
+A node whose clock is off by more than a contact (after a reset) can't
+sync that way: ION sends only in the contacts its own clock sees open,
+and the link is up in those that are. So `bptime serve` sends a beacon
+early in each contact to a node that has asked before: when it left by
+the server's clock, and the plan's light time. Between sessions
+bptimed waits for one (`bptime listen`); a session that has no reply
+yet ends on one that puts the offset more than 3 s off. If no session
+has been accepted for 2 * --resync (none yet, after a restart) and a
+beacon puts the offset more than 3 s off, that offset goes out as a
+session's would: a coarse correction, good to a second or so, after
+which the plan's contacts are the link's again and sessions run, from
+2 s after the step.
 
 The estimator, for one accepted session of t1..t4 exchanges with a direct
 neighbor, possibly spread over several contacts:
@@ -86,6 +99,8 @@ import functools
 import json
 import math
 import os
+import select
+import signal
 import socket
 import struct
 import subprocess
@@ -98,6 +113,8 @@ MAX_TRIES = 3
 MAX_FREQ = 500e-6  # no clock drifts faster: 500 ppm
 MAX_ROUNDS = 6  # of leaving out delayed replies
 MAX_SPAN = 43200.0  # the probe's longest session (s)
+COARSE = 3.0  # a beacon further off than this (s) corrects a cold clock
+SETTLE = 2.0  # s to wait after that step, before a session
 # frame: the share of the relative motion along the line of sight that
 # the client is taken to carry; the server carries the rest. (The legs
 # differ by the client's motion alone.)
@@ -645,6 +662,20 @@ def neighbors(bptime):
     return json.loads(p.stdout)
 
 
+def set_utcdelta(bptime, change):
+    """Changes ION's utcdelta by change seconds; {"was", "utcdelta"}."""
+    p = subprocess.run(
+        [bptime, "utcdelta", str(change)],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    if p.returncode != 0:
+        raise RuntimeError(p.stderr.strip()[-300:] or "utcdelta failed")
+    return json.loads(p.stdout)
+
+
 def apply(est, delta_utc, args):
     """Send the session's offset to chrony or the clock. Returns action text.
     The centroid epoch is best constrained; a long (multi-contact) session's
@@ -658,6 +689,14 @@ def apply(est, delta_utc, args):
     age = now - tag_real
     if args.dry_run:
         return "none (dry run)", age
+    if args.utcdelta:
+        # ION time is the clock less utcdelta: to put it ahead by the
+        # offset, utcdelta goes down by it, in whole seconds.
+        change = -round(off)
+        if change == 0:
+            return "utcdelta unchanged", age
+        d = set_utcdelta(args.bptime, change)
+        return f"utcdelta {d['was']} -> {d['utcdelta']}", age
     if args.direct:
         if args.use_freq:
             # A short session may report more than any clock drifts.
@@ -788,6 +827,90 @@ def session(args, peer_eid):
     return out, sess
 
 
+class Listener:
+    """`bptime listen` on the own endpoint, between sessions: a session
+    needs the endpoint, and stops it. Beacons that come meanwhile go to
+    the session (`bptime probe` reports the peer's)."""
+
+    def __init__(self, args):
+        self.args = args
+        self.p = None
+        self.buf = b""
+
+    def signal(self, signum):
+        """Passes signum on, waiting for nothing: from a signal handler."""
+        if self.p is not None:
+            self.p.send_signal(signum)
+
+    def stop(self):
+        if self.p is not None:
+            self.p.terminate()
+            try:
+                self.p.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                self.p.kill()
+                self.p.wait()
+            self.p.stdout.close()
+            self.p.stderr.close()
+            self.p, self.buf = None, b""
+
+    def wait(self, seconds):
+        """The beacons that come within 'seconds', returning as soon as
+        one has ([] if none): each {"source", "node", "t3", "t4", "owlt",
+        "delta_from_utc", ...}."""
+        if self.p is None:
+            self.p = subprocess.Popen(
+                [self.args.bptime, "listen", self.args.eid],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+        fd = self.p.stdout.fileno()
+        if b"\n" not in self.buf and select.select([fd], [], [], seconds)[0]:
+            got = os.read(fd, 4096)
+            if not got:  # it ended
+                err = self.p.stderr.read().decode(errors="replace").strip()
+                self.stop()
+                raise RuntimeError(err[-300:] or "listen ended")
+            self.buf += got
+        *done, self.buf = self.buf.split(b"\n")
+        return [json.loads(line) for line in done if line.strip()]
+
+
+def beacon_offset(b):
+    """A beacon's offset (s), server minus this node: the time it left by
+    the server's clock, plus the plan's light time, less the time it came
+    by this node's. Good to the plan's light time (whole seconds) and
+    what held the beacon up."""
+    return (b["t3"] + b["owlt"] - b["t4"]) / 1e9
+
+
+def coarse(b, delta_utc, synced, args):
+    """A beacon from a source: logged, and applied as a session's offset
+    would be if this node has no session accepted lately (synced False)
+    and the beacon puts the offset more than COARSE off. Returns True if
+    it was applied."""
+    if b["owlt"] < 0 or (args.peers and b["node"] not in dict(args.peers)):
+        return False
+    off = beacon_offset(b)
+    log(event="beacon", node=b["node"], offset=off)
+    if synced or abs(off) <= COARSE:
+        return False
+    tag = b["t4"] / 1e9
+    est = {"tag_local": tag, "offset": off, "tag_last_local": tag}
+    est.update(offset_last=off, freq=0.0)
+    try:
+        action, _ = apply(est, delta_utc, args)
+    # As a session's apply(): it must not end the daemon.
+    except Exception as e:  # noqa: BLE001
+        log(event="error", error=f"coarse: {e}")
+        return False
+    log(event="coarse", node=b["node"], offset=off, action=action)
+    # ION's clock daemons tick once a second, and in the first second after
+    # a step a send can stall for some 0.4 s: a session waits it out.
+    time.sleep(SETTLE)
+    return True
+
+
 def sources(nb, args):
     """The neighbors to sync with and their EIDs, in the order to try them:
     the --peer sources in the order given, else every neighbor, nearest (by
@@ -854,10 +977,17 @@ def main():
         "it orbits (default: the source taken as at rest)",
     )
     ap.add_argument("--sock", default="/run/chrony.bptime.sock")
-    ap.add_argument(
+    out = ap.add_mutually_exclusive_group()
+    out.add_argument(
         "--direct",
         action="store_true",
         help="step CLOCK_REALTIME instead of feeding chrony",
+    )
+    out.add_argument(
+        "--utcdelta",
+        action="store_true",
+        help="change ION's utcdelta instead, in whole seconds: ION's way "
+        "with a clock that must not be stepped",
     )
     ap.add_argument(
         "--use-freq",
@@ -893,8 +1023,6 @@ def main():
     own_node, _ = eid_parts(args.eid)
     args.peers = [(eid_parts(eid)[0], eid) for eid in args.peer]
 
-    # (node, contact_start) -> {"tries", "last_ok", "retry_at", "dead"}
-    passes = {}
     log(
         event="start",
         eid=args.eid,
@@ -902,6 +1030,33 @@ def main():
         peers=args.peer,
         server_period=args.server_period,
     )
+    listener = Listener(args)
+
+    def stopped(signum, _frame):
+        # The listener would hold the endpoint: it goes too. A session or
+        # a neighbors call under way ends on its own, as it would have;
+        # an exception here would make subprocess.run() kill it.
+        listener.signal(signum)
+        signal.signal(signum, signal.SIG_DFL)
+        os.kill(os.getpid(), signum)
+
+    signal.signal(signal.SIGTERM, stopped)
+    signal.signal(signal.SIGINT, stopped)
+    try:
+        return run(args, own_node, listener)
+    finally:
+        listener.stop()
+
+
+def run(args, own_node, listener):
+    """bptimed's loop; returns only with --once."""
+    # (node, contact_start) -> {"tries", "last_ok", "retry_at", "dead"}
+    passes = {}
+    synced_at = None  # time.monotonic() of the last accepted session
+
+    def synced():
+        return synced_at is not None and time.monotonic() - synced_at < 2 * args.resync
+
     while True:
         try:
             nb = neighbors(args.bptime)
@@ -917,7 +1072,16 @@ def main():
 
         chosen = pick(nb, passes, own_node, args)
         if chosen is None:
-            time.sleep(args.poll)
+            try:
+                heard = listener.wait(args.poll)
+            # Nor a listener that fails: bptimed sleeps instead.
+            except Exception as e:  # noqa: BLE001
+                log(event="error", error=f"listen: {e}")
+                time.sleep(args.poll)
+                continue
+            for b in heard:
+                if coarse(b, b["delta_from_utc"], synced(), args):
+                    passes.clear()  # the contacts are other ones now
             continue
 
         _key, n, st, peer = chosen
@@ -928,6 +1092,7 @@ def main():
             plan_owlt=n["owlt"],
         )
         st["tries"] += 1
+        listener.stop()
         try:
             res, sess = session(args, peer)
         # Nor one failed session.
@@ -936,11 +1101,15 @@ def main():
         log(event="session_end", **res)
         if res["ok"]:
             st["last_ok"], st["tries"] = time.time(), 0
+            synced_at = time.monotonic()
         else:
             if sess is not None and sess.get("received", 0) == 0:
                 st["dead"] = True  # neighbor doesn't serve time
             rtt = (sess or {}).get("first_rtt", -1)
             st["retry_at"] = time.time() + max(60.0, 2 * rtt if rtt > 0 else 0)
+        b = (sess or {}).get("beacon")
+        if b and coarse(b, sess.get("delta_from_utc", 0), synced(), args):
+            passes.clear()
         if args.once:
             return 0 if res["ok"] else 2
 

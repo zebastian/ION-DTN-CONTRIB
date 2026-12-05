@@ -79,8 +79,38 @@ static void testReply(void)
 					again.t3 == INT64_MAX,
 			"extremes round trip");
 	CHECK(bptimeFormatMsg(&msg, buf, 20) < 0, "buffer too small");
-	msg.type = (BptimeMsgType) 3;
+	msg.type = (BptimeMsgType) 4;
 	CHECK(bptimeFormatMsg(&msg, buf, sizeof(buf)) < 0, "unknown type");
+}
+
+static void testBeacon(void)
+{
+	BptimeMsg msg;
+	BptimeMsg again;
+	char	  buf[BPTIME_MSG_MAX];
+
+	CHECK(parses("BPTIME/1 BCN 3 1764849602000456789 2000000000", &msg),
+			"beacon parses");
+	CHECK(msg.type == BptimeBeacon && msg.seq == 3 &&
+					msg.t3 == 1764849602000456789LL &&
+					msg.owlt == 2000000000 &&
+					msg.session == 0 && msg.t1 == 0 &&
+					msg.t2 == 0,
+			"beacon fields");
+	CHECK(bptimeFormatMsg(&msg, buf, sizeof(buf)) > 0 &&
+					strcmp(buf,
+							"BPTIME/1 BCN 3 "
+							"1764849602000456789 "
+							"2000000000") == 0,
+			"beacon formats back");
+	msg.seq = UINT32_MAX;
+	msg.t3 = INT64_MIN;
+	msg.owlt = INT64_MIN;
+	CHECK(bptimeFormatMsg(&msg, buf, sizeof(buf)) > 0 && parses(buf, &again) &&
+					again.seq == UINT32_MAX &&
+					again.t3 == INT64_MIN &&
+					again.owlt == INT64_MIN,
+			"beacon extremes round trip");
 }
 
 static void testMalformed(void)
@@ -112,6 +142,13 @@ static void testMalformed(void)
 		"BPTIME/1 REQ 1 2 3\n",
 		"BPTIME/1 RSP 1 2 3 4",
 		"BPTIME/1 RSP 1 2 3 4 5 6",
+		"BPTIME/1 BCN 1 2",
+		"BPTIME/1 BCN 1 2 3 4",
+		"BPTIME/1 BCN -1 2 3",
+		"BPTIME/1 BCN 4294967296 2 3",
+		"BPTIME/1 BCN 1 2 -0",
+		"BPTIME/1 BCN 1 2 3 ",
+		"BPTIME/1 bcn 1 2 3",
 		"BPTIME/1 req 1 2 3",
 		"BPTIME/2 REQ 1 2 3",
 		"DTNSYNC/1 REQ 1 2 3",
@@ -145,6 +182,7 @@ int main(void)
 {
 	testRequest();
 	testReply();
+	testBeacon();
 	testMalformed();
 	if (failures)
 	{

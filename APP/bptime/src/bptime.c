@@ -5,10 +5,29 @@
  * bptime.c: two-way time transfer between neighboring ION-DTN nodes,
  * NTP-style (t1..t4), carried in bundles.
  *
- * bptime serve <own EID>
+ * bptime serve <own EID> [--beacon <EID>]...
  *     Answers every request with the time it arrived (t2) and the
  *     time the reply leaves (t3), by this node's clock.  Run it on
  *     the nodes whose clock others should follow.
+ *     It also sends beacons: 2 s or more into each contact to a node
+ *     that has asked for time before, or is named with --beacon, once
+ *     a second has passed with no request, one to the endpoint that
+ *     asked, with the time it leaves and the plan's one-way light
+ *     time, unless that node has asked in this contact.
+ *     A node whose clock is off by more than a contact can't ask: ION
+ *     sends only in the contacts its own clock sees open.  It can
+ *     still receive.
+ *
+ * bptime listen <own EID> [<seconds>]
+ *     Prints each beacon as it comes, a line of JSON with the time it
+ *     came (t4) by this node's clock, until stopped or for that many
+ *     seconds.  Beacons that were waiting when it started are dropped:
+ *     when they came, no one can tell.
+ *
+ * bptime utcdelta [<change>]
+ *     Changes ION's utcdelta by <change> seconds, if given, and
+ *     prints it before and after, as JSON.  It is how ION corrects a
+ *     clock it must not step (ionrc(5)).
  *
  * bptime neighbors
  *     Prints, as JSON, the nodes this node has a scheduled contact
@@ -78,7 +97,9 @@
 #define BPTIME_HAVE_FQNN 1
 #endif
 
+#include <errno.h>
 #include <inttypes.h>
+#include <limits.h>
 #include <math.h>
 #include <pthread.h>
 #include <signal.h>
@@ -118,8 +139,19 @@
 #define REASON_LEN	200
 #define EID_LEN		256
 
-/* Lifetime of a reply, s. */
+/* Lifetime of a reply or a beacon, s. */
 #define REPLY_LIFETIME	86400
+
+/* The most clients 'bptime serve' beacons to. */
+#define MAX_CLIENTS	64
+
+/*
+ * A beacon leaves this long into a contact (ION switches contacts on
+ * a one-second clock), and only while the contact stays open this
+ * much longer, s.
+ */
+#define BEACON_GUARD	2.0
+#define BEACON_MARGIN	1.0
 
 /*
  * ION's nominal size of a primary block, which its guessBundleSize()
@@ -400,15 +432,299 @@ static int sendText(char *dest, char *text, int lifetime)
 	return 0;
 }
 
-static int serve(char *ownEid)
+static BptimePlan planAtStart;
+static BptimePlan planNow;
+
+/* A node 'bptime serve' beacons to: the endpoint it last asked from. */
+
+typedef struct
+{
+	uint64_t node;
+	char	 eid[EID_LEN];
+	double	 heard;	   /* its last request, s; -1: never */
+	double	 pass;	   /* start of the contact to it open now, or 0 */
+	double	 beaconed; /* start of the last contact dealt with, or 0 */
+	int	 pinned;   /* named with --beacon: never gives way */
+} Client;
+
+static Client	clients[MAX_CLIENTS];
+static int	nClients = 0;
+static uint32_t nBeacons = 0;
+
+/*
+ * Notes that 'eid' asked for time at 'now', or, if 'pinned', that it
+ * is to have beacons whether it asks or not.  A node has one client,
+ * the endpoint it last asked from.  With the table full, the client
+ * heard from least lately gives way, unless every one is pinned.
+ * Returns 0, or -1 if 'eid' names no ipn node, or if it is to be
+ * pinned and every client is.
+ */
+
+static int remember(const char *eid, double now, int pinned)
+{
+	uint64_t node = ipnNode(eid);
+	Client	*c = NULL;
+	int	 i;
+
+	if (node == 0 || strlen(eid) >= EID_LEN)
+	{
+		return -1;
+	}
+
+	for (i = 0; i < nClients && c == NULL; i++)
+	{
+		if (clients[i].node == node)
+		{
+			c = &clients[i];
+		}
+	}
+
+	if (c == NULL && nClients < MAX_CLIENTS)
+	{
+		c = &clients[nClients++];
+	}
+
+	if (c == NULL)
+	{
+		for (i = 0; i < MAX_CLIENTS; i++)
+		{
+			if (!clients[i].pinned &&
+					(c == NULL || clients[i].heard < c->heard))
+			{
+				c = &clients[i];
+			}
+		}
+
+		if (c == NULL)
+		{
+			return pinned ? -1 : 0; /* all pinned: those stay */
+		}
+	}
+
+	if (c->node != node)
+	{
+		c->node = node;
+		c->heard = -1.0;
+		c->beaconed = 0.0;
+	}
+
+	istrcpy(c->eid, eid, sizeof(c->eid));
+	if (pinned)
+	{
+		c->pinned = 1;
+	}
+	else
+	{
+		c->heard = now;
+	}
+
+	return 0;
+}
+
+/*
+ * Sets each client's 'pass': the start of the usable contacts from
+ * 'local' to it that hold 'now', the earliest, or 0.  One pass over
+ * ION's contacts for all of them.  Returns 0 or -1.
+ */
+
+static int findPasses(const BptimeUse *use, uint64_t local, double now)
+{
+	Sdr	      sdr = getIonsdr();
+	PsmPartition  wm = getIonwm();
+	IonVdb	     *vdb = getIonVdb();
+	PsmAddress    elt;
+	IonCXref     *cx;
+	BptimeContact contact;
+	int	      i;
+
+	for (i = 0; i < nClients; i++)
+	{
+		clients[i].pass = 0.0;
+	}
+
+	if (vdb == NULL || sdr_begin_xn(sdr) < 0)
+	{
+		return -1;
+	}
+
+	for (elt = sm_rbt_first(wm, vdb->contactIndex); elt;
+			elt = sm_rbt_next(wm, elt))
+	{
+		cx = (IonCXref *) psp(wm, sm_rbt_data(wm, elt));
+		contact.from = CX_FROM(cx);
+		contact.to = CX_TO(cx);
+		contact.start = (double) cx->fromTime;
+		contact.end = (double) cx->toTime;
+		contact.confidence = cx->confidence;
+		contact.type = contactType(cx->type);
+		contact.rate = (double) cx->xmitRate;
+		if (contact.from != local || contact.start > now ||
+				contact.end <= now ||
+				!bptimeUsable(use, &contact))
+		{
+			continue;
+		}
+
+		for (i = 0; i < nClients; i++)
+		{
+			if (clients[i].node == contact.to &&
+					(clients[i].pass == 0.0 ||
+							contact.start < clients[i].pass))
+			{
+				clients[i].pass = contact.start;
+			}
+		}
+	}
+
+	sdr_exit_xn(sdr);
+	return 0;
+}
+
+/*
+ * A beacon to each client whose contact opened BEACON_GUARD seconds or
+ * more ago and stays open BEACON_MARGIN longer, once a contact, unless
+ * it asked in that contact or the plan gives no light time to it.
+ */
+
+static void sendBeacons(uint64_t local, double now)
+{
+	BptimeUse use = { 1.0, 0 };
+	BptimeMsg msg;
+	Client	 *c;
+	char	  text[BPTIME_MSG_MAX];
+	double	  owlt;
+	int	  i;
+
+	if (nClients == 0 || findPasses(&use, local, now) < 0)
+	{
+		return;
+	}
+
+	for (i = 0; i < nClients; i++)
+	{
+		c = &clients[i];
+		if (c->pass == 0.0 || c->pass == c->beaconed ||
+				now - c->pass < BEACON_GUARD)
+		{
+			continue;
+		}
+
+		c->beaconed = c->pass;
+		if (c->heard >= c->pass ||
+				takeSnapshot(&planNow, &use, local, c->node) < 0 ||
+				!bptimeCovered(&planNow, local, c->node,
+						now - BEACON_GUARD,
+						now + BEACON_MARGIN))
+		{
+			continue;
+		}
+
+		owlt = bptimeOwlt(&planNow, local, c->node, now);
+		if (owlt < 0.0)
+		{
+			continue;
+		}
+
+		memset(&msg, 0, sizeof(msg));
+		msg.type = BptimeBeacon;
+		msg.seq = nBeacons++;
+		msg.owlt = (int64_t) (owlt * 1e9);
+		msg.t3 = utcNs();
+		if (bptimeFormatMsg(&msg, text, sizeof(text)) < 0 ||
+				sendText(c->eid, text, REPLY_LIFETIME) < 0)
+		{
+			writeMemoNote("[?] bptime can't send a beacon to",
+					c->eid);
+		}
+	}
+}
+
+/*
+ * Answers the request in 'dlv', which arrived at 'received', and
+ * releases it.  Returns 0 if it was one, else -1.
+ */
+
+static int answer(BpDelivery *dlv, int64_t received)
+{
+	BptimeMsg msg;
+	char	  text[BPTIME_MSG_MAX];
+	char	  source[EID_LEN];
+	int	  len;
+
+	len = dlv->result == BpPayloadPresent ?
+			readPayload(dlv, text, sizeof(text)) :
+			-1;
+	if (len < 0 || bptimeParseMsg(text, (size_t) len, &msg) < 0 ||
+			msg.type != BptimeRequest ||
+			dlv->bundleSourceEid == NULL ||
+			strlen(dlv->bundleSourceEid) >= sizeof(source))
+	{
+		bp_release_delivery(dlv, 1);
+		return -1;
+	}
+
+	istrcpy(source, dlv->bundleSourceEid, sizeof(source));
+	bp_release_delivery(dlv, 1);
+	msg.type = BptimeReply;
+	msg.t2 = received;
+	msg.t3 = utcNs();
+	if (bptimeFormatMsg(&msg, text, sizeof(text)) < 0 ||
+			sendText(source, text, REPLY_LIFETIME) < 0)
+	{
+		writeMemoNote("[?] bptime can't reply to", source);
+	}
+
+	(void) remember(source, seconds(received), 0);
+	return 0;
+}
+
+/*
+ * Wakes serve's receive once a second, for the beacons.  A receive
+ * with a timeout would start a timer thread for each request, and
+ * cancel and join it inside an SDR transaction, before the request's
+ * t2 is taken.  Ends cancelled, in its sleep.
+ */
+
+static void *tick(void *arg)
+{
+	BpSAP		own = (BpSAP) arg;
+	struct timespec second = { 1, 0 };
+
+	for (;;)
+	{
+		nanosleep(&second, NULL);
+		bp_interrupt(own);
+	}
+
+	return NULL;
+}
+
+static int serve(int argc, char **argv)
 {
 	BpDelivery dlv;
-	BptimeMsg  msg;
-	char	   text[BPTIME_MSG_MAX];
-	char	   source[EID_LEN];
+	char	  *ownEid = argv[0];
+	uint64_t   local;
 	int64_t	   received;
-	int	   len;
+	double	   now;
+	double	   lastRequest = 0.0;
+	pthread_t  ticker;
+	sigset_t   quit;
+	sigset_t   previous;
 	int	   rc = 0;
+	int	   i;
+
+	for (i = 1; i < argc; i += 2)
+	{
+		if (strcmp(argv[i], "--beacon") != 0 || i + 1 == argc ||
+				remember(argv[i + 1], 0.0, 1) < 0)
+		{
+			fprintf(stderr,
+					"bptime: serve takes --beacon "
+					"ipn:<node>.<service>, at most %d.\n",
+					MAX_CLIENTS);
+			return EXIT_ERROR;
+		}
+	}
 
 	if (bp_attach() < 0)
 	{
@@ -423,8 +739,24 @@ static int serve(char *ownEid)
 		return EXIT_ERROR;
 	}
 
+	sigemptyset(&quit);
+	sigaddset(&quit, SIGINT);
+	sigaddset(&quit, SIGTERM);
+	pthread_sigmask(SIG_BLOCK, &quit, &previous);
+	rc = pthread_create(&ticker, NULL, tick, sap);
+	pthread_sigmask(SIG_SETMASK, &previous, NULL);
+	if (rc != 0)
+	{
+		putErrmsg("bptime can't start its ticker.", NULL);
+		bp_close(sap);
+		sap = NULL;
+		bp_detach();
+		return EXIT_ERROR;
+	}
+
 	isignal(SIGINT, handleQuit);
 	isignal(SIGTERM, handleQuit);
+	local = getOwnFqnn();
 	writeMemoNote("[i] bptime is serving time on", ownEid);
 	while (!interrupted)
 	{
@@ -442,30 +774,31 @@ static int serve(char *ownEid)
 			break;
 		}
 
-		len = dlv.result == BpPayloadPresent ?
-				readPayload(&dlv, text, sizeof(text)) :
-				-1;
-		if (len < 0 || bptimeParseMsg(text, (size_t) len, &msg) < 0 ||
-				msg.type != BptimeRequest ||
-				dlv.bundleSourceEid == NULL ||
-				strlen(dlv.bundleSourceEid) >= sizeof(source))
+		/*
+		 * The ticker, or a quit.  Beacons wait for a second with no
+		 * request: no reply waits for them.
+		 */
+
+		if (dlv.result == BpReceptionInterrupted)
 		{
 			bp_release_delivery(&dlv, 1);
+			now = seconds(received);
+			if (!interrupted &&
+					(now - lastRequest >= 1.0 ||
+							now < lastRequest))
+			{
+				sendBeacons(local, now);
+			}
+
 			continue;
 		}
 
-		istrcpy(source, dlv.bundleSourceEid, sizeof(source));
-		bp_release_delivery(&dlv, 1);
-		msg.type = BptimeReply;
-		msg.t2 = received;
-		msg.t3 = utcNs();
-		if (bptimeFormatMsg(&msg, text, sizeof(text)) < 0 ||
-				sendText(source, text, REPLY_LIFETIME) < 0)
-		{
-			writeMemoNote("[?] bptime can't reply to", source);
-		}
+		lastRequest = seconds(received);
+		(void) answer(&dlv, received);
 	}
 
+	pthread_cancel(ticker);
+	pthread_join(ticker, NULL);
 	writeMemoNote("[i] bptime has stopped serving time on", ownEid);
 	bp_close(sap);
 	sap = NULL;
@@ -482,9 +815,6 @@ typedef struct
 	double	 inUntil;  /* end of the contact back, at arrival */
 	double	 owlt;	   /* -1: no range */
 } Neighbor;
-
-static BptimePlan planAtStart;
-static BptimePlan planNow;
 
 static int listed(const uint64_t *nodes, int count, uint64_t node)
 {
@@ -685,6 +1015,12 @@ typedef struct
 	int  sendErrors;
 	int  planChanged;
 	char stopReason[160];
+
+	/* The main thread's: the peer's last beacon, and when it came. */
+	int	  beaconSeen;
+	int	  beaconStop; /* it ended the session */
+	BptimeMsg beacon;
+	int64_t	  beaconT4;
 } Session;
 
 static Session theSession;
@@ -1048,6 +1384,41 @@ static void *sendRequests(void *arg)
 	return NULL;
 }
 
+/* The offset a beacon gives, s: server minus this node. */
+
+static double beaconOffset(const BptimeMsg *beacon, int64_t t4)
+{
+	return seconds(beacon->t3 + beacon->owlt - t4);
+}
+
+/*
+ * Notes the peer's beacon, which came at 't4'.  Returns 1 if it ends
+ * the session: no reply has come, and it puts the offset further off
+ * than any round trip may be off the plan.  This node's clock is
+ * then off by more than a contact, likely, and its requests went
+ * out while the link was down.
+ */
+
+static int heardBeacon(Session *s, const BptimeMsg *msg, int64_t t4)
+{
+	int none;
+
+	s->beaconSeen = 1;
+	s->beacon = *msg;
+	s->beaconT4 = t4;
+	pthread_mutex_lock(&s->lock);
+	none = s->nAnswered == 0;
+	if (none && msg->owlt >= 0 &&
+			fabs(beaconOffset(msg, t4)) > s->rttTolerance)
+	{
+		s->beaconStop = 1;
+		s->stop = 1;
+	}
+
+	pthread_mutex_unlock(&s->lock);
+	return s->beaconStop;
+}
+
 /*
  * The main thread's part of a session: takes the replies as they
  * come, until the sender is done and every request is answered, or
@@ -1066,6 +1437,7 @@ static void collectReplies(Session *s, int *strays, int *duplicates)
 	int	   done;
 	int	   nSent;
 	int	   nAnswered;
+	int	   fromPeer;
 	int	   len;
 
 	for (;;)
@@ -1103,10 +1475,23 @@ static void collectReplies(Session *s, int *strays, int *duplicates)
 		len = dlv.result == BpPayloadPresent ?
 				readPayload(&dlv, text, sizeof(text)) :
 				-2;
+		fromPeer = dlv.bundleSourceEid != NULL &&
+				ipnNode(dlv.bundleSourceEid) == s->peer;
 		bp_release_delivery(&dlv, 1);
 		if (len == -2)
 		{
 			continue; /* timed out or interrupted */
+		}
+
+		if (len >= 0 && bptimeParseMsg(text, (size_t) len, &msg) == 0 &&
+				msg.type == BptimeBeacon && fromPeer)
+		{
+			if (heardBeacon(s, &msg, t4))
+			{
+				return;
+			}
+
+			continue;
 		}
 
 		if (len < 0 || bptimeParseMsg(text, (size_t) len, &msg) < 0 ||
@@ -1174,12 +1559,22 @@ static void runSession(Session *s, int *strays, int *duplicates)
 		reject("interrupted");
 	}
 
+	if (s->beaconStop)
+	{
+		snprintf(s->stopReason, sizeof(s->stopReason),
+				"a beacon puts the offset at %+.0f s",
+				beaconOffset(&s->beacon, s->beaconT4));
+		reject("no reply, and %s (this node's clock off?)",
+				s->stopReason);
+	}
+
 	/*
 	 * Why the sender stopped rejects the session if the plan changed,
 	 * or if nothing came back; otherwise the replies decide.
 	 */
 
-	if (s->planChanged || (s->stopReason[0] && s->nAnswered == 0))
+	if (s->planChanged ||
+			(s->stopReason[0] && s->nAnswered == 0 && !s->beaconStop))
 	{
 		reject("%s", s->stopReason);
 	}
@@ -1330,11 +1725,24 @@ static void printSession(const Session *s, int strays, int planChanges)
 	printf(",\"windows\":%d,\"first_rtt\":%.6f,\"min_interval\":%.3f,"
 	       "\"min_span\":%.0f,"
 	       "\"sent\":%d,\"received\":%d,\"stopped_because\":\"%s\","
-	       "\"stray_replies\":%d,\"plan_changes\":%d,\"samples\":[",
+	       "\"stray_replies\":%d,\"plan_changes\":%d,\"beacon\":",
 			s->windows, s->rtt, s->minInterval, s->minSpan,
 			s->nSent, s->nAnswered,
 			s->stopReason[0] ? s->stopReason : "burst complete",
 			strays, planChanges);
+	if (s->beaconSeen)
+	{
+		printf("{\"node\":%" PRIu64 ",\"seq\":%" PRIu32 ",\"t3\":%" PRId64
+		       ",\"t4\":%" PRId64 ",\"owlt\":%" PRId64 "}",
+				s->peer, s->beacon.seq, s->beacon.t3,
+				s->beaconT4, s->beacon.owlt);
+	}
+	else
+	{
+		printf("null");
+	}
+
+	printf(",\"samples\":[");
 	for (i = 0; i < s->nSent; i++)
 	{
 		sample = &s->samples[i];
@@ -1669,11 +2077,189 @@ static int probe(int argc, char **argv)
 	return nReasons ? EXIT_REJECTED : EXIT_ACCEPTED;
 }
 
+/*
+ * The beacon in 'dlv', parsed into 'msg', with its source in 'source';
+ * 0, or -1 if it holds none.  Doesn't release 'dlv'.
+ */
+
+static int beaconIn(BpDelivery *dlv, BptimeMsg *msg, char *source, size_t size)
+{
+	char text[BPTIME_MSG_MAX];
+	int  len;
+
+	len = dlv->result == BpPayloadPresent ?
+			readPayload(dlv, text, sizeof(text)) :
+			-1;
+	if (len < 0 || bptimeParseMsg(text, (size_t) len, msg) < 0 ||
+			msg->type != BptimeBeacon ||
+			dlv->bundleSourceEid == NULL ||
+			strlen(dlv->bundleSourceEid) >= size)
+	{
+		return -1;
+	}
+
+	istrcpy(source, dlv->bundleSourceEid, size);
+	return 0;
+}
+
+static void printBeacon(const BptimeMsg *msg, const char *source, int64_t t4)
+{
+	printf("{\"local\":%" PRIu64 ",\"delta_from_utc\":%d,\"source\":",
+			getOwnFqnn(), getIonVdb()->deltaFromUTC);
+	printJsonString(source);
+	printf(",\"node\":%" PRIu64 ",\"seq\":%" PRIu32 ",\"t3\":%" PRId64
+	       ",\"t4\":%" PRId64 ",\"owlt\":%" PRId64 "}\n",
+			ipnNode(source), msg->seq, msg->t3, t4, msg->owlt);
+}
+
+static int awaitBeacons(char *ownEid, const char *forText)
+{
+	BpDelivery dlv;
+	BptimeMsg  msg;
+	char	   source[EID_LEN];
+	double	   span = -1.0;
+	double	   end = 0.0;
+	double	   left;
+	int64_t	   t4;
+	int	   timeout = BP_POLL;
+	int	   rc = 0;
+
+	if (forText && numberArg("<seconds>", forText, &span) < 0)
+	{
+		return EXIT_ERROR;
+	}
+
+	/* bptimed stops it at any time, even while it starts. */
+
+	isignal(SIGINT, handleQuit);
+	isignal(SIGTERM, handleQuit);
+	if (bp_attach() < 0)
+	{
+		fprintf(stderr, "bptime: can't attach to BP.\n");
+		return EXIT_ERROR;
+	}
+
+	if (bp_open(ownEid, &sap) < 0)
+	{
+		fprintf(stderr, "bptime: can't open own endpoint %s.\n", ownEid);
+		bp_detach();
+		return EXIT_ERROR;
+	}
+
+	/*
+	 * First the bundles that wait already: when they came, no one can
+	 * tell, so they are dropped.  Then each beacon as it comes.
+	 */
+
+	while (!interrupted)
+	{
+		if (bp_receive(sap, &dlv, timeout) < 0)
+		{
+			fprintf(stderr, "bptime: bundle reception failed.\n");
+			rc = EXIT_ERROR;
+			break;
+		}
+
+		t4 = utcNs();
+		if (dlv.result == BpEndpointStopped)
+		{
+			bp_release_delivery(&dlv, 1);
+			break;
+		}
+
+		if (timeout == BP_POLL && dlv.result == BpPayloadPresent)
+		{
+			bp_release_delivery(&dlv, 1);
+			continue;
+		}
+
+		if (timeout != BP_POLL &&
+				beaconIn(&dlv, &msg, source, sizeof(source)) == 0)
+		{
+			printBeacon(&msg, source, t4);
+			if (fflush(stdout) != 0)
+			{
+				rc = EXIT_ERROR;
+			}
+		}
+
+		bp_release_delivery(&dlv, 1);
+		if (rc != 0)
+		{
+			break;
+		}
+
+		if (timeout == BP_POLL)
+		{
+			end = nowSeconds() + span;
+		}
+
+		timeout = BP_BLOCKING;
+		if (span >= 0.0)
+		{
+			left = end - nowSeconds();
+			if (left <= 0.0)
+			{
+				break;
+			}
+
+			timeout = (int) ceil(left);
+		}
+	}
+
+	bp_close(sap);
+	sap = NULL;
+	bp_detach();
+	return rc;
+}
+
+static int utcDelta(const char *change)
+{
+	IonVdb *vdb;
+	char   *end = NULL;
+	long	by = 0;
+	long	now;
+	int	was;
+
+	if (change)
+	{
+		errno = 0;
+		by = strtol(change, &end, 10);
+		if (end == change || *end != '\0' || errno != 0 ||
+				by < -(long) INT_MAX / 2 || by > INT_MAX / 2)
+		{
+			fprintf(stderr, "bptime: bad utcdelta change: %s\n",
+					change);
+			return EXIT_ERROR;
+		}
+	}
+
+	if (ionAttach() < 0 || (vdb = getIonVdb()) == NULL)
+	{
+		fprintf(stderr, "bptime: can't attach to ION.\n");
+		return EXIT_ERROR;
+	}
+
+	was = vdb->deltaFromUTC;
+	now = (long) was + by;
+	if (now < -(long) INT_MAX || now > INT_MAX ||
+			(by != 0 && setDeltaFromUTC((int) now) < 0))
+	{
+		fprintf(stderr, "bptime: can't set utcdelta to %ld.\n", now);
+		ionDetach();
+		return EXIT_ERROR;
+	}
+
+	ionDetach();
+	printf("{\"was\":%d,\"utcdelta\":%ld}\n", was, now);
+	return fflush(stdout) == 0 ? 0 : EXIT_ERROR;
+}
+
 int main(int argc, char **argv)
 {
-	if (argc == 3 && strcmp(argv[1], "serve") == 0)
+	if (argc >= 3 && strcmp(argv[1], "serve") == 0)
 	{
-		return serve(argv[2]);
+		return serve(argc - 2, argv + 2);
 	}
 
 	if (argc == 2 && strcmp(argv[1], "neighbors") == 0)
@@ -1686,10 +2272,22 @@ int main(int argc, char **argv)
 		return probe(argc - 2, argv + 2);
 	}
 
+	if ((argc == 3 || argc == 4) && strcmp(argv[1], "listen") == 0)
+	{
+		return awaitBeacons(argv[2], argc == 4 ? argv[3] : NULL);
+	}
+
+	if ((argc == 2 || argc == 3) && strcmp(argv[1], "utcdelta") == 0)
+	{
+		return utcDelta(argc == 3 ? argv[2] : NULL);
+	}
+
 	fprintf(stderr,
-			"usage: bptime serve <own EID>\n"
+			"usage: bptime serve <own EID> [--beacon <EID>]...\n"
 			"       bptime neighbors\n"
 			"       bptime probe <own EID> <peer EID> [options]\n"
+			"       bptime listen <own EID> [<seconds>]\n"
+			"       bptime utcdelta [<change>]\n"
 			"see bptime(1) for the options\n");
 	return EXIT_ERROR;
 }

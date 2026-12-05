@@ -11,6 +11,7 @@
     check.py session   <bptimed log> <min contacts> <max error> [truth]
     check.py spans     <bptimed log> <seconds>
     check.py retried   <bptimed log> <reason> <min contacts> <max error> [truth]
+    check.py cold      <bptimed log> listen|probe <utcdelta> <max error>
     check.py biased    <bptimed log> <sizes> <up B/s> <down B/s> <max error> [truth]
     check.py chrony    <chronysock.py output> <max error> [truth]
     check.py dropped   <sizes>
@@ -24,7 +25,9 @@ Exits 0 if the check holds.
 """
 
 import json
+import re
 import runpy
+import statistics
 import sys
 import time
 
@@ -201,9 +204,48 @@ def retried(path, reason, min_windows, max_offset, truth="0"):
     return judge(ends[-1], min_windows, max_offset, truth)
 
 
+def cold(path, way, delta, max_offset):
+    """A cold start with --utcdelta: node 2's utcdelta was 'delta' (s
+    behind); a beacon put the offset within 2 s of it, between sessions
+    ('listen') or ending one that had no reply ('probe'); utcdelta was
+    corrected by it, and the next session, at the corrected utcdelta,
+    was accepted within the limit."""
+    events = lines(path)
+    at = [i for i, e in enumerate(events) if e.get("event") == "coarse"]
+    if not at:
+        print(f"no coarse correction in {path}")
+        return False
+    c = events[at[0]]
+    print(json.dumps(c))
+    m = re.fullmatch(r"utcdelta (-?\d+) -> (-?\d+)", c["action"])
+    if not m or int(m[1]) != int(delta) or abs(c["offset"] - int(delta)) > 2:
+        print(f"not a correction of utcdelta {delta} by about {delta} s")
+        return False
+    if int(m[2]) != int(m[1]) - round(c["offset"]):
+        print("utcdelta not corrected by the beacon's offset")
+        return False
+    before = [e for e in events[: at[0]] if e.get("event") == "session_end"]
+    after = [e for e in events[at[0] :] if e.get("event") == "session_end"]
+    if way == "listen" and before:
+        print(f"{len(before)} session(s) before the beacon, none expected")
+        return False
+    if way == "probe" and (
+        len(before) != 1
+        or before[0]["ok"]
+        or not any("beacon puts" in r for r in before[0].get("reasons", []))
+    ):
+        print(f"not one session ended by the beacon: {before}")
+        return False
+    if not after:
+        print("no session after the correction")
+        return False
+    return judge(after[0], 1, max_offset, m[2])
+
+
 def sizes(path):
-    """Mean size of the datagrams the proxy passed, per direction, and
-    how many it dropped."""
+    """Mean size of the datagrams the proxy passed, per direction, of
+    those within 10 B of the median, and how many it dropped. A beacon on
+    the way down, some 45 B short, is not a reply."""
     seen = {"up": [], "down": []}
     drops = 0
     with open(path) as f:
@@ -213,8 +255,12 @@ def sizes(path):
                 drops += 1
             else:
                 seen[way].append(int(size))
-    mean = {w: sum(v) / len(v) if v else 0.0 for w, v in seen.items()}
-    return mean, drops
+    typical = {}
+    for way, v in seen.items():
+        mid = statistics.median(v) if v else 0.0
+        near = [x for x in v if abs(x - mid) <= 10]
+        typical[way] = sum(near) / len(near) if near else 0.0
+    return typical, drops
 
 
 def biased(path, sizes_path, up_rate, down_rate, max_offset, truth="0"):
@@ -223,9 +269,9 @@ def biased(path, sizes_path, up_rate, down_rate, max_offset, truth="0"):
     corrects it from the plan's rates and ION's reckoning of the bytes;
     what is left is what that reckoning misses of the datagrams the proxy
     sent."""
-    mean, _ = sizes(sizes_path)
-    s_up = mean["up"] / float(up_rate) if float(up_rate) else 0.0
-    s_down = mean["down"] / float(down_rate) if float(down_rate) else 0.0
+    typical, _ = sizes(sizes_path)
+    s_up = typical["up"] / float(up_rate) if float(up_rate) else 0.0
+    s_down = typical["down"] / float(down_rate) if float(down_rate) else 0.0
     bias = (s_up - s_down) / 2
     ends = session_ends(path)
     if len(ends) != 1:
@@ -233,8 +279,8 @@ def biased(path, sizes_path, up_rate, down_rate, max_offset, truth="0"):
         return False
     fix = ends[0].get("send_time_correction", 0.0)
     print(
-        f"requests {mean['up']:.0f} B, {s_up * 1e3:.1f} ms to send; "
-        f"replies {mean['down']:.0f} B, {s_down * 1e3:.1f} ms: "
+        f"requests {typical['up']:.0f} B, {s_up * 1e3:.1f} ms to send; "
+        f"replies {typical['down']:.0f} B, {s_down * 1e3:.1f} ms: "
         f"{bias * 1e3:+.1f} ms uncorrected, bptimed corrected "
         f"{fix * 1e3:+.1f} ms, {(bias + fix) * 1e3:+.1f} ms left"
     )
@@ -274,6 +320,7 @@ CHECKS = {
     "session": session,
     "spans": spans,
     "retried": retried,
+    "cold": cold,
     "biased": biased,
     "chrony": chrony,
     "dropped": dropped,

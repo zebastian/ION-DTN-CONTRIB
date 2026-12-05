@@ -15,7 +15,7 @@ round-trip times is estimated from the data itself.
 
 | Program | Role |
 |---|---|
-| `bptime` | ION application: `serve` (time source), `neighbors` (who's in contact now), `probe` (one session with one neighbor, which may span several contacts; prints JSON) |
+| `bptime` | ION application: `serve` (time source), `neighbors` (who's in contact now), `probe` (one session with one neighbor, which may span several contacts; prints JSON), `listen` (the server's beacons, for a clock too far off to ask), `utcdelta` (ION's own clock correction) |
 | `bptimed` | Daemon (Python, no packages beyond the standard library): starts a session when a contact opens, fits it, feeds chrony |
 
 ## Build
@@ -60,9 +60,14 @@ makestep 1 3
   sends one per session.
 - `stratum 2`: by default a refclock is stratum 0, and chrony would announce
   itself as stratum 1 on time that came from another node's clock.
+- `makestep 1 3` lets chrony step the clock on its first three updates
+  instead of slewing it: after a reset, the first offset can be minutes or
+  days (see step 8 below).
 
-`bptimed --direct` steps CLOCK_REALTIME instead; `--dry-run` only logs.
-See `bptime(1)` and `bptimed(1)`.
+`bptimed --direct` steps CLOCK_REALTIME instead; `--utcdelta` changes
+ION's `utcdelta`, in whole seconds, which is ION's way with a clock that
+must not be stepped; `--dry-run` only logs. See `bptime(1)` and
+`bptimed(1)`.
 
 ## How a session works
 
@@ -130,11 +135,25 @@ See `bptime(1)` and `bptimed(1)`.
    frequency is off by more than 500 ppm is rejected too, but only by
    more than its own frequency uncertainty: a short session with
    milliseconds of timestamp jitter can't pin its frequency down that well.
+8. **Cold start.** A node whose clock is off by more than a contact, as
+   after a reset, can't sync by sessions: ION sends only in the contacts
+   its own clock sees open, and the link is up in the ones that are. Its
+   requests go out while the link is down. So `bptime serve` sends a
+   beacon early in each contact to a node that has asked before, or is
+   named with `--beacon`: the time it leaves, and the plan's light time.
+   Between sessions bptimed waits for one (`bptime listen`), and a session
+   with no reply yet ends on one that puts the offset more than 3 s off.
+   If no session has been accepted for 12 h (none yet, after a restart),
+   a beacon more than 3 s off goes out as a session's offset would. It is
+   good to a second or so, after which the plan's contacts are the link's
+   again, and a session runs in the same contact, 2 s after the step: in
+   the first second ION's clock daemons can stall a send for some 0.4 s.
 
 Requests and replies are one line of text per bundle, sent at expedited
 priority: `BPTIME/1 REQ <session> <seq> <t1>` and
 `BPTIME/1 RSP <session> <seq> <t1> <t2> <t3>`, times in integer nanoseconds
-of UTC as each node's ION sees it.
+of UTC as each node's ION sees it. A beacon is
+`BPTIME/1 BCN <seq> <t3> <owlt>`, its light time in nanoseconds too.
 
 ## Accuracy
 
@@ -208,7 +227,8 @@ offset. The tests allow 3 ms.
 The test also checks that the sample reaches a chrony SOCK socket in
 chrony's format, at −1 s.
 
-Four more tests run on real ION, the first three through the same proxy:
+Five more tests run on real ION, all but `bptime-ground` through the same
+proxy:
 
 - **`tests/bptime-faults`**: a plan update about another node leaves a
   running session alone; one about the contact between the two nodes
@@ -219,7 +239,7 @@ Four more tests run on real ION, the first three through the same proxy:
   349 ms to send and a request 1.3 ms, and the offset would be −173.7 ms
   off. bptimed takes +153.8 ms of that out, from the plan's rates and
   ION's byte count. ION counts 20 B fewer than the proxy carries, which
-  leaves −19.9 ms; the results were within −0.12 to +0.21 ms of that.
+  leaves −19.9 ms; the results were within −0.45 to +0.37 ms of that.
 - **`tests/bptime-ltp`**: over LTP, each leg takes 10–35 ms longer than
   the light time, varying. In five runs, every lossless session was
   accepted at the first try, within −0.58 to +0.12 ms (σ 2.0–3.0 ms).
@@ -227,8 +247,8 @@ Four more tests run on real ION, the first three through the same proxy:
   that exchange is left out, and the rest is fitted within +0.37 to
   +0.98 ms.
 - **`tests/bptime-relay`**: Earth, an orbiter and a lander. The orbiter,
-  its source named with `--peer`, was within +0.01 to +2.32 ms of Earth,
-  and the lander within +0.41 to +0.65 ms of the orbiter (truths −1 s and
+  its source named with `--peer`, was within +0.65 to +2.43 ms of Earth,
+  and the lander within +0.40 to +0.69 ms of the orbiter (truths −1 s and
   +1 s), with the orbiter serving and syncing at once. The lander, which
   reaches Earth only through the orbiter, can't run a session with it.
 - **`tests/bptime-ground`**: two ground nodes over ION's TCP convergence
@@ -245,6 +265,16 @@ Four more tests run on real ION, the first three through the same proxy:
   In five runs, every probe was within −0.11 to +0.30 ms and every
   bptimed session within +0.03 to +0.43 ms (σ 0.04–0.15 ms), each at the
   first try.
+- **`tests/bptime-coldstart`**: a clock off by more than a contact. The
+  link, 1 s of light time, is up only in the plan's contacts, 20 s every
+  50 s; between them the proxy drops everything. Node 2's clock, set
+  60 s behind, sees its next contact open after node 1's next beacon,
+  which bptimed takes between sessions. Set 25 s behind, it sees a
+  contact open between two of the link's, and its session gets no reply
+  until node 1's beacon ends it. In four runs each beacon put the offset
+  17–23 ms short, ION's own latency, and utcdelta went back to 0; the
+  session that followed, 2 s after the step and in the same contact, was
+  within −0.80 to +1.74 ms (σ 0.9–2.4 ms).
 
 **What remains:**
 - **Frame convention.** Two-way timing sees how the distance between the
@@ -344,6 +374,17 @@ Four more tests run on real ION, the first three through the same proxy:
   whether it serves time or not. A neighbor that serves none costs the
   first-reply wait (2×plan OWLT + 60 s) once per pass, and with `--once`
   ends the run rejected.
+- **Cold start:** a beacon is good to a second or so: the plan gives light
+  times in whole seconds, and a busy link can hold a beacon up. It corrects
+  only a node with no session accepted in 12 h, whose offset it puts more
+  than 3 s off, so a late one can't undo a good sync. A clock that was
+  ahead has cost the contacts that ended by it, since ION drops a contact
+  once it's over by its own clock: the plan must be loaded again for
+  those. More than a day ahead, ION may also purge the beacons as expired
+  before they're delivered, unless the node runs with `m clocksync 0`.
+  `bptime serve` keeps the last 64 nodes that asked in memory only: after
+  it restarts, name with `--beacon` the nodes it must reach before they
+  ask. Beacons are trusted as they come, as replies are.
 - **Ground links:** a route that differs in each direction, as across a
   terrestrial network, biases the offset by half the difference, as with
   NTP, and σ doesn't show it. Over ION's TCP convergence layer each leg
@@ -359,9 +400,9 @@ Four more tests run on real ION, the first three through the same proxy:
   its table alone).
 - `make fuzz`: libFuzzer over the message parser, which reads what other
   nodes send.
-- `./test.sh APP_BPTIME` runs five tests on real ION: four with each node
-  behind a UDP proxy (`tests/common/delayproxy.py`) with a growing light
-  time, and one over TCP, straight:
+- `./test.sh APP_BPTIME` runs six tests on real ION: five with each node
+  behind a UDP proxy (`tests/common/delayproxy.py`), four of them with a
+  growing light time, and one over TCP, straight:
   - `tests/bptime-2node`: `bptime neighbors`, rejected probes, a session
     in one contact fed to a stand-in chrony socket, and a session over
     three short contacts, all to a clock 1 s off;
@@ -370,4 +411,7 @@ Four more tests run on real ION, the first three through the same proxy:
   - `tests/bptime-ltp`: LTP, without loss and with a segment lost;
   - `tests/bptime-relay`: an Earth–orbiter–lander chain;
   - `tests/bptime-ground`: two ground nodes over ION's TCP convergence
-    layer, straight, with no light time.
+    layer, straight, with no light time;
+  - `tests/bptime-coldstart`: a clock off by more than a contact, set
+    right by the server's beacons, once between sessions and once in
+    one.
