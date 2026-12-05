@@ -25,9 +25,13 @@ the contact plan's rate, for the bytes ION reckons it takes: two-way
 timing alone can't tell slow command uplinks and fast downlinks from a
 clock offset.  It models the round-trip time over the session:
 polynomials and, for long sessions, one sinusoid whose period it finds
-in the data (an orbit, with no ephemeris).  Replies far above the model
-(queued) are left out, round by round; with those the probe left out, at
-most half the session, and 8 exchanges must stay.  From the model it
+in the data (an orbit, with no ephemeris).  Exchanges far off the model
+fitted without them are left out, one at a time: above it (queued), or
+below it (on a link that holds data back as a rule, as ION's TCP does,
+the first exchange after an idle spell); then those whose offset is far
+off the others' (one leg quicker than usual, the other slower).  With
+those the probe left out, at most half the session may go, and 8
+exchanges must stay.  From the model it
 splits each round trip into its two legs, which differ when the distance
 changes, and it reports an uncertainty that includes how far any other
 plausible model would move the result, and that grows when successive

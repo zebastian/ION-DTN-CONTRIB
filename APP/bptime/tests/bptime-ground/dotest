@@ -1,0 +1,138 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 Sebastian Jennen
+#
+# Ground to ground: node 1 serves time, node 2 syncs to it, over ION's
+# TCP convergence layer, straight, in a contact that is always open and
+# has no light time.  Node 2 runs with utcdelta 1, so its ION time lags
+# node 1's by 1 s: the true offset, node 1 minus node 2, is +1 s.
+# Nothing paces the link, so the plan gives it a ground link's rate,
+# 100 Mbit/s: what bptimed takes out of each leg for the sending time is
+# some 10 us.
+#
+# The round trip is still some 0.1 s: ION's TCP convergence layer writes
+# each bundle's segment header and its data apart and doesn't set
+# TCP_NODELAY, so the data waits for the header's delayed ACK, some
+# 40 ms, on each leg alike.  Not so on a session's first exchange: after
+# an idle spell nothing waits, and it takes some 20 ms; over a new
+# connection one leg takes some 7 ms and the other over 100, its offset
+# some 55 ms off.  bptimed leaves it out.  Each node connects to the
+# other, and the probe waits for both connections, a sender thread on
+# each node for each: before them, exchanges are held up for as long as
+# a connection takes, and the fit rejects the session.
+#
+#   1. bptime neighbors on node 2 lists node 1, both ways, at 0 s
+#   2. a probe: its 16 requests the least interval apart, 0.25 s, not an
+#      eighth of the round trip, each answered within 0.5 s; fitted as
+#      bptimed would, within 3 ms of +1 s
+#   3. bptimed: one session, accepted, offset within 3 ms of +1 s
+#
+# A session this short, 3.75 s, takes a leg whose processing drifts by
+# a few ms for a clock hundreds of ppm off, and the fit rejects it.
+# bptimed would try again, and so do 2 and 3, up to three times, but
+# only after a rejected fit.
+#
+
+# shellcheck source=../common/lib.sh
+. ../common/lib.sh
+
+trap 'stop_all' EXIT
+
+banner "Testing bptime and bptimed between two ground nodes" \
+    "over TCP, with no light time, to a clock 1 s off."
+
+NEED="tcpcli tcpclo"
+find_programs
+
+echo "Killing old ION..."
+./cleanup
+sleep 1
+
+echo "Starting nodes 1 and 2..."
+start_nodes 1 2
+
+# A day's contact at 100 Mbit/s, open since a minute ago: by node 2's
+# clock, which lags, one opening now would open a second from now.
+NOW=$(date +%s)
+FROM=$(stamp $((NOW - 60)))
+UNTIL=$(stamp $((NOW + 86400)))
+{
+    echo "a range $FROM $UNTIL 1 2 0"
+    echo "a contact $FROM $UNTIL 1 2 12500000"
+    echo "a contact $FROM $UNTIL 2 1 12500000"
+} > plan.ionrc
+load_plan plan.ionrc 1 2
+serve 1 ipn:1.123
+
+for n in 1 2; do
+    i=0
+    while [ "$(grep -c "tcpcli sender thread has started" "node$n/ion.log")" \
+        -lt 2 ]; do
+        i=$((i + 1))
+        if [ "$i" -ge 300 ]; then
+            echo "ERROR: node $n did not connect both ways."
+            tail -20 "node$n/ion.log"
+            exit 1
+        fi
+        sleep 0.1
+    done
+done
+
+if [ "$LIMIT" = - ]; then
+    MAX_RTT=-
+else
+    MAX_RTT=0.5
+fi
+
+# --- 1: neighbors ------------------------------------------------------
+echo "1: bptime neighbors..."
+(cd node2 && bptime neighbors) > neighbors.json 2>&1
+check "node 1 in contact both ways, OWLT 0 s" neighbors neighbors.json 1 0
+
+# --- 2: a probe -------------------------------------------------------
+echo "2: a probe with no light time..."
+tries=1
+while :; do
+    (cd node2 && bptime probe ipn:2.124 ipn:1.123) > probe.json 2>&1
+    rc=$?
+    if [ "$rc" -ne 0 ] || [ "$LIMIT" = - ] || [ "$tries" -ge 3 ]; then
+        break
+    fi
+    python3 "$COMMON/check.py" fitted probe.json "$BPTIMED" "$LIMIT" 1 \
+        > check.out 2>&1
+    grep -q "^fit rejected" check.out || break
+    echo "  try $tries: $(grep "^fit rejected" check.out); again..."
+    tries=$((tries + 1))
+    sleep 2
+done
+[ "$rc" -eq 0 ] || fail "a probe: exit $rc, not 0"
+check "16 requests 0.25 s apart, each answered within 0.5 s" \
+    sized probe.json 16 "$MAX_RTT"
+check "fitted as bptimed would, within 3 ms of +1 s" \
+    fitted probe.json "$BPTIMED" "$LIMIT" 1
+
+# --- 3: bptimed -------------------------------------------------------
+echo "3: bptimed..."
+tries=1
+while :; do
+    (cd node2 && python3 "$BPTIMED" ipn:2.124 --once --poll 1 --dry-run) \
+        > session.json 2>&1
+    rc=$?
+    if [ "$rc" -ne 2 ] || [ "$LIMIT" = - ] || [ "$tries" -ge 3 ] ||
+        ! grep -q '"stage": "fit"' session.json; then
+        break
+    fi
+    echo "  try $tries: fit rejected:" \
+        "$(sed -n 's/.*"reasons": \[\([^]]*\)\].*/\1/p' session.json); again..."
+    tries=$((tries + 1))
+    sleep 2
+done
+bptimed_ok "$rc" || fail "bptimed: exit $rc"
+check "a session, offset within 3 ms of +1 s" \
+    session session.json 1 "$LIMIT" 1
+
+echo "Cleaning up..."
+stop_all
+./cleanup
+
+exit "$FAIL"

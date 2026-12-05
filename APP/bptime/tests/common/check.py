@@ -7,6 +7,7 @@
     check.py accepted  <bptime probe>
     check.py offplan   <bptime probe> <seq>
     check.py fitted    <bptime probe> <bptimed> <max error> [truth]
+    check.py sized     <bptime probe> <requests> <max round trip>
     check.py session   <bptimed log> <min contacts> <max error> [truth]
     check.py spans     <bptimed log> <seconds>
     check.py retried   <bptimed log> <reason> <min contacts> <max error> [truth]
@@ -57,7 +58,7 @@ def judge(end, min_windows, max_offset, truth):
         f"plain NTP {end['plain_ntp_offset'] * 1e3:+.3f} ms, "
         f"{end['windows']} contact(s), {end['sent']} exchanges, "
         f"{end.get('off_plan_dropped', 0)} off the plan and "
-        f"{end.get('delayed_dropped', 0)} delayed left out"
+        f"{end.get('delayed_dropped', 0)} far off the fit left out"
     )
     return complete and (max_offset == "-" or abs(err) <= float(max_offset))
 
@@ -138,6 +139,28 @@ def fitted(path, bptimed, max_offset, truth="0"):
         "delayed_dropped": est["delayed_dropped"],
     }
     return judge(end, 1, max_offset, truth)
+
+
+def sized(path, count, max_rtt):
+    """A session with no light time: 'count' requests, every one answered
+    within max_rtt (s), at least the least interval apart.  Sized for a
+    round trip so short, the burst takes the least interval between them,
+    not an eighth of the round trip, and when timely, no more."""
+    report = load(path)
+    xs = report["samples"]
+    least = report["min_interval"]
+    gaps = [(xs[i + 1]["t1"] - xs[i]["t1"]) / 1e9 for i in range(len(xs) - 1)]
+    rtts = [x["rtt"] for x in xs]
+    print(
+        f"{report['received']} of {report['sent']} answered, round trips "
+        f"{min(rtts) * 1e3:.3f} to {max(rtts) * 1e3:.3f} ms, requests "
+        f"{min(gaps):.3f} to {max(gaps):.3f} s apart, {least:.3f} s the least"
+    )
+    if not report["ok"] or report["sent"] != int(count):
+        return False
+    if report["received"] != report["sent"] or min(gaps) < 0.9 * least:
+        return False
+    return max_rtt == "-" or (max(rtts) <= float(max_rtt) and max(gaps) <= 1.1 * least)
 
 
 def session(path, min_windows, max_offset, truth="0"):
@@ -247,6 +270,7 @@ CHECKS = {
     "accepted": accepted,
     "offplan": offplan,
     "fitted": fitted,
+    "sized": sized,
     "session": session,
     "spans": spans,
     "retried": retried,

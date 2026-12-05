@@ -109,11 +109,17 @@ See `bptime(1)` and `bptimed(1)`.
    `h·P'(t)` for the polynomial part and the exact `tan(ωh)/ω·S'(t)` for
    the sinusoid, and takes the server as at rest (see *Frame convention*;
    with `--server-period`, a sinusoid at the server's orbital period is
-   taken as its motion, if that is the more certain). Replies delayed
-   far above the model (robust 5σ, ≥ 3 ms)
-   are left out and the models fitted again, round by round. With the
-   exchanges the probe left out, at most half the session may go, and 8
-   exchanges must stay; beyond that, the session is rejected. The
+   taken as its motion, if that is the more certain). Exchanges far off
+   the model fitted without them (robust 5σ, ≥ 3 ms) are left out, one at
+   a time, the farthest first: above it, queued; below it, on a link that
+   holds data back as a rule, as ION's TCP does, the first exchange after
+   an idle spell. Then so are those whose offset is far off the others',
+   one leg quicker than usual and the other slower, as on a new TCP
+   connection; there, no nearer than the session's largest leg split,
+   which an error in the split could account for. The models are fitted
+   again, round by round. With the exchanges the probe left out, at most
+   half the session may go, and 8 exchanges must stay; beyond that, the
+   session is rejected. The
    reported σ includes statistics, the leg-split error, and the *model
    spread*: how far any other plausible model would move the result. The
    statistics count fewer exchanges when successive residuals are
@@ -202,7 +208,7 @@ offset. The tests allow 3 ms.
 The test also checks that the sample reaches a chrony SOCK socket in
 chrony's format, at −1 s.
 
-Three more tests run on real ION, through the same proxy:
+Four more tests run on real ION, the first three through the same proxy:
 
 - **`tests/bptime-faults`**: a plan update about another node leaves a
   running session alone; one about the contact between the two nodes
@@ -225,6 +231,20 @@ Three more tests run on real ION, through the same proxy:
   and the lander within +0.41 to +0.65 ms of the orbiter (truths −1 s and
   +1 s), with the orbiter serving and syncing at once. The lander, which
   reaches Earth only through the orbiter, can't run a session with it.
+- **`tests/bptime-ground`**: two ground nodes over ION's TCP convergence
+  layer, straight, in a contact that is always open, with no light time,
+  to a clock 1 s behind. The round trip is still about 105 ms: ION writes
+  each bundle's segment header and its data apart and doesn't set
+  `TCP_NODELAY`, so on each leg the data waits for the header's delayed
+  ACK, about 40 ms. The requests go out at the least interval, 0.25 s,
+  16 in 3.75 s. A session's first exchange is off: after an idle spell
+  nothing waits, and its round trip takes 14–22 ms; over a new
+  connection one leg takes 7 ms and the other 115–140 ms, which puts its
+  offset 55–67 ms off while its round trip is only 17–42 ms longer than
+  the rest. Either way it is left out.
+  In five runs, every probe was within −0.11 to +0.30 ms and every
+  bptimed session within +0.03 to +0.43 ms (σ 0.04–0.15 ms), each at the
+  first try.
 
 **What remains:**
 - **Frame convention.** Two-way timing sees how the distance between the
@@ -324,8 +344,12 @@ Three more tests run on real ION, through the same proxy:
   whether it serves time or not. A neighbor that serves none costs the
   first-reply wait (2×plan OWLT + 60 s) once per pass, and with `--once`
   ends the run rejected.
+- **Ground links:** a route that differs in each direction, as across a
+  terrestrial network, biases the offset by half the difference, as with
+  NTP, and σ doesn't show it. Over ION's TCP convergence layer each leg
+  takes some 50 ms (see `tests/bptime-ground`), the same both ways.
 - **Not tested:** real radio links. LTP and three nodes are tested on one
-  host, through a UDP proxy.
+  host, through a UDP proxy; TCP on one host, straight.
 
 ## Tests
 
@@ -335,12 +359,15 @@ Three more tests run on real ION, through the same proxy:
   its table alone).
 - `make fuzz`: libFuzzer over the message parser, which reads what other
   nodes send.
-- `./test.sh APP_BPTIME` runs four tests on real ION, each node behind a
-  UDP proxy (`tests/common/delayproxy.py`) with a growing light time:
+- `./test.sh APP_BPTIME` runs five tests on real ION: four with each node
+  behind a UDP proxy (`tests/common/delayproxy.py`) with a growing light
+  time, and one over TCP, straight:
   - `tests/bptime-2node`: `bptime neighbors`, rejected probes, a session
     in one contact fed to a stand-in chrony socket, and a session over
     three short contacts, all to a clock 1 s off;
   - `tests/bptime-faults`: plan updates, an outage and a retry, a slow
     uplink;
   - `tests/bptime-ltp`: LTP, without loss and with a segment lost;
-  - `tests/bptime-relay`: an Earth–orbiter–lander chain.
+  - `tests/bptime-relay`: an Earth–orbiter–lander chain;
+  - `tests/bptime-ground`: two ground nodes over ION's TCP convergence
+    layer, straight, with no light time.

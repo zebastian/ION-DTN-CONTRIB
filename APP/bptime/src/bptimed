@@ -42,10 +42,15 @@ neighbor, possibly spread over several contacts:
                    Candidates: polynomials of degree 1..3 and, for long
                    sessions, a polynomial plus one sinusoid whose period is
                    estimated from the data (an orbit, found without an
-                   ephemeris). Chosen by BIC. Replies delayed well above
-                   the model (queuing) are left out and the models fitted
-                   again, in rounds; with the exchanges the probe left out
-                   (round trip off the plan), at most half the session.
+                   ephemeris). Chosen by BIC. Exchanges far off the model
+                   fitted without them, above it (queuing) or below (a
+                   link that holds data back as a rule, as ION's TCP
+                   does, but not after an idle spell), and then those
+                   whose offset is far off the others' (one leg quicker
+                   than usual, the other slower), are left out one at a
+                   time and the models fitted again, in rounds; with the
+                   exchanges the probe left out (round trip off the
+                   plan), at most half the session.
   2. leg split     Delta = d_up - d_down = -[rho(T4) - rho(T1)], from the
                    model: h*P'(t) for the polynomial part, tan(w h)/w*S'(t)
                    for the sinusoid (exact), h = (R + dwell)/2. The
@@ -77,6 +82,7 @@ frame="none" gives the plain NTP formula for comparison.
 """
 
 import argparse
+import functools
 import json
 import math
 import os
@@ -172,6 +178,25 @@ class RttModel:
     def predict(self, x):
         return sum(c * b for c, b in zip(self.c, self._basis(x)))
 
+    def refit(self, xs, ys):
+        """The same model, its degree and periods, fitted to other samples."""
+        return RttModel(xs, ys, self.deg, self.w, self.spin)
+
+    def deleted_residuals(self, xs, ys):
+        """Each sample's residual against the model fitted without it,
+        e / (1 - leverage): a fit bends toward a sample far off it, the
+        more so at a session's ends, and hides part of the distance."""
+        n = len(self.A)
+        inv = list(
+            zip(*(_solve(self.A, [float(i == j) for i in range(n)]) for j in range(n)))
+        )
+        out = []
+        for x, y in zip(xs, ys):
+            r = self._basis(x)
+            lev = sum(r[i] * sum(inv[i][j] * r[j] for j in range(n)) for i in range(n))
+            out.append((y - self.predict(x)) / max(1.0 - lev, 1e-9))
+        return out
+
     def rho_diff(self, x, h, server=True):
         g = self._diff_vector(x, h, server)
         return sum(gi * ci for gi, ci in zip(g, self.c))
@@ -256,12 +281,15 @@ class Reject(Exception):
 
 def _offset_from(rfit, samples, tc, R, w, t21, legs, rel, frame, timestamp_sigma):
     """Steps 2-4 for one RTT model. R is the light time; legs[i] is the
-    (up, down) send times. Returns (tags, theta, sig_delta, info)."""
+    (up, down) send times. Returns (tags, theta, sig_delta, info); info
+    has max_split, the largest difference of the legs from the relative
+    motion, whatever the frame."""
     sig_R = max(rfit.rms, 2 * timestamp_sigma)
     share = FRAME_SHARE[frame]
-    deltas, sds = [], []
+    deltas, sds, split = [], [], 0.0
     for i in range(len(samples)):
         h = (R[i] + sum(legs[i]) + w[i]) / 2
+        split = max(split, abs(rfit.rho_diff(tc[i], h)))
         # The legs differ by the client's motion: the server's spin, if
         # modelled, is not the client's.
         deltas.append(-share * rfit.rho_diff(tc[i], h, server=False))
@@ -281,7 +309,8 @@ def _offset_from(rfit, samples, tc, R, w, t21, legs, rel, frame, timestamp_sigma
         theta.append(t21[i] - d_up)
         tags.append(rel(s["t1"]) + d_up)  # epoch of theta, client clock
         sig_delta.append(sd / 2)
-    return tags, theta, sig_delta, {"corrected": corrected, "mean_delta": mean_d}
+    info = {"corrected": corrected, "mean_delta": mean_d, "max_split": split}
+    return tags, theta, sig_delta, info
 
 
 def _send_time(sample, size, rate):
@@ -300,6 +329,48 @@ def _linfit(xs, ys):
     res = [y - ybar - b * (x - xbar) for x, y in zip(xs, ys)]
     sres = math.sqrt(sum(r * r for r in res) / max(n - 2, 1))
     return ybar, b, xbar, sres, sxx
+
+
+def _rtt_deleted(model, tc, R, keep):
+    """The kept samples' deleted residuals against the RTT model, refitted
+    to them."""
+    xs, ys = [tc[i] for i in keep], [R[i] for i in keep]
+    if len(keep) < len(tc):
+        model = model.refit(xs, ys)
+    return model.deleted_residuals(xs, ys)
+
+
+def _line_deleted(tags, theta, keep):
+    """The kept samples' deleted residuals against the line through them,
+    e / (1 - leverage)."""
+    ts, ys = [tags[i] for i in keep], [theta[i] for i in keep]
+    a, b, tbar, _, sxx = _linfit(ts, ys)
+    n = len(ts)
+    out = []
+    for t, y in zip(ts, ys):
+        lev = 1.0 / n + ((t - tbar) ** 2 / sxx if sxx > 0 else 0.0)
+        out.append((y - a - b * (t - tbar)) / max(1.0 - lev, 1e-9))
+    return out
+
+
+def _far_off(n, deleted, too_many, floor=0.003):
+    """Of n samples, those whose residual against the fit without them,
+    deleted(kept), sits far off the others' (robust 5-sigma, at least
+    floor) are left out, the farthest first, one at a time, so that one
+    far-off sample can't hide another, nor bend the fit toward it and
+    make its neighbors look far off. too_many(gone, cut) raises Reject
+    when that is more than may go. Returns the samples kept."""
+    keep = list(range(n))
+    while True:
+        res = deleted(keep)
+        med = sorted(res)[len(res) // 2]
+        mad = sorted(abs(r - med) for r in res)[len(res) // 2] * 1.4826
+        cut = max(5 * mad, floor)
+        far = max(range(len(res)), key=lambda j: abs(res[j] - med))
+        if abs(res[far] - med) <= cut:
+            return keep
+        del keep[far]
+        too_many(n - len(keep), cut)
 
 
 def _fit(
@@ -362,42 +433,66 @@ def _fit(
         t21.append((s["t2"] - s["t1"]) / 1e9)
         legs.append((up, down))
 
-    # Queuing inside a contact can only *add* delay. Replies whose RTT sits
-    # far above the model (robust 5-sigma, at least 3 ms) are left out and
-    # the models fitted again, in rounds, so that one far-off reply can't
-    # hide another. With those the probe left out, at most max_dropped_frac
-    # of the session may go, and min_samples must stay. (Every request
-    # still had to be answered inside the contact: that is enforced by the
-    # probe, not relaxed here.)
+    # Queuing inside a contact adds delay. A link that holds data back as
+    # a rule can also take less: ION's TCP convergence layer waits some
+    # 40 ms on each leg for an ACK, but not on the first exchange after
+    # the link was idle. And one leg can gain what the other loses, as on
+    # the first exchange over a new TCP connection: its RTT is about
+    # right, its offset tens of ms off. So the exchanges far off the RTT
+    # model are left out (see _far_off), then those far off the offsets'
+    # line: there no nearer than the largest leg split, as far as an
+    # error in the split could put an offset (some 100 ms at minutes of
+    # light time, microseconds on the ground). Then the models are chosen
+    # and fitted again, in rounds. With those the probe left out, at most
+    # max_dropped_frac of the session may go, and min_samples must stay.
+    # (Every request still had to be answered inside the contact: that is
+    # enforced by the probe, not relaxed here.)
     h_max = max((r + sum(lg) + d) / 2 for r, lg, d in zip(R, legs, w))
     spin = None
     if server_period and max(tc) - min(tc) >= server_period / 8:
         spin = 2 * math.pi / server_period
     delayed = 0
+
+    def too_many(gone, cut, what):
+        if off_plan + delayed + gone > max_dropped_frac * total:
+            raise Reject(
+                f"{off_plan + delayed + gone} of {total} exchanges left out "
+                f"({off_plan} off the plan, {delayed + gone} off the {what} "
+                f"by > {cut * 1e3:.1f} ms; queuing?)"
+            )
+        if len(samples) - gone < min_samples:
+            raise Reject(
+                f"only {len(samples) - gone} samples after leaving out "
+                f"those off the {what}"
+            )
+
     for rounds in range(MAX_ROUNDS + 1):
         cands = _candidates(tc, R, h_max, spin)
         if not cands:
             raise Reject("too few samples for any RTT model")
         cands.sort(key=lambda m: m.bic)
-        res = [y - cands[0].predict(x) for x, y in zip(tc, R)]
-        med = sorted(res)[len(res) // 2]
-        mad = sorted(abs(r - med) for r in res)[len(res) // 2] * 1.4826
-        cut = max(5 * mad, 0.003)
-        bad = {i for i, r in enumerate(res) if r - med > cut}
-        if not bad or rounds == MAX_ROUNDS:
+        if rounds == MAX_ROUNDS:
             break
-        delayed += len(bad)
-        if off_plan + delayed > max_dropped_frac * total:
-            raise Reject(
-                f"{off_plan + delayed} of {total} replies held up "
-                f"({off_plan} off the plan, {delayed} delayed > "
-                f"{cut * 1e3:.1f} ms; queuing)"
+        keep = _far_off(
+            len(samples),
+            functools.partial(_rtt_deleted, cands[0], tc, R),
+            functools.partial(too_many, what="RTT model"),
+        )
+        if len(keep) == len(samples):
+            tags, theta, _, split = _offset_from(
+                cands[0], samples, tc, R, w, t21, legs, rel, frame, timestamp_sigma
             )
-        keep = [i for i in range(len(samples)) if i not in bad]
+            keep = _far_off(
+                len(samples),
+                functools.partial(_line_deleted, tags, theta),
+                functools.partial(too_many, what="offsets' line"),
+                max(0.003, split["max_split"]),
+            )
+        if len(keep) == len(samples):
+            break
+        delayed += len(samples) - len(keep)
         samples = [samples[i] for i in keep]
         tc, R, w, t21, legs = ([v[i] for i in keep] for v in (tc, R, w, t21, legs))
-        if len(samples) < min_samples:
-            raise Reject(f"only {len(samples)} samples after leaving out delayed ones")
     rfit = cands[0]
     if rfit.rms > max_rtt_resid:
         raise Reject(

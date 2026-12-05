@@ -156,4 +156,15 @@ EXTRA_DIST = \
 	tests/bptime-relay/node3/node.ionrc \
 	tests/bptime-relay/node3/node.bprc \
 	tests/bptime-relay/node3/node.ipnrc \
+	tests/bptime-ground/dotest \
+	tests/bptime-ground/cleanup \
+	tests/bptime-ground/.DURATION \
+	tests/bptime-ground/node1/node.ionconfig \
+	tests/bptime-ground/node1/node.ionrc \
+	tests/bptime-ground/node1/node.bprc \
+	tests/bptime-ground/node1/node.ipnrc \
+	tests/bptime-ground/node2/node.ionconfig \
+	tests/bptime-ground/node2/node.ionrc \
+	tests/bptime-ground/node2/node.bprc \
+	tests/bptime-ground/node2/node.ipnrc \
 	$(POD1)
