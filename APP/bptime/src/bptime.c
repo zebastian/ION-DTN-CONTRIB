@@ -1239,24 +1239,25 @@ static int awaitNextContact(Session *s, int nSent, double first, double *now)
 
 static void *sendRequests(void *arg)
 {
-	Session	 *s = arg;
-	BptimeMsg msg;
-	char	  text[BPTIME_MSG_MAX];
-	double	  first = 0.0;
-	double	  last = 0.0;
-	double	  base = 0.0; /* the interval, before offPhase() */
-	double	  interval = 0.0;
-	double	  targetEnd = 0.0;
-	double	  next;
-	double	  gap;
-	double	  rtt;
-	double	  now;
-	int64_t	  t1;
-	int	  sized = 0;
-	int	  split = 0;
-	int	  met;
-	int	  len;
-	int	  n;
+	Session	       *s = arg;
+	struct timespec second = { 1, 0 };
+	BptimeMsg	msg;
+	char		text[BPTIME_MSG_MAX];
+	double		first = 0.0;
+	double		last = 0.0;
+	double		base = 0.0; /* the interval, before offPhase() */
+	double		interval = 0.0;
+	double		targetEnd = 0.0;
+	double		next;
+	double		gap;
+	double		rtt;
+	double		now;
+	int64_t		t1;
+	int		sized = 0;
+	int		split = 0;
+	int		met;
+	int		len;
+	int		n;
 
 	next = nowSeconds();
 	gap = s->minInterval;
@@ -1427,6 +1428,23 @@ static void *sendRequests(void *arg)
 	pthread_mutex_lock(&s->lock);
 	s->senderDone = 1;
 	pthread_mutex_unlock(&s->lock);
+
+	/*
+	 * The main thread waits for replies with no timeout: a receive
+	 * with one would start a timer thread for each reply, and cancel
+	 * and join it inside an SDR transaction before the reply's t4 is
+	 * taken, holding up the sends meanwhile.  It is woken from here
+	 * instead, once sending is done and then each second, to see
+	 * whether every reply is in or the last request has had its time.
+	 */
+
+	bp_interrupt(sap);
+	while (!stopping(s))
+	{
+		nanosleep(&second, NULL);
+		bp_interrupt(sap);
+	}
+
 	return NULL;
 }
 
@@ -1505,7 +1523,7 @@ static void collectReplies(Session *s, int *strays, int *duplicates)
 			return;
 		}
 
-		if (bp_receive(sap, &dlv, 1) < 0)
+		if (bp_receive(sap, &dlv, BP_BLOCKING) < 0)
 		{
 			fprintf(stderr, "bptime: bundle reception failed.\n");
 			return;
@@ -1526,7 +1544,7 @@ static void collectReplies(Session *s, int *strays, int *duplicates)
 		bp_release_delivery(&dlv, 1);
 		if (len == -2)
 		{
-			continue; /* timed out or interrupted */
+			continue; /* woken by the sender, or a quit */
 		}
 
 		if (len >= 0 && bptimeParseMsg(text, (size_t) len, &msg) == 0 &&
