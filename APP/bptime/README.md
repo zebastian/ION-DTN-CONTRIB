@@ -81,7 +81,9 @@ must not be stepped; `--dry-run` only logs. See `bptime(1)` and
    there are no end-to-end sessions through store-and-forward hops.
 3. **Sizing.** One request goes out at once, then more at doubling gaps
    until the first reply gives the round-trip time (RTT). After that, one
-   every max(RTT/8, 0.25 s) until the burst spans ≥ 2×RTT and holds ≥ 16
+   every max(RTT/8, 0.25 s), stretched so that each reply comes back
+   halfway between two requests, not with one (the two would wait for
+   each other in ION), until the burst spans ≥ 2×RTT and holds ≥ 16
    requests. On a slow link the requests are spaced at least twice the
    time a reply or a request takes to send at the plan's rates, so that
    none waits behind the one before. With `--server-period`, the session
@@ -110,7 +112,10 @@ must not be stepped; `--dry-run` only logs. See `bptime(1)` and
    contact plan's rate, for the bytes ION reckons the bundle takes, is taken
    out of its leg. Candidate RTT models are polynomials of degree 1–3 and,
    for long sessions, a polynomial plus one sinusoid whose period is
-   searched from the data. The choice is made by BIC. The leg split uses
+   searched from the data. The choice is made by BIC, among the models
+   whose curvature a range can have (at most 1000 m/s² of acceleration; a
+   LEO pass overhead peaks near 150): a sharper one follows ION's own
+   delays as they change during the burst. The leg split uses
    `h·P'(t)` for the polynomial part and the exact `tan(ωh)/ω·S'(t)` for
    the sinusoid, and takes the server as at rest (see *Frame convention*;
    with `--server-period`, a sinusoid at the server's orbital period is

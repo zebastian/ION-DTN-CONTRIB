@@ -88,7 +88,9 @@ B<ionrc>(5)).
 
 A session sizes itself.  One request goes out at once, more at doubling
 gaps until the first reply gives the round-trip time (RTT), then one
-every max(RTT/8, 0.25 s) until the burst spans at least twice the RTT and
+every max(RTT/8, 0.25 s), stretched a little so that each reply comes back
+halfway between two requests (were it back with one, the two would wait
+for each other in ION), until the burst spans at least twice the RTT and
 holds at least 16 requests.  On a slow link the requests go out further
 apart: never closer than twice the time the longer of a request and a
 reply takes to send at the plan's rates, so that none waits behind the

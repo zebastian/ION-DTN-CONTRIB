@@ -25,7 +25,10 @@ the contact plan's rate, for the bytes ION reckons it takes: two-way
 timing alone can't tell slow command uplinks and fast downlinks from a
 clock offset.  It models the round-trip time over the session:
 polynomials and, for long sessions, one sinusoid whose period it finds
-in the data (an orbit, with no ephemeris).  Exchanges far off the model
+in the data (an orbit, with no ephemeris), but none that curves more
+than a range can (1000 m/s^2 of acceleration; a LEO pass overhead peaks
+near 150): that one would follow ION's own delays as they change during
+the burst, not the light time.  Exchanges far off the model
 fitted without them are left out, one at a time: above it (queued), or
 below it (on a link that holds data back as a rule, as ION's TCP does,
 the first exchange after an idle spell); then those whose offset is far

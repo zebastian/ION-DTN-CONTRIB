@@ -55,7 +55,10 @@ neighbor, possibly spread over several contacts:
                    Candidates: polynomials of degree 1..3 and, for long
                    sessions, a polynomial plus one sinusoid whose period is
                    estimated from the data (an orbit, found without an
-                   ephemeris). Chosen by BIC. Exchanges far off the model
+                   ephemeris). Chosen by BIC, among those whose curvature
+                   a range can have (MAX_RANGE_ACCEL): a sharper one
+                   follows ION's own delays, as they change during the
+                   burst, not the light time. Exchanges far off the model
                    fitted without them, above it (queuing) or below (a
                    link that holds data back as a rule, as ION's TCP
                    does, but not after an idle spell), and then those
@@ -113,6 +116,9 @@ MAX_TRIES = 3
 MAX_FREQ = 500e-6  # no clock drifts faster: 500 ppm
 MAX_ROUNDS = 6  # of leaving out delayed replies
 MAX_SPAN = 43200.0  # the probe's longest session (s)
+# No line of sight's length accelerates faster: a LEO pass right over a
+# station peaks at v^2/altitude, some 150 m/s^2 at 400 km.
+MAX_RANGE_ACCEL = 1000.0  # m/s^2
 COARSE = 3.0  # a beacon further off than this (s) corrects a cold clock
 SETTLE = 2.0  # s to wait after that step, before a session
 # frame: the share of the relative motion along the line of sight that
@@ -228,6 +234,20 @@ class RttModel:
     def slope(self, x):
         return self.rho_diff(x, 1.0)
 
+    def curvature(self, x):
+        """R''(x), s/s^2: twice the range's acceleration over c."""
+        u = (x - self.x0) / self.sc
+        out = sum(
+            k * (k - 1) * self.c[k] * u ** (k - 2) for k in range(2, self.deg + 1)
+        ) / (self.sc * self.sc)
+        i = self.deg + 1
+        for w in (self.w, self.spin):
+            if w:
+                ph = w * (x - self.x0)
+                out -= w * w * (self.c[i] * math.cos(ph) + self.c[i + 1] * math.sin(ph))
+                i += 2
+        return out
+
     @property
     def name(self):
         out = f"poly{self.deg}"
@@ -238,13 +258,26 @@ class RttModel:
         return out
 
 
+def _plausible(m, tc):
+    """Whether a range can curve as the model has it at the exchanges."""
+    limit = 2 * MAX_RANGE_ACCEL / C
+    return all(abs(m.curvature(x)) <= limit for x in tc)
+
+
 def _candidates(tc, R, h_max, spin=None):
     """Candidate RTT models: polynomials of degree 1..3 and, when the
     session is long and dense enough, polynomial (deg 1..2) + one sinusoid
     whose period is searched over [4 * median spacing, span]. Periods that
     put w*h near pi/2 (where the sum->difference transfer blows up) are
     skipped: those components are not observable from two-way timing.
-    spin, the server's rotation (rad/s), goes into every candidate."""
+    spin, the server's rotation (rad/s), goes into every candidate. Only
+    the models a range can follow are returned (_plausible); a straight
+    line always can."""
+    return [m for m in _all_candidates(tc, R, h_max, spin) if _plausible(m, tc)]
+
+
+def _all_candidates(tc, R, h_max, spin=None):
+    """_candidates(), the implausible ones included."""
     n = len(tc)
     out = []
     extra = 2 if spin else 0

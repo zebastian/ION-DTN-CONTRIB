@@ -43,8 +43,11 @@
  *
  * A session sizes itself.  One request goes out at once, more at
  * doubling gaps until the first reply gives the round-trip time,
- * then one every max(RTT/8, 0.25 s) until the burst spans at least
- * twice the RTT and holds at least 16 requests.  On a slow link the
+ * then one every max(RTT/8, 0.25 s), stretched a little so that each
+ * reply comes back halfway between two requests, until the burst
+ * spans at least twice the RTT and holds at least 16 requests.  (At
+ * RTT/8 a reply would come back just as a request went out, and the
+ * two would wait for each other in ION.)  On a slow link the
  * requests go out further apart, never closer than twice the time a
  * reply or a request takes to send at the contact plan's rates, so
  * that none waits behind the one before.  A request goes out
@@ -1006,7 +1009,8 @@ typedef struct
 	Sample		samples[MAX_SAMPLES];
 	int		nSent;
 	int		nAnswered;
-	double		rtt; /* the first measured; -1 until then */
+	double		rtt;  /* the first measured; -1 until then */
+	double		back; /* the latest reply came, after its request */
 	int		senderDone;
 	int		stop;
 
@@ -1061,6 +1065,38 @@ static double firstRtt(Session *s)
 	rtt = s->rtt;
 	pthread_mutex_unlock(&s->lock);
 	return rtt;
+}
+
+static double lastBack(Session *s)
+{
+	double back;
+
+	pthread_mutex_lock(&s->lock);
+	back = s->back;
+	pthread_mutex_unlock(&s->lock);
+	return back;
+}
+
+/*
+ * The interval, 'base' or a little more, at which a reply that comes
+ * back 'back' s after its request comes halfway between two later
+ * ones: back / (m + 1/2).  Were it back with one, the two would wait
+ * for each other in ION, the send most toward the burst's end, where
+ * the RTT would seem to grow: bptimed would take that for the light
+ * time's, and the legs for unequal.
+ */
+
+static double offPhase(double base, double back)
+{
+	double m;
+
+	if (base <= 0.0 || back <= 0.0)
+	{
+		return base;
+	}
+
+	m = floor(back / base - 0.5);
+	return m < 0.0 ? base : back / (m + 0.5);
 }
 
 /* The one-way light time to expect: measured, else from the plan. */
@@ -1194,7 +1230,8 @@ static int awaitNextContact(Session *s, int nSent, double first, double *now)
 /*
  * The sender: before the first reply, requests at doubling gaps
  * (0.25, 0.5, 1 s, ...); after it, one every max(RTT/8, minInterval,
- * minSpan/256).  A session in one contact ends once the burst spans 2 RTT
+ * minSpan/256), off the replies' phase (offPhase()), again in each
+ * contact.  A session in one contact ends once the burst spans 2 RTT
  * and minSpan and holds minSamples.  A session split over several
  * contacts ends when the contact closes in which both that and
  * minWindows are met.
@@ -1207,6 +1244,7 @@ static void *sendRequests(void *arg)
 	char	  text[BPTIME_MSG_MAX];
 	double	  first = 0.0;
 	double	  last = 0.0;
+	double	  base = 0.0; /* the interval, before offPhase() */
 	double	  interval = 0.0;
 	double	  targetEnd = 0.0;
 	double	  next;
@@ -1240,19 +1278,20 @@ static void *sendRequests(void *arg)
 		{
 			/* Size the burst from the measured round trip. */
 
-			interval = rtt / 8.0;
-			if (interval < s->minInterval)
+			base = rtt / 8.0;
+			if (base < s->minInterval)
 			{
-				interval = s->minInterval;
+				base = s->minInterval;
 			}
 
 			/* A long span takes at most half the samples. */
 
-			if (interval < s->minSpan / (MAX_SAMPLES / 2.0))
+			if (base < s->minSpan / (MAX_SAMPLES / 2.0))
 			{
-				interval = s->minSpan / (MAX_SAMPLES / 2.0);
+				base = s->minSpan / (MAX_SAMPLES / 2.0);
 			}
 
+			interval = offPhase(base, lastBack(s));
 			next = last + interval;
 			now = nowSeconds();
 			if (next < now)
@@ -1336,6 +1375,13 @@ static void *sendRequests(void *arg)
 			{
 				s->windows++;
 				split = 1;
+			}
+
+			/* The light time may have moved since. */
+
+			if (sized)
+			{
+				interval = offPhase(base, lastBack(s));
 			}
 
 			next = now;
@@ -1517,6 +1563,7 @@ static void collectReplies(Session *s, int *strays, int *duplicates)
 			sample->rspLen = len;
 			sample->answered = 1;
 			s->nAnswered++;
+			s->back = seconds(t4 - sample->t1);
 			if (s->rtt < 0.0)
 			{
 				s->rtt = seconds((t4 - sample->t1) -
@@ -1981,6 +2028,7 @@ static int probe(int argc, char **argv)
 	s->minWindows = 3;
 	s->minSamples = 16;
 	s->rtt = -1.0;
+	s->back = -1.0;
 	if (parseOptions(s, argc - 2, argv + 2) < 0)
 	{
 		return EXIT_ERROR;
