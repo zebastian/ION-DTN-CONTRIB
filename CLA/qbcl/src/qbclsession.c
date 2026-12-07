@@ -213,6 +213,7 @@ typedef struct QbclConn
 	int	       idled;	 /* close with QBCL_NO_ERROR, "idle". */
 
 	QbclRxStream *rx;	 /* one per inbound stream (-W count). */
+	int	      rxSpent;	 /* streams spent and not yet granted again. */
 
 	/*
 	 * What the session carried, logged as it ends.  Out: bundles whose
@@ -427,6 +428,35 @@ static void rxRelease(QbclConn *qc, QbclRxStream *rxs)
 }
 
 /*
+ * Let the peer open another stream in place of one spent, which a stream
+ * limit needs: it is a budget for the lifetime of the connection, not for
+ * concurrency, so without this the peer could only ever send as many
+ * bundles as -W count.  The credit goes back in steps of an eighth of -W
+ * count, not a stream at a time: each MAX_STREAMS frame is a packet of
+ * its own that the peer acknowledges, one more each way for every bundle,
+ * on what may be a thin return link.  The peer keeps at least seven
+ * eighths of its streams.  Called on the I/O thread.
+ */
+
+static void rxGrantStream(QbclConn *qc)
+{
+	int step = qc->owner->cfg.txWindow / 8;
+
+	if (step < 1)
+	{
+		step = 1;
+	}
+
+	qc->rxSpent++;
+	if (qc->rxSpent >= step)
+	{
+		ngtcp2_conn_extend_max_streams_uni(qc->conn,
+				(size_t) qc->rxSpent);
+		qc->rxSpent = 0;
+	}
+}
+
+/*
  * Hand a slot's window, and the end of its bundle if fin, to the delivery
  * thread.  Called on the I/O thread with the slot RX_FILLING.
  */
@@ -532,13 +562,7 @@ static void rxTakeBack(QbclConn *qc)
 		rxs->len = 0;
 		if (rxs->jobFin || rxs->aborted)
 		{
-			/*
-			 * The stream is spent, so let the peer open another
-			 * in its place.  A stream limit is a budget for the
-			 * lifetime of the connection, not for concurrency,
-			 * so without this the peer could only ever send as
-			 * many bundles as -W count.
-			 */
+			/* The stream is spent. */
 
 			if (rxs->jobFin)
 			{
@@ -548,7 +572,7 @@ static void rxTakeBack(QbclConn *qc)
 			}
 
 			rxRelease(qc, rxs);
-			ngtcp2_conn_extend_max_streams_uni(qc->conn, 1);
+			rxGrantStream(qc);
 			continue;
 		}
 
@@ -999,6 +1023,7 @@ static int recvStreamDataCb(ngtcp2_conn *conn, uint32_t flags,
 	QbclRxStream *rxs;
 	int	      queued;
 
+	(void) conn;
 	(void) offset;
 	(void) stream_user_data;
 
@@ -1049,7 +1074,7 @@ static int recvStreamDataCb(ngtcp2_conn *conn, uint32_t flags,
 		/* An empty stream: no bundle, so just free its slot. */
 
 		rxRelease(qc, rxs);
-		ngtcp2_conn_extend_max_streams_uni(conn, 1);
+		rxGrantStream(qc);
 	}
 	else if (rxs->fin || rxs->len == s->cfg.window)
 	{
@@ -1134,7 +1159,7 @@ static int streamCloseCb(ngtcp2_conn *conn, uint32_t flags, int64_t stream_id,
 			if (!queued)
 			{
 				rxRelease(qc, rxs);
-				ngtcp2_conn_extend_max_streams_uni(conn, 1);
+				rxGrantStream(qc);
 			}
 		}
 
@@ -1328,7 +1353,10 @@ static void pacePass(QbclConn *qc, ngtcp2_tstamp ts)
  * FIN has been serialized - but at most one send quantum per pass, and
  * then let ngtcp2 set when the next packet may go, so that packets leave
  * at the congestion controller's rate rather than a window's worth in
- * one burst.  Runs on the I/O thread.
+ * one burst.  A packet that one bundle's octets do not fill - its tail,
+ * all of a small bundle, or what its flow-control credit allows - takes
+ * the next bundle's too, so that bundles do not each cost a packet.
+ * Runs on the I/O thread.
  */
 
 static int writeConn(QbclConn *qc)
@@ -1397,11 +1425,14 @@ static int writeConn(QbclConn *qc)
 			 * The bundle is the whole stream, so the write
 			 * that takes its last octet carries FIN; ngtcp2
 			 * sets it on the frame that takes that octet.
+			 * With MORE, ngtcp2 leaves a packet these octets
+			 * do not fill open for another stream's.
 			 */
 
+			flags = NGTCP2_WRITE_STREAM_FLAG_MORE;
 			if (cur->off + run == cur->len)
 			{
-				flags = NGTCP2_WRITE_STREAM_FLAG_FIN;
+				flags |= NGTCP2_WRITE_STREAM_FLAG_FIN;
 			}
 		}
 
@@ -1409,7 +1440,9 @@ static int writeConn(QbclConn *qc)
 
 		/*
 		 * Make room for the next packet (may flush the batch),
-		 * then let ngtcp2 produce it into the batch buffer.
+		 * then let ngtcp2 produce it into the batch buffer.  While
+		 * a packet is left open (NGTCP2_ERR_WRITE_MORE) nothing is
+		 * committed, so it stays where it is, as ngtcp2 needs.
 		 */
 
 		rc = qbclTxBatchReserve(&batch);
@@ -1427,8 +1460,9 @@ static int writeConn(QbclConn *qc)
 			/*
 			 * The peer's flow-control window is full; keep
 			 * sending the connection's other bundles and
-			 * frames, and offer this one again on a later
-			 * pass, once the peer has enlarged the window.
+			 * frames, in the packet left open if there is one,
+			 * and offer this one again on a later pass, once
+			 * the peer has enlarged the window.
 			 */
 
 			if (cur != NULL)
@@ -1441,7 +1475,7 @@ static int writeConn(QbclConn *qc)
 			continue;
 		}
 
-		if (nwrite < 0)
+		if (nwrite < 0 && nwrite != NGTCP2_ERR_WRITE_MORE)
 		{
 			writeMemoNote("[?] qbcl: writev_stream failed",
 					(char *) (uintptr_t) ngtcp2_strerror((int)
@@ -1465,6 +1499,16 @@ static int writeConn(QbclConn *qc)
 			}
 
 			pthread_mutex_unlock(&s->mutex);
+		}
+
+		if (nwrite == NGTCP2_ERR_WRITE_MORE)
+		{
+			/*
+			 * The packet has room for more: offer the next
+			 * bundle's octets, or none, which closes it.
+			 */
+
+			continue;
 		}
 
 		if (nwrite == 0)

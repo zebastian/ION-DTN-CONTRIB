@@ -31,7 +31,8 @@ side by side on different ports.
 | ALPN `qbcl`, TLS 1.3, dedicated UDP port (4570 here; the draft names none) | implemented |
 | One bundle per unidirectional stream, framed by FIN | implemented |
 | Transfer complete once the whole stream is acknowledged | implemented |
-| Stream credit returned as each bundle's stream ends | implemented |
+| Stream credit (MAX_STREAMS) returned as bundles' streams end | implemented, in steps of an eighth of `-W count` (at least one), which leave the peer at least seven eighths of its streams; the draft sets no rule, and RFC 9000 4.6 leaves it to the receiver (see Stream credit) |
+| Packets | bundles share packets: each bundle keeps its own stream, but the STREAM frames of several go in one QUIC packet where one does not fill it (see Packets) |
 | Bidirectional streams | none opened, none admitted (`initial_max_streams_bidi` 0) |
 | Peer Node ID from the certificate's BundleEID otherName (6.1) | implemented, in any scheme (RFC 9174 4.6): sessions are keyed on node IDs, compared as tcpv4cla compares them (`ipn:5`, `ipn:5.0` and `ipn:0.5.0` are one node, anything else is compared literally); ipn and dtn plans are both routed.  A node ID that is not a URI names no node |
 | This node's own Node ID | the one its certificate names, since peers know a node by nothing else: `ipn:N.0` by default, N being ION's node number; `-N` names one in any scheme, `dtn://name/` say, and qbcla does not start if its certificate names another; without `-N`, a certificate naming another node, or none, is logged |
@@ -261,9 +262,14 @@ openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
 
 **Stream credit.**  A QUIC stream limit is a budget for the lifetime of the
 connection, not a concurrency limit, and each bundle spends one stream.  The
-receiver hands a stream's credit back (MAX_STREAMS) as soon as that stream's
-FIN completes its bundle, which is what lets a connection carry more bundles
-than the `-W count` (16 by default) it lets a peer have open at once.
+receiver hands spent streams back (MAX_STREAMS) once their FINs complete
+their bundles, which is what lets a connection carry more bundles than the
+`-W count` (16 by default) it lets a peer have open at once.  It hands them
+back in steps of an eighth of `-W count` (at least one), not one a bundle:
+each MAX_STREAMS frame is a packet of its own, which the peer acknowledges,
+so a stream at a time cost a packet each way for every bundle, much of a thin
+return link, and let the peer send one bundle, alone in a packet, each time.
+The peer keeps at least seven eighths of its streams open.
 
 **Transmission window.**  A sender does not wait for one bundle to be
 acknowledged before it starts the next: each bundle goes on a stream of its
@@ -382,6 +388,21 @@ pace at the window per millisecond until then.  A bundle that opens a
 session now takes about 2.6 ms on the loopback, where it took 23 ms.
 Stream credit stays one acquisition window, the buffer that receives it
 (see Bundle size), so pacing does not raise what a peer may send ahead.
+
+**Packets.**  Bundles share packets: where one bundle's octets do not fill a
+packet - a small bundle, the tail of a large one, or as much as its stream
+credit allows - ngtcp2 is told more may follow
+(`NGTCP2_WRITE_STREAM_FLAG_MORE`) and fills it from the next bundle's.  The
+packets of a pass go out in GSO trains of equal packets, each train ended by a
+shorter one.  A short packet at the start of a pass, an ACK or a bundle's tail,
+used to set the size of the train, and so of every packet after it in the
+pass: a bundle went out a few octets at a time, up to 44 packets of them.  One
+node sending 100 64 KiB bundles to another, 20 ms each way at 100 Mbit/s, sent
+12254 packets (7.6 MB) to its peer before, and 5054 (7.0 MB) now, where the
+QUIC CLA sends 4836.  Sent one packet at a time, as a radio link carries
+them, through a netem queue of 1250 packets at 0% loss, 1000 such bundles
+lost 44% of qbcla's packets with `bbr` and got 72 Mbit/s through; now they
+lose none and get 86 Mbit/s (the QUIC CLA: 88, tcpv4cla: 90).
 
 One node sending 600 64 KiB bundles to itself with `-W 64:4194304`, over
 netem on the loopback of a private network namespace, 25 ms each way and 1%
@@ -541,6 +562,14 @@ Unimpaired, the same node carries 431 64 KiB bundles a second.
   100 small ones must all arrive, the large one intact.  Under vgcheck, which
   runs the test without the capabilities netem needs, the phases run
   unimpaired and the time limit is not applied.
+- `tests/packets-qbcl` - one node sending to itself through netem on the
+  loopback of private namespaces, 10 ms each way at 1 Mbit/s: 1000 bundles of
+  100 octets, on a window of 128 streams, must arrive in fewer packets, both
+  ways together, than there are bundles, which a sender that gives each
+  bundle a packet of its own, or a receiver that hands each spent stream back
+  in a packet of its own, cannot do.  Under vgcheck, which runs the test
+  without the capabilities netem needs, the bundles are sent but the packets
+  are not counted.
 - `tests/startup-qbcl` - one node with 50 MB of working memory: with
   heapmax at its default and `-L 64`, both start-up warnings must be
   logged; with `m heapmax 65536` and `-L 4`, neither.
