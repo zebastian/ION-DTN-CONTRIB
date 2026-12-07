@@ -10,12 +10,57 @@ It takes packets that iptables has handed to an NFQUEUE, holds each one for a
 one-way delay, and drops a configurable share of them:
 
 ```
-linkimpair [-q queue] [-d delay_ms] [-j jitter_ms] [-l loss_pct] [-s seed] [-v]
+linkimpair [-q queue] [-p port] [-d delay_ms] [-j jitter_ms] [-l loss_pct]
+           [-g good_ms:bad_ms[:bad_loss_pct]] [-s seed] [-S seconds] [-v]
 ```
 
 The delay is **one-way**.  The usual rule pair queues both directions of a
 link, so a `-d 25` gives a round-trip time of 50 ms.  Packets are released in
-arrival order, so `-j` spreads arrival times without reordering them.
+arrival order, per direction, so `-j` spreads arrival times without
+reordering them: a single path can't reorder.
+
+### Fades
+
+A space link doesn't lose packets one by one, at random.  Its coding hands up
+whole frames or none, and a margin a fraction of a dB too thin loses all of
+them; what thins it lasts a time of its own, whatever the packet rate:
+milliseconds of turbulence on a laser link, a third of a second of
+ionospheric scintillation, seconds of a tumbling CubeSat, minutes of rain at
+Ka band.  `-g good_ms:bad_ms[:bad_loss_pct]` models that as a channel that
+switches between a good state and a bad one, staying in each for an
+exponentially distributed time of that mean; a packet takes the loss of the
+state it arrives in: `-l` in the good one, `bad_loss_pct` (100 by default) in
+the bad one.  So `-l 0.001 -g 400:60` loses 0.001% of the packets and,
+besides, everything in fades of 60 ms every 460 ms on average, 13% of the
+time.
+
+The fades depend on the seed and the time since linkimpair started only, not
+on the traffic: every convergence layer run with the same seed meets the same
+fades at the same times, which loss drawn per packet can't give - there, a
+layer sending smaller packets would meet shorter fades.  `-S seconds` prints
+what a seed gives, without a queue or root (`-v` lists each fade):
+
+```
+$ ./linkimpair -S 3600 -g 400:60 -s 3
+linkimpair: link: 7861 fades in 3600.0 s, 59.4 ms long and 398.6 ms apart on average, 12.96% of the time (13.04% expected)
+```
+
+### Each direction its own
+
+`-d`, `-j`, `-l` and `-g` take a value for each direction as `UP/DOWN`:
+`-p port` makes packets to that port go up, and the others down.  An
+uplink that loses more than the downlink, with fades on the downlink only, is
+`-p 4556 -l 1/0.01 -g 0/400:60`.  To read the ports, `-p` has the kernel
+copy each packet's first 64 bytes, and it computes the checksums of loopback
+packets in software for that, which costs some throughput; without `-p`
+linkimpair sees the metadata alone, as it always did.
+
+### Seeds
+
+`-l` given as one whole percent, without `-g`, is drawn from `random()` as it
+always was, so a seed drops the same packets it did before (`make check`
+holds it to that).  Everything else draws from streams of its own, one per
+direction and use, so that changing one leaves the others' draws alone.
 
 It is modelled on `owlt_delay.c` from the ION-DTN simulator, which delays per
 destination to model one-way light time.  This one impairs whatever the queue
@@ -26,7 +71,13 @@ is fed and adds loss, for benchmarking rather than simulation.
 ```
 ./install-deps.sh     # libnetfilter-queue-dev (Debian/Ubuntu)
 make
+make check            # needs unshare and iptables, but no root
 ```
+
+`make check` (`selftest.py`) runs itself as root of new user and network
+namespaces and sends numbered datagrams through linkimpair: a whole percent
+drops the packets `random()` picks, each direction gets its own delay and
+loss, and fades come as long as asked for.
 
 ## Using it
 
@@ -52,8 +103,10 @@ and network namespaces, so that it needs no privilege on the host.
 
 ## Caveats
 
-- Delay is applied per packet, in arrival order; head-of-line blocking of a
-  jittered packet is therefore possible by design.
+- Delay is applied per packet, in arrival order per direction; head-of-line
+  blocking of a jittered packet is therefore possible by design.
+- A fade decides a packet's fate when it arrives: linkimpair has no rate, so
+  a packet takes no time to send and is never caught by a fade halfway.
 - The kernel's queue is finite (65535 packets).  A delay-bandwidth product
   larger than that overflows it, and the kernel drops the excess - which adds
   loss you did not ask for.  Watch for `ENOBUFS` on stderr.
