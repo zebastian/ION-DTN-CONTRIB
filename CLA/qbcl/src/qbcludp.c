@@ -210,21 +210,48 @@ uint8_t *qbclTxBatchTail(QbclTxBatch *b)
 size_t qbclTxBatchLimit(QbclTxBatch *b)
 {
 	/*
-	 * Cap this packet to the batch's segment size so every segment
-	 * but the last is gso_size bytes (the UDP GSO invariant).
+	 * Room for a full packet, which Reserve() made.  Capping a packet
+	 * at the train's segment size instead would let a short first
+	 * packet - an ACK, or the tail of a bundle - shrink every packet
+	 * after it.
 	 */
 
-	return b->pktCount == 0 ? (size_t) QBCL_MAX_UDP : b->gsoSize;
+	(void) b;
+	return (size_t) QBCL_MAX_UDP;
 }
 
 int qbclTxBatchCommit(QbclTxBatch *b, size_t nwrite)
 {
-	b->pos += nwrite;
+	uint8_t *pkt = b->pos;
+	int	 rc;
+
+	if (b->pktCount > 0 && nwrite > b->gsoSize)
+	{
+		/*
+		 * Longer than the train's segments, so it cannot join the
+		 * train (each segment but the last is gso_size octets, the
+		 * UDP GSO invariant): send the train, and let this packet
+		 * start the next one.
+		 */
+
+		rc = sendBatch(b->fd, b->useGso, b->buf, (size_t) (pkt - b->buf),
+				b->gsoSize, b->dest, b->destLen);
+		if (rc != 0)
+		{
+			return rc;
+		}
+
+		memmove(b->buf, pkt, nwrite);
+		pkt = b->buf;
+		b->pktCount = 0;
+	}
+
 	if (b->pktCount == 0)
 	{
 		b->gsoSize = nwrite;
 	}
 
+	b->pos = pkt + nwrite;
 	b->pktCount++;
 
 	/*

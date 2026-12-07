@@ -59,6 +59,15 @@ qbclparse_test_SOURCES = tests/qbclparse_test.c src/qbclparse.c
 qbclparse_test_LDADD = tcpv4nodeid.$(OBJEXT)
 qbclparse_test_CPPFLAGS = -I$(srcdir)/src -I$(TCPV4_SRC)
 
+# qbcludp reports socket errors through ION's libraries, but its test
+# needs no node: it sends batches over a loopback UDP socket and reads
+# back the datagrams.
+check_PROGRAMS += qbcludp_test
+TESTS += qbcludp_test
+qbcludp_test_SOURCES = tests/qbcludp_test.c src/qbcludp.c
+qbcludp_test_CPPFLAGS = $(AM_CPPFLAGS) -I$(srcdir)/src
+qbcludp_test_LDADD = $(ION_LIBS)
+
 # --- fuzzing --- #
 # tests/fuzz/fuzz_parse.c is a libFuzzer entry point over src/qbclparse.c.
 # Under `make check` it is linked with a plain driver that replays its

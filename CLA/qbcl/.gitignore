@@ -35,6 +35,9 @@ tests/qbclpeer
 qbclparse_test
 qbclparse_test.log
 qbclparse_test.trs
+qbcludp_test
+qbcludp_test.log
+qbcludp_test.trs
 test-suite.log
 
 # fuzzing: make check replay and make fuzz artifacts

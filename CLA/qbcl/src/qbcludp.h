@@ -48,7 +48,7 @@ void qbclUdpApplyOpts(int fd, int rcvBufSize, int sndBufSize, int *useGso,
  * Accumulates equal-sized QUIC packets in one buffer and flushes them as
  * a single GSO sendmsg().  The producer writes each packet at Tail(),
  * bounded by Limit(), then calls Commit().  Reserve() before producing
- * guarantees room; Flush() sends whatever remains.  All three return 0
+ * guarantees room; Flush() sends whatever remains.  All four return 0
  * on success, 1 if the send would block, -1 on fatal error.
  */
 typedef struct
@@ -75,16 +75,17 @@ void qbclTxBatchInit(QbclTxBatch *b, int fd, int *useGso,
 int qbclTxBatchReserve(QbclTxBatch *b);
 
 /*
- * Where the next packet is produced, and its size cap (which keeps every
- * segment but the last equal to the batch's segment size, the UDP GSO
- * invariant).
+ * Where the next packet is produced, and its size cap: a full packet,
+ * whatever the size of the packets before it.
  */
 uint8_t *qbclTxBatchTail(QbclTxBatch *b);
 size_t	 qbclTxBatchLimit(QbclTxBatch *b);
 
 /*
- * Record a produced packet of nwrite octets; flushes when the GSO train
- * ends (a short packet) or the packet cap is reached.
+ * Record a produced packet of nwrite octets.  The first packet of a train
+ * sets its segment size.  A shorter packet ends the train, which is sent
+ * with it; a longer one is sent in the next train, the batch being sent
+ * without it.  The batch is also sent at the packet cap.
  */
 int qbclTxBatchCommit(QbclTxBatch *b, size_t nwrite);
 
