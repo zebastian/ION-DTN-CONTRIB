@@ -7,13 +7,17 @@
  * socket, with GSO and without.  Built and run via `make check`.
  */
 
+#define _POSIX_C_SOURCE 200809L /* setenv, unsetenv. */
+
 #include <arpa/inet.h>
 #include <assert.h>
 #include <errno.h>
 #include <netinet/in.h>
+#include <netinet/udp.h>
 #include <poll.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/types.h>
@@ -165,6 +169,33 @@ static void test_packet_cap(int gso)
 	expect(lens, 1);
 }
 
+/* QBCLA_GSO=0 sends one packet a datagram; unset, or anything else, not. */
+static void test_gso_switch(void)
+{
+	int fd = socket(AF_INET, SOCK_DGRAM, 0);
+	int useGso = 0;
+	int useGro = 0;
+
+	assert(fd >= 0);
+	assert(setenv("QBCLA_GSO", "0", 1) == 0);
+	qbclUdpApplyOpts(fd, 0, 0, &useGso, &useGro);
+	assert(useGso == 0);
+
+	assert(setenv("QBCLA_GSO", "1", 1) == 0);
+	qbclUdpApplyOpts(fd, 0, 0, &useGso, &useGro);
+#ifdef UDP_SEGMENT
+	assert(useGso == 1);
+#endif
+
+	useGso = 0;
+	assert(unsetenv("QBCLA_GSO") == 0);
+	qbclUdpApplyOpts(fd, 0, 0, &useGso, &useGro);
+#ifdef UDP_SEGMENT
+	assert(useGso == 1);
+#endif
+	close(fd);
+}
+
 int main(void)
 {
 	int gso;
@@ -177,6 +208,8 @@ int main(void)
 		test_longer_packet_starts_train(gso);
 		test_packet_cap(gso);
 	}
+
+	test_gso_switch();
 
 	close(txFd);
 	close(rxFd);

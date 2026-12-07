@@ -24,6 +24,7 @@
 5	clang-tidy	concurrency-mt-unsafe	APP/bpsh/src/bpshd_session.c		function is not thread safe
 1	clang-tidy	concurrency-mt-unsafe	APP/bptraceroute/src/bptraceroute.c		function is not thread safe
 2	clang-tidy	concurrency-mt-unsafe	APP/bptun/src/bptun.c		function is not thread safe
+1	clang-tidy	concurrency-mt-unsafe	CLA/qbcl/src/qbcludp.c		function is not thread safe
 1	clang-tidy	concurrency-mt-unsafe	CLA/quic/src/quicudp.c		function is not thread safe
 1	clang-tidy	concurrency-mt-unsafe	CLA/quota/src/quotaadmin.c		function is not thread safe
 1	fanalyzer	-Wanalyzer-fd-leak	APP/bpsh/src/bpshd_session.c		leak of file descriptor ‘dupN(wire[i], i)’ [CWE-N]

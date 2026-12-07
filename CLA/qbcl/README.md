@@ -401,10 +401,11 @@ used to set the size of the train, and so of every packet after it in the
 pass: a bundle went out a few octets at a time, up to 44 packets of them.  One
 node sending 100 64 KiB bundles to another, 20 ms each way at 100 Mbit/s, sent
 12254 packets (7.6 MB) to its peer before, and 5054 (7.0 MB) now, where the
-QUIC CLA sends 4836.  Sent one packet at a time, as a radio link carries
-them, through a netem queue of 1250 packets at 0% loss, 1000 such bundles
-lost 44% of qbcla's packets with `bbr` and got 72 Mbit/s through; now they
-lose none and get 86 Mbit/s (the QUIC CLA: 88, tcpv4cla: 90).
+QUIC CLA sends 4836.  Sent one packet at a time (`QBCLA_GSO=0`), as a radio
+link carries them, through a netem queue of 1250 packets at 0% loss, 1000
+such bundles lost 44% of qbcla's packets with `bbr` and got 72 Mbit/s
+through; now they lose none and get 86 Mbit/s (the QUIC CLA: 88, tcpv4cla:
+90).
 
 One node sending 600 64 KiB bundles to itself with `-W 64:4194304`, over
 netem on the loopback of a private network namespace, 25 ms each way and 1%

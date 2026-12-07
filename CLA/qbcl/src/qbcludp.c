@@ -14,6 +14,7 @@
 #include <errno.h>
 #include <netinet/udp.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/types.h>
@@ -43,7 +44,21 @@ void qbclUdpApplyOpts(int fd, int rcvBufSize, int sndBufSize, int *useGso,
 	}
 
 #ifdef UDP_SEGMENT
-	*useGso = 1;
+	/*
+	 * QBCLA_GSO=0 sends every packet in a datagram of its own.  Whatever
+	 * sees the loopback - a capture, or netem emulating a link - takes a
+	 * train of packets sent in one GSO send for one datagram: Wireshark
+	 * for one QUIC packet that it cannot decrypt, netem for one packet in
+	 * its queue.  The variable is read as the engine starts, before its
+	 * threads do, and nothing in qbcla sets the environment, so getenv
+	 * is safe here (misc/analyze's baseline).
+	 */
+
+	{
+		const char *gso = getenv("QBCLA_GSO");
+
+		*useGso = (gso == NULL || strcmp(gso, "0") != 0);
+	}
 #endif
 #ifdef UDP_GRO
 	v = 1;
