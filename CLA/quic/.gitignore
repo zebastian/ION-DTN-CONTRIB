@@ -55,6 +55,9 @@ quicmsg_test.trs
 quiccla_test
 quiccla_test.log
 quiccla_test.trs
+quicudp_test
+quicudp_test.log
+quicudp_test.trs
 test-suite.log
 
 # fuzzing: make check replay and make fuzz artifacts

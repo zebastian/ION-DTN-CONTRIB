@@ -68,6 +68,15 @@ TESTS += quiccla_test
 quiccla_test_SOURCES = tests/quiccla_test.c
 nodist_quiccla_test_SOURCES = tcpv4nodeid.c
 
+# quicudp reports socket errors through ION's libraries, but its test
+# needs no node: it sends batches over a loopback UDP socket and reads
+# back the datagrams.
+check_PROGRAMS += quicudp_test
+TESTS += quicudp_test
+quicudp_test_SOURCES = tests/quicudp_test.c src/quicudp.c
+quicudp_test_CPPFLAGS = $(AM_CPPFLAGS) -I$(srcdir)/src
+quicudp_test_LDADD = $(ION_LIBS)
+
 # --- fuzzing --- #
 # tests/fuzz/fuzz_quicmsg.c is a libFuzzer entry point over src/quicmsg.c.
 # Under `make check` it is linked with a plain driver that replays its
