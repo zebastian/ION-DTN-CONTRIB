@@ -26,29 +26,13 @@
 #
 #	RTT is approximately 2 x delay.
 #
-# Only the impairment needs privilege, and the script asks for as little of
-# it as it can.  ION, the CLA, bpdriver and bpcounter all stay unprivileged:
-# an ION run as root leaves root-owned shared memory and POSIX named
-# semaphores behind, which an ordinary run afterwards can neither use nor
-# clean up.  So do not run this whole script under sudo.
-#
-# What it needs is:
-#
-#   * iptables, to put the CL port into the NFQUEUE and to take it out
-#     again.  Run as root it calls iptables directly; otherwise it calls
-#     it through "sudo -n", and prints the exact sudoers record to allow
-#     if that is refused.
-#
-#   * CAP_NET_ADMIN for linkimpair, to bind the queue.  Grant it once with
-#
-#         sudo setcap cap_net_admin+ep .../misc/linkimpair/linkimpair
-#
-#     which is narrower than running it as root and keeps its log file
-#     owned by the invoking user.
-#
-# The iptables rules are removed on every exit path, including Ctrl-C, and
-# they carry --queue-bypass so that a linkimpair that dies takes the
-# impairment away rather than the link.
+# The script runs itself in private user, PID, network, IPC and mount
+# namespaces, as root there: the rules, the queue and netem need no
+# privilege on the host and touch nothing else on it, and ION's shared
+# memory and semaphores, and the killm that cleans them up, stay inside.
+# Leaving the namespaces takes the rules and every process with them, on
+# any exit path.  The rules carry --queue-bypass so that a linkimpair that
+# dies takes the impairment away rather than the link.
 #
 # Tunables (env overridable):
 #   BENCH_DELAYS      one-way delays to sweep, ms   (default "0 5 25 100")
@@ -63,6 +47,7 @@
 #   BENCH_RATE        link rate, netem only         (default none, e.g. 20mbit)
 #   BENCH_LIMIT       netem queue, packets          (default netem's 1000)
 #   BENCH_MSS         clamp TCP MSS, bytes          (default 0 = off)
+#   BENCH_MTU         the loopback's MTU, bytes     (default its 65536)
 #   BENCH_IMPAIRER    linkimpair | netem            (default linkimpair)
 #   MESSAGE_SIZE      payload, bytes                (default 4096)
 #   TOTALBYTES        payload per delay, bytes      (default 4000000)
@@ -81,8 +66,8 @@
 #   STALL_SECS        seconds without an arrival before a delay is done (30)
 #
 # Output: a table on stdout and results-impaired.csv
-# (mode,delay_ms,jitter_ms,loss_pct,fade,seed,mss,size_bytes,sent,received,
-#  seconds,mbps,bundles_per_s).
+# (mode,delay_ms,jitter_ms,loss_pct,fade,seed,mss,mtu,size_bytes,sent,
+#  received,seconds,mbps,bundles_per_s).
 #
 # The byte budget per delay is much smaller than bench-tcpv4's, because a
 # delayed link is slower by construction and the point here is the ratio
@@ -95,7 +80,7 @@
 # differently, particularly under loss, and it puts forty times as many
 # packets through the impairer.  BENCH_MSS clamps the MSS that both ends
 # advertise in their SYN, which produces realistically sized segments
-# without touching this machine's loopback MTU:
+# without touching the loopback's MTU (BENCH_MTU=1500 is the other way):
 #
 #	BENCH_MSS=1460 ./bench-tcpv4-impaired
 #
@@ -111,13 +96,42 @@
 #	BENCH_IMPAIRER=netem BENCH_MSS=1460 ./bench-tcpv4-impaired
 #
 # netem is attached to the loopback device as a whole rather than to one
-# port, so it delays *all* loopback traffic while it is installed.  That is
-# fine for a machine running nothing else, and it is removed on exit.  It
-# needs tc, so add to the sudoers record:
+# port, so it delays all of the namespace's loopback traffic; the host's
+# loopback is not touched.
 #
-#	sebastian ALL=(root) NOPASSWD: /usr/sbin/tc
+# Requires unprivileged user and network namespaces, unshare, and iptables
+# and linkimpair or tc.
 
 set -u
+
+HERE=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+
+# Into private namespaces first, unless this already is the inner run.
+# The loopback there keeps its MTU of 65536, as on the host, unless
+# BENCH_MTU sets one.
+if [ -z "${BENCH_INNER:-}" ]; then
+    if ! unshare --user --map-root-user --net --ipc true >/dev/null 2>&1
+    then
+        echo "ERROR: this script needs unprivileged user and network" \
+            "namespaces." >&2
+        exit 1
+    fi
+
+    export BENCH_INNER=1
+    # The inner shell expands $0 and $@ itself.
+    # shellcheck disable=SC2016
+    exec unshare --user --map-root-user --pid --fork --mount-proc --net \
+        --ipc --mount --propagation private -- \
+        sh -c 'mount -t tmpfs tmpfs /dev/shm && mount -t tmpfs tmpfs /tmp &&
+            ip link set lo up ${BENCH_MTU:+mtu "$BENCH_MTU"} &&
+            exec "$0" "$@"' \
+        "$HERE/bench-tcpv4-impaired" "$@"
+fi
+
+cd "$HERE" || exit 1
+
+# A tcpv4cla built in this tree comes first, else an installed one.
+[ -x "$HERE/../tcpv4cla" ] && PATH="$HERE/..:$PATH"
 
 BENCH_DELAYS="${BENCH_DELAYS:-0 5 25 100}"
 BENCH_JITTER="${BENCH_JITTER:-0}"
@@ -149,6 +163,8 @@ BENCH_SNDBUF="${BENCH_SNDBUF:-0}"
 NFQUEUE_NUM="${NFQUEUE_NUM:-17}"
 IPTABLES="${IPTABLES:-/usr/sbin/iptables}"
 STALL_SECS="${STALL_SECS:-30}"
+# From ip, not /sys, which still shows the host's network namespace.
+LO_MTU="$(ip -o link show lo | sed -n 's/.* mtu \([0-9]*\) .*/\1/p')"
 
 # Transmission window (-W) and socket buffers (-r/-w), passed to tcpv4cla.
 # Both bound a delayed link, and which of them binds first is the question
@@ -163,15 +179,6 @@ CLAOPTS=""
 [ -n "$BENCH_CC" ] && CLAOPTS="$CLAOPTS -G $BENCH_CC"
 [ "$BENCH_RCVBUF" -gt 0 ] && CLAOPTS="$CLAOPTS -r $BENCH_RCVBUF"
 [ "$BENCH_SNDBUF" -gt 0 ] && CLAOPTS="$CLAOPTS -w $BENCH_SNDBUF"
-
-# Privilege is applied to iptables alone; everything else runs as the
-# invoking user.  "sudo -n" never prompts, so a missing grant fails at once
-# instead of hanging a benchmark nobody is watching.
-if [ "$(id -u)" -eq 0 ]; then
-    SUDO=""
-else
-    SUDO="sudo -n"
-fi
 
 CONFIGDIR="./config"
 CERT="$(pwd)/server.pem"
@@ -235,17 +242,16 @@ fi
 # Put both directions of one TCP port into the NFQUEUE.  On loopback both
 # directions leave through OUTPUT, so one chain covers data and
 # acknowledgments; --queue-bypass keeps the link usable if linkimpair is
-# not there, which matters a great deal when the link is this machine's own
-# loopback.
+# not there.
 add_rules()
 {
     port="$1"
 
     if [ "$BENCH_IMPAIRER" = linkimpair ]; then
-        $SUDO "$IPTABLES" -I OUTPUT -o lo -p tcp --dport "$port" \
+        "$IPTABLES" -I OUTPUT -o lo -p tcp --dport "$port" \
             -j NFQUEUE --queue-num "$NFQUEUE_NUM" \
             --queue-bypass || return 1
-        $SUDO "$IPTABLES" -I OUTPUT -o lo -p tcp --sport "$port" \
+        "$IPTABLES" -I OUTPUT -o lo -p tcp --sport "$port" \
             -j NFQUEUE --queue-num "$NFQUEUE_NUM" \
             --queue-bypass || return 1
     fi
@@ -254,10 +260,10 @@ add_rules()
         # Clamp the MSS both ends advertise in their SYN (and
         # SYN-ACK), so each sends realistically sized segments
         # even though loopback would carry 64 KiB ones.
-        $SUDO "$IPTABLES" -t mangle -I OUTPUT -o lo -p tcp \
+        "$IPTABLES" -t mangle -I OUTPUT -o lo -p tcp \
             --dport "$port" --tcp-flags SYN,RST SYN \
             -j TCPMSS --set-mss "$BENCH_MSS" || return 1
-        $SUDO "$IPTABLES" -t mangle -I OUTPUT -o lo -p tcp \
+        "$IPTABLES" -t mangle -I OUTPUT -o lo -p tcp \
             --sport "$port" --tcp-flags SYN,RST SYN \
             -j TCPMSS --set-mss "$BENCH_MSS" || return 1
     fi
@@ -272,7 +278,7 @@ del_rules()
         # Delete repeatedly: a rule added twice by an interrupted run
         # would otherwise be left behind.
         for dir in --dport --sport; do
-            while $SUDO "$IPTABLES" -D OUTPUT -o lo -p tcp \
+            while "$IPTABLES" -D OUTPUT -o lo -p tcp \
                 "$dir" "$port" -j NFQUEUE \
                 --queue-num "$NFQUEUE_NUM" --queue-bypass \
                 2>/dev/null; do :; done
@@ -282,11 +288,11 @@ del_rules()
         # interrupted after BENCH_MSS changed still cleans up.
         for mss in "$BENCH_MSS" 1460 1400 536; do
             [ "$mss" -gt 0 ] || continue
-            while $SUDO "$IPTABLES" -t mangle -D OUTPUT -o lo \
+            while "$IPTABLES" -t mangle -D OUTPUT -o lo \
                 -p tcp --dport "$port" \
                 --tcp-flags SYN,RST SYN -j TCPMSS \
                 --set-mss "$mss" 2>/dev/null; do :; done
-            while $SUDO "$IPTABLES" -t mangle -D OUTPUT -o lo \
+            while "$IPTABLES" -t mangle -D OUTPUT -o lo \
                 -p tcp --sport "$port" \
                 --tcp-flags SYN,RST SYN -j TCPMSS \
                 --set-mss "$mss" 2>/dev/null; do :; done
@@ -299,7 +305,7 @@ del_rules()
 stop_impair()
 {
     if [ "$BENCH_IMPAIRER" = netem ]; then
-        $SUDO "$TC" qdisc del dev lo root 2>/dev/null
+        "$TC" qdisc del dev lo root 2>/dev/null
         return 0
     fi
 
@@ -327,7 +333,7 @@ start_impair()
         [ "$BENCH_LOSS" != 0 ] && set -- "$@" loss "${BENCH_LOSS}%"
         [ -n "$BENCH_RATE" ] && set -- "$@" rate "$BENCH_RATE"
         [ -n "$BENCH_LIMIT" ] && set -- "$@" limit "$BENCH_LIMIT"
-        if ! $SUDO "$TC" qdisc replace dev lo root netem "$@"; then
+        if ! "$TC" qdisc replace dev lo root netem "$@"; then
             echo "ERROR: could not install netem on lo." >&2
             return 1
         fi
@@ -356,68 +362,23 @@ start_impair()
     return 0
 }
 
-# Print the sudoers record this benchmark needs, pinned to exactly the
-# commands it issues, so that granting it is a decision about eight fixed
-# rules rather than about iptables in general.
-print_sudoers()
-{
-    echo "  Add this with 'sudo visudo -f /etc/sudoers.d/tcpv4-bench'" >&2
-    echo "  (it grants exactly the rules this benchmark inserts and" >&2
-    echo "  removes, on loopback, for these two ports and this queue):" >&2
-    echo >&2
-    echo "Cmnd_Alias TCPV4_BENCH_IMPAIR = \\" >&2
-    for port in "$TCPV4_PORT" "$TCPV3_PORT"; do
-        for op in -I -D; do
-            for dir in --dport --sport; do
-                # The last command in the alias takes neither a
-                # comma nor a line continuation.
-                sep=", \\"
-                if [ "$port" = "$TCPV3_PORT" ] \
-                        && [ "$op" = "-D" ] \
-                        && [ "$dir" = "--sport" ]; then
-                    sep=""
-                fi
-
-                echo "    $IPTABLES $op OUTPUT -o lo -p tcp" \
-                    "$dir $port -j NFQUEUE" \
-                    "--queue-num $NFQUEUE_NUM" \
-                    "--queue-bypass$sep" >&2
-            done
-        done
-    done
-
-    echo >&2
-    echo "$(id -un) ALL=(root) NOPASSWD: TCPV4_BENCH_IMPAIR" >&2
-    echo >&2
-    if [ "$BENCH_IMPAIRER" = netem ]; then
-        echo "  BENCH_IMPAIRER=netem also needs tc:" >&2
-        echo >&2
-        echo "$(id -un) ALL=(root) NOPASSWD: $TC" >&2
-    else
-        echo "  And grant linkimpair the one capability it needs:" >&2
-        echo >&2
-        echo "    sudo setcap cap_net_admin+ep $LINKIMPAIR" >&2
-    fi
-}
-
-# Check the two privileges before ION is started, so that a missing grant
-# costs nothing and leaves nothing behind.
+# Check the impairment before ION is started, so that a failure costs
+# nothing and leaves nothing behind.  Inside the namespaces it fails only
+# for a kernel module they cannot load themselves.
 preflight()
 {
     if ! add_rules "$TCPV4_PORT"; then
         del_rules
-        echo >&2
-        echo "SKIP: cannot insert the NFQUEUE rules." >&2
-        print_sudoers
+        echo "SKIP: cannot insert the iptables rules; load the modules" \
+            "once with 'sudo modprobe -a xt_NFQUEUE xt_TCPMSS'." >&2
         return 1
     fi
 
     del_rules
 
     if ! start_impair 0 "$TCPV4_PORT"; then
-        echo >&2
-        echo "SKIP: linkimpair cannot bind NFQUEUE $NFQUEUE_NUM." >&2
-        print_sudoers
+        echo "SKIP: cannot start $BENCH_IMPAIRER; load its module once" \
+            "with 'sudo modprobe -a nfnetlink_queue sch_netem'." >&2
         return 1
     fi
 
@@ -436,7 +397,7 @@ rule_packets()
 {
     port="$1"
 
-    $SUDO "$IPTABLES" -L OUTPUT -v -n -x 2>/dev/null \
+    "$IPTABLES" -L OUTPUT -v -n -x 2>/dev/null \
         | awk -v q="NFQUEUE num $NFQUEUE_NUM" -v p="$port" '
             $0 ~ q && $0 ~ ("dpt:" p "|spt:" p) { n += $1 }
             END { print n + 0 }'
@@ -670,10 +631,10 @@ measure()
     printf '%-11s %8s %9s %8s %9s %8s %11s %11s\n' \
         "$mode" "$delay" "$count" "$rcvd" "$secs" "$mbps" "$bps" \
         "$(awk -v d="$delay" 'BEGIN{printf "%d", d*2}')"
-    printf '%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s\n' "$mode" "$delay" \
+    printf '%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s\n' "$mode" "$delay" \
         "$BENCH_JITTER" "$BENCH_LOSS" "${BENCH_FADE:-0}" "$BENCH_SEED" \
-        "$BENCH_MSS" "$MESSAGE_SIZE" "$count" "$rcvd" "$secs" "$mbps" \
-        "$bps" >> "$RESULTS"
+        "$BENCH_MSS" "$LO_MTU" "$MESSAGE_SIZE" "$count" "$rcvd" "$secs" \
+        "$mbps" "$bps" >> "$RESULTS"
 
     if [ "$rcvd" -lt "$count" ]; then
         echo "  note: $mode at ${delay}ms delivered $rcvd of $count;" \
@@ -692,7 +653,7 @@ echo "TCPCLv4 CLA impaired benchmark: modes [$BENCH_MODES],"\
 if [ "$BENCH_MSS" -gt 0 ]; then
     mssnote="MSS clamped to ${BENCH_MSS}, impairer ${BENCH_IMPAIRER}"
 else
-    mssnote="MSS unclamped (loopback, 64 KiB segments),"
+    mssnote="MSS unclamped (loopback MTU ${LO_MTU}),"
     mssnote="$mssnote impairer ${BENCH_IMPAIRER}"
 fi
 
@@ -718,7 +679,7 @@ cleanup_ion
 del_rules
 sleep 1
 rm -f ion.log impair.log server.pem server.key counter.out
-echo "mode,delay_ms,jitter_ms,loss_pct,fade,seed,mss,size_bytes,sent,\
+echo "mode,delay_ms,jitter_ms,loss_pct,fade,seed,mss,mtu,size_bytes,sent,\
 received,seconds,mbps,bundles_per_s" > "$RESULTS"
 
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \

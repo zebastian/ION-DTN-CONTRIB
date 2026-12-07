@@ -98,10 +98,10 @@ its daemon should stall visibly rather than quietly report unimpaired numbers.
 installs its own rules - for a TCP port, where `impair-link` handles UDP -
 runs the daemon, sweeps `BENCH_DELAYS`, and tears everything down on every
 exit path.  `bench-quic-impaired` (in `CLA/quic/bench`) does the same for
-the QUIC CLA's UDP port with `impair-link` itself, as root in private user
-and network namespaces, so that it needs no privilege on the host.
-`misc/linkbench` compares tcpv4cla, quiccla and qbcla over links that fade,
-with linkimpair at ingress behind netem's rate and queue.
+the QUIC CLA's UDP port with `impair-link` itself.  Both run as root in
+private user and network namespaces, so that they need no privilege on the
+host.  `misc/linkbench` compares tcpv4cla, quiccla and qbcla over links that
+fade, with linkimpair at ingress behind netem's rate and queue.
 
 ## Caveats
 

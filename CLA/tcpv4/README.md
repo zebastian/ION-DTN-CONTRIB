@@ -909,18 +909,14 @@ put it (about 3.5 and 0.4 Mbit/s at 1%). BBR paces by itself on any qdisc;
 CUBIC is paced only under `fq`, so on a link with a shallow buffer its bursts
 add losses of their own.
 
-netem needs `CAP_NET_ADMIN` on the device, and on the host's loopback it would
-delay every program on it; a private network namespace needs neither sudo
-nor care, and also allows a real 1500-octet MTU instead of `BENCH_MSS`:
+The script runs itself in private namespaces, so netem needs no sudo and
+delays nothing else on the host, and `BENCH_MTU` gives their loopback a real
+1500-octet MTU instead of `BENCH_MSS`:
 
-    unshare --user --map-root-user --pid --fork --mount-proc --net --ipc \
-        --mount --propagation private -- sh -c '
-        mount -t tmpfs t /dev/shm && mount -t tmpfs t /tmp &&
-        ip link set lo up mtu 1500 &&
-        BENCH_IMPAIRER=netem BENCH_MODES=plaintext BENCH_DELAYS=300 \
-        BENCH_LOSS=1 BENCH_RATE=20mbit BENCH_LIMIT=10000 BENCH_CC=bbr \
-        MESSAGE_SIZE=65536 TOTALBYTES=4000000 \
-        BENCH_WINDOW=1000:16777216 ./bench-tcpv4-impaired'
+    BENCH_MTU=1500 BENCH_IMPAIRER=netem BENCH_MODES=plaintext \
+        BENCH_DELAYS=300 BENCH_LOSS=1 BENCH_RATE=20mbit BENCH_LIMIT=10000 \
+        BENCH_CC=bbr MESSAGE_SIZE=65536 TOTALBYTES=4000000 \
+        BENCH_WINDOW=1000:16777216 ./bench-tcpv4-impaired
 
 `BENCH_LOSS` takes fractions, `BENCH_RATE` caps the link and `BENCH_LIMIT`
 sizes netem's queue, which holds the packets it is delaying too: keep it
