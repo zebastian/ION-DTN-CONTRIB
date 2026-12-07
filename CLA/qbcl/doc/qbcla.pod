@@ -9,7 +9,7 @@ B<qbcla> B<-c> I<cert> B<-k> I<key> [B<-C> I<cafile>] [B<-R> I<crlfile>]
 [B<-B> B<require>|B<prefer>|B<none>] [B<-N> I<nodeid>] [B<-A> I<alpn>]
 [B<-M> I<mru>[:I<window>]] [B<-W> I<count>[:I<bytes>]] [B<-r> I<bytes>]
 [B<-w> I<bytes>] [B<-t> I<idlesec>] [B<-L> I<count>] [B<-I> I<seconds>]
-[B<-G> B<reno>|B<cubic>|B<bbr>] I<host>[:I<port>]
+[B<-G> B<reno>|B<cubic>|B<bbr>] [B<-a> I<packets>] I<host>[:I<port>]
 
 =head1 DESCRIPTION
 
@@ -236,10 +236,25 @@ The congestion controller of every session, dialled or accepted: ngtcp2's
 CUBIC, the default, Reno, or BBR (v2; ngtcp2 before 1.0 calls it BBR2).
 CUBIC and Reno read every lost packet as congestion; BBR paces at the
 bandwidth it measures, and so keeps far more of a link whose losses are noise
-rather than congestion.  It governs what this node sends, so a link that needs
-it both ways needs it at both ends.  Packets are paced at the controller's rate
+rather than congestion.  A link that fades, losing everything for a while at
+a time as rain or scintillation make it, is another matter: over
+F<misc/linkbench>'s links BBR kept less of a long link's rate than CUBIC did,
+24% against 46% at lunar distance, and more only of an optical downlink that
+fades for milliseconds at a time, 21% against 11%.  It governs what this node
+sends, so a link that needs it both ways needs it at both ends.  Packets are paced at the controller's rate
 whichever is chosen, once a first round trip has been measured, so that the
 handshake is not held back.  The start-up message names it.
+
+=item B<-a> I<packets>
+
+Acknowledge after this many packets that ask for it (default 2, as RFC 9000
+13.2.2 advises), or once the max_ack_delay this node advertises (25 ms) has
+passed, whichever comes first; a packet that arrives out of order is
+acknowledged at once, whatever the count.  On a link whose return direction
+is much narrower than its data direction, such as a spacecraft's uplink,
+B<-a> 8 takes up to three quarters of the acknowledgements off it.  It
+governs what this node acknowledges, so the end that receives the bundles
+needs it.
 
 =item B<-I> I<seconds>
 

@@ -375,7 +375,13 @@ while it waits.
 controller among ngtcp2's: `cubic` (the default), `reno` or `bbr`.  CUBIC
 and Reno read every lost packet as congestion, so the random loss of a radio
 link holds them far below its rate; BBR paces at the bandwidth it measures.
-With ngtcp2 0.12 `bbr` is BBR v2; 1.0 dropped v1 and kept the v2 line under
+A link that fades, losing everything for a while at a time as rain or
+scintillation make it, is another matter: over `misc/linkbench`'s links
+`bbr` kept less of a long link's rate than `cubic` did (GEO with rain fades
+70% against 77%, with scintillation 70% against 79%, lunar 24% against 46%),
+and more only of an optical downlink that fades for milliseconds at a time
+(21% against 11%); hence `cubic` stays the default.  With ngtcp2 0.12 `bbr`
+is BBR v2; 1.0 dropped v1 and kept the v2 line under
 the name BBR, so `-G bbr` takes v2 either way.  The controller governs what
 a node sends, so a link that needs `bbr` both ways needs it at both ends.
 Whatever the controller, packets are paced: each pass of the I/O loop
@@ -390,6 +396,18 @@ pace at the window per millisecond until then.  A bundle that opens a
 session now takes about 2.6 ms on the loopback, where it took 23 ms.
 Pacing does not raise what a peer may send ahead, which the receiver's
 reception pool bounds (see Bundle size).
+
+**Acknowledgements.**  A session acknowledges after every second packet
+that asks for it, as RFC 9000 13.2.2 advises, or once the max_ack_delay it
+advertises (25 ms) has passed; a packet that arrives out of order is
+acknowledged at once.  `-a packets` raises the count, which RFC 9000 leaves
+to what a receiver knows of the network: a link whose return direction is
+much narrower than its data direction, such as a spacecraft's uplink, then
+carries fewer acknowledgements.  It governs what a node acknowledges, so the
+end that receives the bundles needs it.  Over `misc/linkbench`'s links `-a 8`
+left the return direction a quarter to a third of what it carried, half on a
+2 Mbit/s link, where max_ack_delay passes first, and no link kept less of its
+rate.
 
 **Packets.**  Bundles share packets: where one bundle's octets do not fill a
 packet - a small bundle, the tail of a large one, or as much as its stream
@@ -577,6 +595,11 @@ Unimpaired, the same node carries 431 64 KiB bundles a second.
   100 small ones must all arrive, the large one intact.  Under vgcheck, which
   runs the test without the capabilities netem needs, the phases run
   unimpaired and the time limit is not applied.
+- `tests/acks-qbcl` - one node sending 50 bundles of 64 KiB to itself through
+  netem on the loopback of private namespaces, 10 ms each way at 20 Mbit/s,
+  one packet a datagram: with `-a 8` they must take at most 85% of the
+  packets they take at the default, both ways together.  Under vgcheck the
+  bundles are sent but the packets are not counted.
 - `tests/packets-qbcl` - one node sending to itself through netem on the
   loopback of private namespaces, 10 ms each way at 1 Mbit/s: 1000 bundles of
   100 octets, on a window of 128 streams, must arrive in fewer packets, both

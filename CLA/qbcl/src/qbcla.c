@@ -144,6 +144,8 @@ static int parsePolicy(const char *arg)
  *   -I <seconds>   end a session that carries no bundle for this long
  *                  (default 0: never)
  *   -G <cc>        congestion control: reno, cubic (default) or bbr
+ *   -a <packets>   acknowledge after this many packets that ask for it
+ *                  (default 2)
  *
  * Scans the options in argv[1..argc-2]; ION appends the duct name as the
  * final argument (the host), which the caller consumes.
@@ -161,6 +163,7 @@ int parseQbclArgs(int argc, char *argv[], QbclConfig *cfg)
 	cfg->txWindowBytes = QBCL_TX_WINDOW_BYTES;
 	cfg->maxSessions = QBCL_MAX_SESSIONS;
 	cfg->ccAlgo = QBCL_CC_CUBIC;
+	cfg->ackThresh = QBCL_ACK_THRESH;
 	cfg->ekuPolicy = QBCL_POL_PREFER;
 	istrcpy(cfg->alpn, QBCL_ALPN, QBCL_MAX_ALPN_LEN);
 
@@ -272,6 +275,15 @@ int parseQbclArgs(int argc, char *argv[], QbclConfig *cfg)
 					    &cfg->sessIdleSec) < 0)
 			{
 				putErrmsg("qbcla: bad -I seconds.", argv[i]);
+				return -1;
+			}
+		}
+		else if (strcmp(argv[i], "-a") == 0 && i + 1 < argc)
+		{
+			if (contribParseInt(argv[++i], 1, 1000,
+					    &cfg->ackThresh) < 0)
+			{
+				putErrmsg("qbcla: bad -a packets.", argv[i]);
 				return -1;
 			}
 		}
@@ -1099,10 +1111,13 @@ int main(int argc, char *argv[])
 		     "[-N nodeid] [-A alpn] "
 		     "[-t idlesec] [-M mru[:window]] [-W count[:bytes]] "
 		     "[-L count] [-I idlesec] [-G reno|cubic|bbr] "
-		     "[-r bytes] [-w bytes] <host[:port]>");
+		     "[-a packets] [-r bytes] [-w bytes] <host[:port]>");
 		PUTS("  -G chooses the congestion control (default cubic); "
-		     "on a link whose losses are noise rather than "
-		     "congestion, bbr keeps far more of its rate.");
+		     "bbr keeps far more of a link with random loss, cubic "
+		     "more of a long link that fades.");
+		PUTS("  -a acknowledges after that many packets that ask for "
+		     "it (default 2, as RFC 9000 advises); more spare a "
+		     "narrow return link.");
 		PUTS("  -R checks peers' certificates against revocation "
 		     "lists; -B: whether a certificate with an extended key "
 		     "usage must name id-kp-bundleSecurity (default "

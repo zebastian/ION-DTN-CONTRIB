@@ -39,6 +39,13 @@ extern "C" {
 #define QBCL_DEFAULT_IDLE_SEC 30
 
 /*
+ * -a: a session acknowledges after this many packets that ask for it, or
+ * once the max_ack_delay it advertises has passed.  2 is what RFC 9000
+ * 13.2.2 advises, and ngtcp2's default.
+ */
+#define QBCL_ACK_THRESH	      2
+
+/*
  * The window of one connection, -W count[:bytes]: how many bundles may be
  * in flight on it at once, each on a stream of its own, and the octets of
  * the transmit ring they pass through, which bounds the octets awaiting
@@ -87,7 +94,8 @@ extern "C" {
  * -G: the congestion controllers to choose among, ngtcp2's.  CUBIC, the
  * default, and Reno read every lost packet as congestion; BBR paces at
  * the bandwidth it measures, so it keeps far more of a link whose losses
- * are noise rather than congestion.
+ * are noise rather than congestion - but less of a long link that fades
+ * (misc/linkbench).
  */
 #define QBCL_CC_CUBIC	      0
 #define QBCL_CC_RENO	      1
@@ -152,6 +160,7 @@ typedef struct
 	int	 maxSessions;	/* -L: connections open at once. */
 	int	 sessIdleSec;  /* -I: end a session idle this long; 0: never. */
 	int	 ccAlgo;       /* -G: the congestion controller, a QBCL_CC_. */
+	int	 ackThresh;    /* -a: acknowledge after this many packets. */
 	int	 nodeIdPolicy; /* -E: a QBCL_POL_ value. */
 	int	 ekuPolicy;    /* -B: id-kp-bundleSecurity, a QBCL_POL_. */
 
