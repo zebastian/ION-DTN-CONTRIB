@@ -23,6 +23,13 @@
 #      bytes, LTP's reports 6 to 15), after waiting for the first
 #      session's LTP traffic to end: the report of its last reply,
 #      acknowledged 4 s after the reply arrives
+#   3. the first request's data segment corrupted, as a link that
+#      doesn't check its frames would pass it on: LTP checks nothing of
+#      its own and takes the segment, so it isn't sent again, but the
+#      bundle's CRC-16 fails and BP throws it away.  The request goes
+#      unanswered, and the session is rejected (bptimed would try
+#      again).  The proxy leaves the first 64 bytes alone, past the LTP
+#      header, so that the errors hit the bundle
 #
 
 # shellcheck source=../common/lib.sh
@@ -30,8 +37,8 @@
 
 trap 'stop_all' EXIT
 
-banner "Testing bptime and bptimed over LTP, without loss" \
-    "and with a segment lost."
+banner "Testing bptime and bptimed over LTP, without loss," \
+    "with a segment lost, and with one corrupted."
 
 NEED=ltpadmin
 find_programs
@@ -97,6 +104,27 @@ check "the exchange sent again, 3 s off the plan, is left out" \
     offplan lossy.json 0
 check "the rest, fitted as bptimed would, within 5 ms" \
     fitted lossy.json "$BPTIMED" "$LTP_LIMIT"
+
+# --- 3: a segment corrupted -------------------------------------------
+echo "3: the first request's segment corrupted..."
+sleep 8
+kill "$(cat proxy.pid)" 2>/dev/null
+rm -f proxy.pid
+sleep 1
+proxy proxy.pid 2.0 0 4971 4961 4972 4962 --corrupt-nth up:1:100 \
+    --skip 64 --sizes "$HERE/corrupt.sizes"
+(cd node2 && bptime probe ipn:2.124 ipn:1.123) > corrupt.json 2>&1
+rc=$?
+[ "$rc" -eq 2 ] || fail "a segment corrupted: exit $rc, not 2"
+check "the proxy corrupted the segment" corrupted corrupt.sizes
+if grep -q "CRC check failed" node1/ion.log; then
+    pass "node 1 threw the bundle away: $(grep -m1 "CRC check failed" \
+        node1/ion.log | sed 's/^.*\] //')"
+else
+    fail "node 1 logged no failed CRC check"
+fi
+check "its request unanswered, the session is rejected" \
+    rejected corrupt.json "replies received"
 
 echo "Cleaning up..."
 stop_all

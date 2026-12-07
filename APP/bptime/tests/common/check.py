@@ -15,6 +15,7 @@
     check.py biased    <bptimed log> <sizes> <up B/s> <down B/s> <max error> [truth]
     check.py chrony    <chronysock.py output> <max error> [truth]
     check.py dropped   <sizes>
+    check.py corrupted <sizes>
 
 A max error of "-" measures only (under vgcheck): a session must still
 complete, every request answered over enough contacts, and if it was
@@ -251,7 +252,7 @@ def sizes(path):
     with open(path) as f:
         for line in f:
             way, size, *rest = line.split()
-            if rest:
+            if rest == ["drop"]:
                 drops += 1
             else:
                 seen[way].append(int(size))
@@ -310,6 +311,14 @@ def dropped(sizes_path):
     return drops > 0
 
 
+def corrupted(sizes_path):
+    """The proxy corrupted one datagram, and passed it."""
+    with open(sizes_path) as f:
+        hits = [x for x in f if "corrupt@" in x]
+    print(f"{len(hits)} datagram(s) corrupted: {''.join(hits).strip()}")
+    return len(hits) == 1
+
+
 CHECKS = {
     "neighbors": neighbors,
     "rejected": rejected,
@@ -324,6 +333,7 @@ CHECKS = {
     "biased": biased,
     "chrony": chrony,
     "dropped": dropped,
+    "corrupted": corrupted,
 }
 
 if __name__ == "__main__":

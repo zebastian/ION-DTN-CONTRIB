@@ -252,7 +252,10 @@ proxy:
   accepted at the first try, within −0.58 to +0.12 ms (σ 2.0–3.0 ms).
   One lost data segment makes its exchange take 8.6–9.5 s instead of 4;
   that exchange is left out, and the rest is fitted within +0.37 to
-  +0.98 ms.
+  +0.98 ms. One corrupted data segment (7 bits of a request, past the
+  LTP header) is taken by LTP and not sent again; the bundle fails its
+  payload block's CRC and is thrown away, and the session, 15 of 16
+  replies received, is rejected (one run).
 - **`tests/bptime-relay`**: Earth, an orbiter and a lander. The orbiter,
   its source named with `--peer`, was within +0.65 to +2.43 ms of Earth,
   and the lander within +0.40 to +0.69 ms of the orbiter (truths −1 s and
@@ -376,7 +379,9 @@ proxy:
   once (aggregation size limit 1 byte), which applies to all traffic to
   that engine. A lost segment makes its exchange at least one RTT late;
   the exchange is left out, and the session survives as long as at most
-  half are.
+  half are. LTP checks no data of its own: a segment that a link hands
+  on corrupted is taken and acknowledged, and only BP's CRC catches it,
+  so its request goes unanswered and the session is rejected.
 - **Relays:** without `--peer`, bptimed tries the nearest neighbor first,
   whether it serves time or not. A neighbor that serves none costs the
   first-reply wait (2×plan OWLT + 60 s) once per pass, and with `--once`
@@ -415,7 +420,8 @@ proxy:
     three short contacts, all to a clock 1 s off;
   - `tests/bptime-faults`: plan updates, an outage and a retry, a slow
     uplink;
-  - `tests/bptime-ltp`: LTP, without loss and with a segment lost;
+  - `tests/bptime-ltp`: LTP, without loss, with a segment lost, and
+    with one corrupted;
   - `tests/bptime-relay`: an Earth–orbiter–lander chain;
   - `tests/bptime-ground`: two ground nodes over ION's TCP convergence
     layer, straight, with no light time;
