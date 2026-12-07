@@ -157,6 +157,15 @@
 #define BEACON_MARGIN	1.0
 
 /*
+ * A probe's first request waits this long, or one interval if longer,
+ * s.  Sent at once, it would go through ION on CPUs still at full
+ * clock from the probe's start-up, the later ones on CPUs that slowed
+ * down while the probe waited between them: the RTT would seem to grow
+ * from the first, and bptimed would take that for the light time's.
+ */
+#define START_PAUSE	0.25
+
+/*
  * ION's nominal size of a primary block, which its guessBundleSize()
  * adds to the payload (NOMINAL_PRIMARY_BLKSIZE in libbpP.c).
  */
@@ -1228,13 +1237,13 @@ static int awaitNextContact(Session *s, int nSent, double first, double *now)
 }
 
 /*
- * The sender: before the first reply, requests at doubling gaps
- * (0.25, 0.5, 1 s, ...); after it, one every max(RTT/8, minInterval,
- * minSpan/256), off the replies' phase (offPhase()), again in each
- * contact.  A session in one contact ends once the burst spans 2 RTT
- * and minSpan and holds minSamples.  A session split over several
- * contacts ends when the contact closes in which both that and
- * minWindows are met.
+ * The sender: the first request after START_PAUSE; before the first
+ * reply, requests at doubling gaps (0.25, 0.5, 1 s, ...); after it,
+ * one every max(RTT/8, minInterval, minSpan/256), off the replies'
+ * phase (offPhase()), again in each contact.  A session in one contact
+ * ends once the burst spans 2 RTT and minSpan and holds minSamples.  A
+ * session split over several contacts ends when the contact closes in
+ * which both that and minWindows are met.
  */
 
 static void *sendRequests(void *arg)
@@ -1259,7 +1268,9 @@ static void *sendRequests(void *arg)
 	int		len;
 	int		n;
 
-	next = nowSeconds();
+	next = nowSeconds() +
+			(s->minInterval > START_PAUSE ? s->minInterval :
+							START_PAUSE);
 	gap = s->minInterval;
 	s->windows = 1;
 	while (!stopping(s))

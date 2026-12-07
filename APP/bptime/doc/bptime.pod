@@ -86,8 +86,10 @@ B<ionrc>(5)).
 
 =back
 
-A session sizes itself.  One request goes out at once, more at doubling
-gaps until the first reply gives the round-trip time (RTT), then one
+A session sizes itself.  One request goes out after 0.25 s, not at once
+(on CPUs still at full clock from the probe's start-up it would go
+through ION faster than the later ones), more at doubling gaps until
+the first reply gives the round-trip time (RTT), then one
 every max(RTT/8, 0.25 s), stretched a little so that each reply comes back
 halfway between two requests (were it back with one, the two would wait
 for each other in ION), until the burst spans at least twice the RTT and

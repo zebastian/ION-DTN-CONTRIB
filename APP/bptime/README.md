@@ -79,7 +79,9 @@ must not be stepped; `--dry-run` only logs. See `bptime(1)` and
    neighbors that never answer are skipped until their next pass.
 2. **Direct neighbors only.** Relays run both `bptime serve` and bptimed;
    there are no end-to-end sessions through store-and-forward hops.
-3. **Sizing.** One request goes out at once, then more at doubling gaps
+3. **Sizing.** One request goes out after 0.25 s, not at once (on CPUs
+   still at full clock from the probe's start-up it would go through ION
+   faster than the later ones), then more at doubling gaps
    until the first reply gives the round-trip time (RTT). After that, one
    every max(RTT/8, 0.25 s), stretched so that each reply comes back
    halfway between two requests, not with one (the two would wait for
