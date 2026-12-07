@@ -138,7 +138,8 @@ static int parsePolicy(const char *arg)
  *   -t <seconds>   idle timeout (default 30)
  *   -M <mru>[:<window>]  largest bundle accepted, and acquisition window
  *   -W <count>[:<bytes>]  bundles in flight on one connection, and the
- *                  octets of its transmit ring (default 16:262144)
+ *                  octets of its transmit ring and reception pool
+ *                  (default 16:262144)
  *   -L <count>     connections open at once (default 64)
  *   -I <seconds>   end a session that carries no bundle for this long
  *                  (default 0: never)
@@ -354,7 +355,7 @@ int parseQbclArgs(int argc, char *argv[], QbclConfig *cfg)
  * side by side.  bpContinueAcq is given the attendant so that, when ZCO
  * reception space is exhausted, it blocks until space frees rather than
  * dropping the bundle; that stalls the engine's delivery thread, and the
- * stream's flow-control window, which is extended only by what was
+ * connection's flow-control credit, which comes back only for what was
  * delivered, backpressures the QUIC sender.  rxAppend and rxEnd run on
  * the delivery thread, rxCancel and rxClose on the I/O thread.
  */
@@ -984,8 +985,8 @@ static void checkAcqHeapMax(int window)
 
 /*
  * ION's working memory is one partition shared by every ION task on the
- * node, and each connection takes its windows and ring from it as it is
- * set up: the -L sessions, and the few refused past them once their
+ * node, and each connection takes its reception pool and ring from it as
+ * it is set up: the -L sessions, and the few refused past them once their
  * handshake is done.  A partition too small for them fails only as they
  * come up, a connection at a time, so compare the two at start-up.
  */
@@ -1009,8 +1010,8 @@ static void checkWorkingMemory(const QbclConfig *cfg)
 			" bytes of ION working memory, so the %d that -L %d "
 			"admits could take " UVAST_FIELDSPEC
 			", more than the " UVAST_FIELDSPEC
-			" there is.  Lower -L, -W or the -M "
-			"window, or raise wmSize.",
+			" there is.  Lower -L or -W, or raise "
+			"wmSize.",
 			perConn, cfg->maxSessions + QBCL_BUSY_SLACK,
 			cfg->maxSessions, total, (uvast) usage.partitionSize);
 	writeMemo(txt);

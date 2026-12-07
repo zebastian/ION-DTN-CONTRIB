@@ -14,7 +14,13 @@
 #                it starts the next moves one bundle per round trip, and
 #                needs 10 s at the very least; only bundles in flight side
 #                by side, each on a stream of its own, make it in time.
-#   2. lossy     the same delay and 2% of the packets lost: a 1 MB bundle,
+#   2. large     the same delay: an 8 MB bundle must arrive within 4 s.
+#                A receiver that gives each bundle's stream one acquisition
+#                window (64 KiB) of credit a round trip moves 1.3 MB/s, and
+#                needs 6 s at the very least; one that lets a bundle have
+#                the connection's credit, the transmit window's 256 KiB,
+#                makes it in about 2.
+#   3. lossy     the same delay and 2% of the packets lost: a 1 MB bundle,
 #                which wraps the transmit ring many times, and 100 small
 #                ones alongside it must all arrive, the large one intact,
 #                as QUIC retransmits what was lost from the ring.
@@ -189,8 +195,35 @@ else
     fail "200 bundles took $took ms, more than 5000: not in flight together."
 fi
 
-# --- Phase 2: a lossy link ---------------------------------------------
-echo "Phase 2: a 1 MB bundle and 100 small ones, 2% of packets lost..."
+# --- Phase 2: a large bundle -------------------------------------------
+LARGE=8000000
+[ "$APPLY" -eq 0 ] && LARGE=1000000
+echo "Phase 2: one bundle of $LARGE octets over a 50 ms round trip..."
+head -c "$LARGE" /dev/urandom > largefile
+rm -f testfile*
+bprecvfile ipn:1.3 & RP=$!
+sleep 1
+start=$(now_ms)
+bpsendfile ipn:1.1 ipn:1.3 largefile
+i=0
+until [ -f testfile1 ] && [ "$(wc -c < testfile1)" -eq "$LARGE" ]; do
+    i=$((i + 1))
+    [ "$i" -ge 600 ] && break
+    sleep 0.1
+done
+took=$(($(now_ms) - start))
+if ! { [ -f testfile1 ] && cmp -s largefile testfile1; }; then
+    fail "the bundle of $LARGE octets did not arrive intact within 60 s."
+    grep "qbcl" ion.log | tail -5 | sed 's/^/      | /'
+elif [ "$APPLY" -eq 0 ] || [ "$took" -lt 4000 ]; then
+    echo "  PASS: the bundle of $LARGE octets arrived in $took ms."
+else
+    fail "the bundle of $LARGE octets took $took ms, more than 4000: held to one window a round trip."
+fi
+kill $RP 2>/dev/null; wait $RP 2>/dev/null
+
+# --- Phase 3: a lossy link ---------------------------------------------
+echo "Phase 3: a 1 MB bundle and 100 small ones, 2% of packets lost..."
 head -c 1000000 /dev/urandom > bigfile
 rm -f testfile*
 bprecvfile ipn:1.3 & RP=$!

@@ -29,7 +29,7 @@ typedef struct QbclSession QbclSession;
  * context per inbound stream it may have open, made by open when the
  * connection is set up and given back to close when it is released, so
  * a connection's reception memory is fixed.  A bundle arrives as one or
- * more append calls, a window at a time, and then end; cancel abandons
+ * more append calls, of a window at most, and then end; cancel abandons
  * one whose stream was aborted.  append and end return 0, or -1 to fail
  * the connection; they run on the engine's delivery thread, and may wait
  * there for reception space while the I/O thread goes on.  cancel and
@@ -66,8 +66,7 @@ typedef void (*QbclXmitFn)(Object bundle, int succeeded);
  */
 /*
  * The ION working memory one connection takes from the moment it is set
- * up: its own state, its transmit slots and ring, and an acquisition
- * window for each inbound stream it may have open.
+ * up: its own state, its transmit slots and ring, and its reception pool.
  */
 uvast qbclConnFootprint(const QbclConfig *cfg);
 

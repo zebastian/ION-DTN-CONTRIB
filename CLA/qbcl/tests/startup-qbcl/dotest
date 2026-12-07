@@ -4,7 +4,7 @@
 #
 # Start-up warning test for the Qubicle CLA (qbcla).
 #
-# One ION node with 50 MB of working memory, started twice:
+# One ION node with 20 MB of working memory, started twice:
 #
 #   1. warned    ION's "m heapmax" left at its default, below the 64 KiB
 #                acquisition window, and the default -L 64, whose

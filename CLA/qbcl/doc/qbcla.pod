@@ -185,12 +185,10 @@ one on a stream is closed with C<QBCL_PROTOCOL_ERROR>.  0 means no limit.  The
 default is what ION will accept: the reception ZCO budget of the node (heap,
 file and bulk), logged at start-up.
 
-I<window> is how much of an inbound bundle is held at once (default 65536, at
-least 1024): each inbound stream gathers octets into a window of this size
-before handing them to ION's acquisition, so bundles of any size pass through
-fixed buffers.  It is also each inbound stream's QUIC flow-control window.
-Each connection holds one window for each inbound stream it may have open
-(the I<count> of B<-W>) from the moment it is set up.
+I<window> is how much of an inbound bundle is handed to ION's acquisition at
+once (default 65536, at least 1024): each inbound stream gathers octets in the
+connection's reception pool (see B<-W>) until it holds a window of them, or
+its bundle ends, so bundles of any size pass through fixed buffers.
 
 =item B<-W> I<count>[:I<bytes>]
 
@@ -201,10 +199,13 @@ default 16), and the octets of the transmit ring they pass through (I<bytes>,
 the ring as the ring has room, and stays there until the peer has
 acknowledged it; a bundle larger than the ring streams through it.  A
 connection carries about one window per round trip, so size I<bytes> to the
-link's bandwidth-delay product.  I<count> is also how many streams a peer may
-have open to this node at once, so a window past the default needs B<-W> at
-both ends.  A connection holds its ring and I<count> windows of B<-M> from the
-moment it is set up: 1.25 MiB of ION working memory by default.
+link's bandwidth-delay product.  The window holds inbound too: I<count> is
+how many streams a peer may have open to this node at once, and I<bytes> the
+size of the connection's reception pool, which is the QUIC flow-control
+credit the peer gets, the connection's and each stream's alike, so that one
+bundle may have all of it.  A window past the default needs B<-W> at both
+ends.  A connection holds its ring and its pool from the moment it is set up:
+0.54 MiB of ION working memory by default.
 
 =item B<-t> I<idlesec>
 

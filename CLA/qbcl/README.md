@@ -137,11 +137,11 @@ least the acquisition window (`-M`, 64 KiB by default):
 m heapmax 65536
 ```
 
-And every connection takes its windows and ring from ION's working memory
-(`wmSize` in the ionconfig), about 1.3 MB at the defaults, so the `-L`
-connections and the 8 refused past them must fit in it: at the default
-`-L 64`, those 72 take some 95 MB.  Lower `-L`, `-W` or the `-M` window, or
-raise `wmSize`.
+And every connection takes its reception pool and transmit ring from ION's
+working memory (`wmSize` in the ionconfig), about 0.56 MB at the defaults, so
+the `-L` connections and the 8 refused past them must fit in it: at the
+default `-L 64`, those 72 take some 40 MB.  Lower `-L` or `-W`, or raise
+`wmSize`.
 
 ## Design notes
 
@@ -282,10 +282,12 @@ ring has room and stays there until the peer has acknowledged it, since QUIC
 retransmits from it; the ring therefore bounds the octets awaiting
 acknowledgement, and a bundle larger than the ring streams through it.  ION
 is told a bundle was sent once its whole stream is acknowledged, and that it
-was not if the stream or the connection ends first.  `count` also bounds the
-streams a peer may have open to this node at once, so a window past the
-default needs `-W` at both ends.  Size `bytes` to the link's bandwidth-delay
-product: 1 Gbit/s at 50 ms is about 6 MiB.
+was not if the stream or the connection ends first.  The window holds
+inbound too: `count` bounds the streams a peer may have open to this node at
+once, and `bytes` the octets it may have sent and not yet seen handed to ION
+(see Bundle size), so a window past the default needs `-W` at both ends.  Size
+`bytes` to the link's bandwidth-delay product: 1 Gbit/s at 50 ms is about
+6 MiB.
 
 **Stalls.**  QUIC ends a connection on which nothing at all arrives for the
 idle time (`-t`, 30 s by default).  A peer can keep a connection alive and
@@ -386,8 +388,8 @@ back some 20 ms and every new session paid it; built against such an
 ngtcp2, qbcla lets it pace only once it has a sample, as 0.14 and later
 pace at the window per millisecond until then.  A bundle that opens a
 session now takes about 2.6 ms on the loopback, where it took 23 ms.
-Stream credit stays one acquisition window, the buffer that receives it
-(see Bundle size), so pacing does not raise what a peer may send ahead.
+Pacing does not raise what a peer may send ahead, which the receiver's
+reception pool bounds (see Bundle size).
 
 **Packets.**  Bundles share packets: where one bundle's octets do not fill a
 packet - a small bundle, the tail of a large one, or as much as its stream
@@ -422,22 +424,34 @@ round trip, at about 18 Mbit/s whichever is chosen.
 **Bundle size.**  No bundle is held whole.  A sender reads a bundle out of
 its ZCO into the connection's transmit ring as the peer acknowledges what the
 ring held - QUIC may retransmit any octet not yet acknowledged, from the
-ring - and each inbound stream gathers octets into a window (64 KiB by
-default) before handing them to ION's acquisition (`bpContinueAcq`).  A
-connection holds its ring and `-W count` windows, one per inbound stream it
-may have open, from the moment it is set up: by default 256 KiB and
-16 x 64 KiB, 1.25 MiB of ION working memory per connection.  The largest
-bundle accepted (the MRU) defaults to the node's reception ZCO budget; a peer
-that sends more than that on one stream is closed with `QBCL_PROTOCOL_ERROR`.
-`-M mru[:window]` sets both.
+ring - and a receiver keeps what arrives in the connection's reception pool,
+in pages of 1 KiB, until it hands it to ION's acquisition (`bpContinueAcq`),
+an acquisition window (64 KiB by default) at a time.  The pool holds
+`-W bytes`, and that is the flow-control credit a peer gets, the
+connection's and each stream's alike: one bundle may have all of it.  Each
+stream used to have one window of credit, and a stream with no more credit
+waits a round trip for it, so a bundle moved at most a window a round trip,
+whatever the link: one 4 MiB bundle over 300 ms each way at 20 Mbit/s, with
+`-W 1000:8388608` at both ends, took 46.6 s.  It takes 6.2 s now (the QUIC
+CLA: 6.6 s, tcpv4cla: 7.9 s), and a 64 KiB bundle, 81 octets of header more
+than a window, no longer waits a round trip for its last octets.  A
+connection holds its ring and its pool, with a page more at either end of
+each inbound stream it may have open, from the moment it is set up: by
+default 256 KiB and 288 KiB, 0.54 MiB of ION working memory per connection,
+where it held 1.25 MiB.  The largest bundle accepted (the MRU) defaults to
+the node's reception ZCO budget; a peer that sends more than that on one
+stream is closed with `QBCL_PROTOCOL_ERROR`.  `-M mru[:window]` sets both.
 
-**Delivery.**  The windows of inbound streams are handed to ION by a delivery
+**Delivery.**  What inbound streams hold is handed to ION by a delivery
 thread, not by the I/O thread that serves every connection: an acquisition
 that waits for ZCO reception space (`bpContinueAcq` is given an attendant, so
-it waits rather than drop the bundle) holds up its own stream only.  A
-stream's flow-control window is its window, extended only by what has been
-delivered, so a peer never has more than one window in flight per stream, and
-ION's congestion reaches it as QUIC backpressure on that stream.
+it waits rather than drop the bundle) holds up delivery, while every
+connection goes on receiving into its pool.  Credit comes back only for what
+has been delivered, so ION's congestion reaches the peer as QUIC backpressure
+once the pool is full.  A stream's octets go to ION once a window of them has
+gathered, or its FIN has come; should the peer's credit run out with no
+stream holding a window, each hands over what it holds, lest the connection
+stall.
 
 ## Layout
 

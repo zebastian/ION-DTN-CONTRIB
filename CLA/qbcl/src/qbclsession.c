@@ -80,22 +80,23 @@ static void qbclConnCcErr(ngtcp2_conn *conn, QbclCcErr *ccerr)
 
 /*
  * One inbound bundle under way, on one unidirectional stream.  Its octets
- * are gathered into buf, a window of the configured size, and handed to
- * the engine's delivery thread each time the window fills and when the
- * stream's FIN arrives; that thread hands them to the bundle agent's
- * acquisition, which may wait for reception space, while the I/O thread
- * goes on serving every connection.  The stream's flow-control window is
- * buf, and it is extended by what was delivered once the delivery thread
- * is done with buf, so the peer never sends more than buf holds.  A
- * connection has one of these for each stream a peer may have open at
- * once (-W count), windows and reception contexts included, from the
- * moment it is set up.
+ * are kept, in order, in pages of the connection's reception pool, and
+ * handed to the engine's delivery thread a batch at a time: a window (-M)
+ * of them, or what is left once the stream's FIN has arrived.  That
+ * thread copies a batch out of its pages and hands it to the bundle
+ * agent's acquisition, which may wait for reception space, while the I/O
+ * thread goes on serving every connection and keeping what arrives; the
+ * I/O thread frees a batch's pages, and returns their flow-control
+ * credit, once the delivery thread is done with it.  A stream has at
+ * most one batch out at a time.  A connection has one of these for each
+ * stream a peer may have open at once (-W count), reception contexts
+ * included, from the moment it is set up.
  */
 
-#define RX_FILLING    0 /* the I/O thread fills buf. */
-#define RX_QUEUED     1 /* buf awaits the delivery thread. */
-#define RX_DELIVERING 2 /* the delivery thread holds buf. */
-#define RX_DELIVERED  3 /* done: the I/O thread takes buf back. */
+#define RX_IDLE	      0 /* no batch out. */
+#define RX_QUEUED     1 /* a batch awaits the delivery thread. */
+#define RX_DELIVERING 2 /* the delivery thread holds it. */
+#define RX_DELIVERED  3 /* done: the I/O thread takes it back. */
 
 typedef struct QbclRxStream
 {
@@ -103,17 +104,31 @@ typedef struct QbclRxStream
 	struct QbclConn	    *conn;
 	int64_t		     id;
 	int		     inUse;
-	int		     state;   /* RX_..., under the mutex. */
-	int		     fin;     /* FIN received. */
+	int		     state; /* RX_..., under the mutex. */
+	int		     out;   /* a batch is out: the I/O thread's own. */
+	int		     fin;   /* FIN received. */
 	int		     aborted; /* stream ended without FIN. */
-	int		     jobLen;  /* octets of buf to deliver. */
+	int		     first;   /* first page held, -1 for none. */
+	int		     last;    /* last page held, -1 for none. */
+	int		     lastLen; /* octets in last; a page once sealed. */
+	size_t		     held;    /* octets held, past the batch out. */
+	int		     jobPage; /* first page of the batch. */
+	size_t		     jobLen;  /* octets of the batch. */
 	int		     jobFin;  /* and then end the bundle. */
 	int		     result;  /* of the delivery: 0 or -1. */
-	unsigned char	    *buf;
-	int		     len;     /* octets in buf. */
 	uint64_t	     total;   /* octets of the bundle so far. */
 	void		    *acq;     /* reception context. */
 } QbclRxStream;
+
+/*
+ * A connection's reception pool: pages that its streams' octets are kept
+ * in until they are delivered.  The peer may have -W bytes unreturned,
+ * the connection's flow-control credit and each stream's, on one stream
+ * or spread over many; the pool holds that much, and a part-full page at
+ * either end of each stream's octets besides (rxPoolPages), so a page is
+ * free whenever octets arrive within the credit.
+ */
+#define QBCL_RX_PAGE 1024
 
 /*
  * One outbound bundle, on a unidirectional stream of its own.  Its octets
@@ -212,8 +227,13 @@ typedef struct QbclConn
 	ngtcp2_tstamp  lastXfer; /* a bundle last in flight either way (-I). */
 	int	       idled;	 /* close with QBCL_NO_ERROR, "idle". */
 
-	QbclRxStream *rx;	 /* one per inbound stream (-W count). */
-	int	      rxSpent;	 /* streams spent and not yet granted again. */
+	QbclRxStream  *rx;	 /* one per inbound stream (-W count). */
+	int	       rxSpent;	 /* streams spent and not yet granted again. */
+	unsigned char *rxPages;	 /* the reception pool. */
+	int	      *rxNext;	 /* each page's successor, or the next free. */
+	int	       rxFree;	 /* first free page, -1 for none. */
+	size_t	       rxHeld;	 /* octets held, past the batches out. */
+	int	       rxOut;	 /* batches out. */
 
 	/*
 	 * What the session carried, logged as it ends.  Out: bundles whose
@@ -274,6 +294,7 @@ struct QbclSession
 	pthread_cond_t	deliverCond;
 	QbclRxStream   *readyHead; /* delivery queue. */
 	QbclRxStream   *readyTail;
+	unsigned char  *rxStage;   /* a batch, copied out of its pages. */
 	pthread_mutex_t mutex;
 	pthread_cond_t	cond;
 	int		running;
@@ -399,11 +420,15 @@ static QbclRxStream *rxSlot(QbclConn *qc, int64_t id, int claim)
 		if (!rxs->inUse)
 		{
 			rxs->inUse = 1;
-			rxs->state = RX_FILLING;
+			rxs->state = RX_IDLE;
+			rxs->out = 0;
 			rxs->fin = 0;
 			rxs->aborted = 0;
 			rxs->id = id;
-			rxs->len = 0;
+			rxs->first = -1;
+			rxs->last = -1;
+			rxs->lastLen = 0;
+			rxs->held = 0;
 			rxs->total = 0;
 			return rxs;
 		}
@@ -423,8 +448,125 @@ static void rxRelease(QbclConn *qc, QbclRxStream *rxs)
 	}
 
 	rxs->inUse = 0;
-	rxs->len = 0;
 	rxs->total = 0;
+}
+
+/* The pages of a connection's reception pool. */
+
+static int rxPoolPages(const QbclConfig *cfg)
+{
+	return (cfg->txWindowBytes + QBCL_RX_PAGE - 1) / QBCL_RX_PAGE +
+			2 * cfg->txWindow;
+}
+
+/* The most octets of a batch: a window, in whole pages. */
+
+static size_t rxBatchMax(const QbclConfig *cfg)
+{
+	return (size_t) (cfg->window / QBCL_RX_PAGE) * QBCL_RX_PAGE;
+}
+
+/*
+ * Keep octets that arrived in order on a stream, after those it holds.
+ * The pool has room for every octet the peer's credit allows, and ngtcp2
+ * lets no more through.  Returns 0, or -1 for no room.
+ */
+
+static int rxKeep(QbclConn *qc, QbclRxStream *rxs, const uint8_t *data, size_t len)
+{
+	size_t n;
+	int    page;
+
+	while (len > 0)
+	{
+		if (rxs->last < 0 || rxs->lastLen == QBCL_RX_PAGE)
+		{
+			page = qc->rxFree;
+			if (page < 0)
+			{
+				return -1;
+			}
+
+			qc->rxFree = qc->rxNext[page];
+			qc->rxNext[page] = -1;
+			if (rxs->last < 0)
+			{
+				rxs->first = page;
+			}
+			else
+			{
+				qc->rxNext[rxs->last] = page;
+			}
+
+			rxs->last = page;
+			rxs->lastLen = 0;
+		}
+
+		n = (size_t) (QBCL_RX_PAGE - rxs->lastLen);
+		if (n > len)
+		{
+			n = len;
+		}
+
+		memcpy(qc->rxPages + (size_t) rxs->last * QBCL_RX_PAGE +
+						rxs->lastLen,
+				data, n);
+		rxs->lastLen += (int) n;
+		rxs->held += n;
+		qc->rxHeld += n;
+		data += n;
+		len -= n;
+	}
+
+	return 0;
+}
+
+/* Give back to the pool up to n pages, the first a stream holds. */
+
+static void rxFreePages(QbclConn *qc, QbclRxStream *rxs, size_t n)
+{
+	int page;
+
+	while (n > 0 && rxs->first >= 0)
+	{
+		page = rxs->first;
+		if (page == rxs->last)
+		{
+			rxs->first = -1;
+			rxs->last = -1;
+			rxs->lastLen = 0;
+		}
+		else
+		{
+			rxs->first = qc->rxNext[page];
+		}
+
+		qc->rxNext[page] = qc->rxFree;
+		qc->rxFree = page;
+		n--;
+	}
+}
+
+/*
+ * Abandon what a stream holds and free its slot: the bundle is
+ * cancelled, its pages go back to the pool and their credit to the peer
+ * (ngtcp2 returns only that of octets it never handed over).  Not while
+ * a batch of it is out.
+ */
+
+static void rxDrop(QbclConn *qc, QbclRxStream *rxs)
+{
+	size_t held = rxs->held;
+
+	rxFreePages(qc, rxs, (size_t) -1);
+	rxs->held = 0;
+	qc->rxHeld -= held;
+	if (held > 0)
+	{
+		ngtcp2_conn_extend_max_offset(qc->conn, (uint64_t) held);
+	}
+
+	rxRelease(qc, rxs);
 }
 
 /*
@@ -457,17 +599,19 @@ static void rxGrantStream(QbclConn *qc)
 }
 
 /*
- * Hand a slot's window, and the end of its bundle if fin, to the delivery
- * thread.  Called on the I/O thread with the slot RX_FILLING.
+ * Hand the first len octets a slot holds, and the end of its bundle if
+ * fin, to the delivery thread.  Called on the I/O thread with no batch
+ * of the slot out.
  */
 
-static void rxQueue(QbclConn *qc, QbclRxStream *rxs, int fin)
+static void rxQueue(QbclConn *qc, QbclRxStream *rxs, size_t len, int fin)
 {
 	QbclSession *s = qc->owner;
 
 	pthread_mutex_lock(&s->mutex);
 	rxs->conn = qc;
-	rxs->jobLen = rxs->len;
+	rxs->jobPage = rxs->first;
+	rxs->jobLen = len;
 	rxs->jobFin = fin;
 	rxs->state = RX_QUEUED;
 	rxs->nextReady = NULL;
@@ -486,7 +630,81 @@ static void rxQueue(QbclConn *qc, QbclRxStream *rxs, int fin)
 }
 
 /*
- * Take a connection's windows off the delivery queue, so that it can be
+ * Hand the delivery thread a batch of what a stream holds: a window, or
+ * all of it where less is held, then with the FIN if that has come.  A
+ * batch that takes the last page seals it, so that what arrives next
+ * starts a page of its own: the delivery thread reads this one.
+ */
+
+static void rxBatch(QbclConn *qc, QbclRxStream *rxs)
+{
+	size_t len = rxs->held;
+
+	if (len > rxBatchMax(&qc->owner->cfg))
+	{
+		len = rxBatchMax(&qc->owner->cfg);
+	}
+
+	if (len == rxs->held)
+	{
+		rxs->lastLen = QBCL_RX_PAGE;
+	}
+
+	rxs->held -= len;
+	qc->rxHeld -= len;
+	rxs->out = 1;
+	qc->rxOut++;
+	rxQueue(qc, rxs, len, rxs->fin && rxs->held == 0);
+}
+
+/*
+ * Hand over a stream's next batch if one is due and none is out: once a
+ * window is held, or once the FIN has come.
+ */
+
+static void rxPump(QbclConn *qc, QbclRxStream *rxs)
+{
+	if (!rxs->out && !rxs->aborted &&
+			(rxs->fin || rxs->held >= rxBatchMax(&qc->owner->cfg)))
+	{
+		rxBatch(qc, rxs);
+	}
+}
+
+/*
+ * A stream's octets wait until it holds a window of them, but the peer
+ * may run out of credit first, on one stream or across several, with
+ * none of them holding a window: then nothing would be delivered, no
+ * credit come back, and the connection would stall.  So once less than a
+ * window of the connection's credit is left and no batch is out that
+ * would bring some back, every stream hands over what it holds.
+ */
+
+static void rxFlush(QbclConn *qc)
+{
+	QbclSession  *s = qc->owner;
+	QbclRxStream *rxs;
+	int	      i;
+
+	if (qc->rxOut > 0 || qc->rxHeld == 0 ||
+			qc->rxHeld + rxBatchMax(&s->cfg) <=
+					(size_t) s->cfg.txWindowBytes)
+	{
+		return;
+	}
+
+	for (i = 0; i < s->cfg.txWindow; i++)
+	{
+		rxs = &qc->rx[i];
+		if (rxs->inUse && !rxs->aborted && rxs->held > 0)
+		{
+			rxBatch(qc, rxs);
+		}
+	}
+}
+
+/*
+ * Take a connection's batches off the delivery queue, so that it can be
  * released.  Returns 1 if the delivery thread holds one of them, when
  * the connection must be kept until it is done.  Called with the mutex.
  */
@@ -502,7 +720,7 @@ static int rxRetract(QbclSession *s, QbclConn *qc)
 	{
 		if ((*pp)->conn == qc)
 		{
-			(*pp)->state = RX_FILLING;
+			(*pp)->state = RX_IDLE;
 			*pp = (*pp)->nextReady;
 			continue;
 		}
@@ -523,10 +741,10 @@ static int rxRetract(QbclSession *s, QbclConn *qc)
 }
 
 /*
- * Take back the windows the delivery thread is done with: return the
- * flow-control credit of what was delivered, release the slot of a
- * bundle that has ended, and fail the connection if a delivery failed.
- * Runs on the I/O thread.
+ * Take back the batches the delivery thread is done with: free their
+ * pages and return their flow-control credit, release the slot of a
+ * bundle that has ended, hand over the next batch of one that goes on,
+ * and fail the connection if a delivery failed.  Runs on the I/O thread.
  */
 
 static void rxTakeBack(QbclConn *qc)
@@ -539,11 +757,16 @@ static void rxTakeBack(QbclConn *qc)
 	for (i = 0; i < s->cfg.txWindow; i++)
 	{
 		rxs = &qc->rx[i];
+		if (!rxs->inUse || !rxs->out)
+		{
+			continue;
+		}
+
 		pthread_mutex_lock(&s->mutex);
-		done = (rxs->inUse && rxs->state == RX_DELIVERED);
+		done = (rxs->state == RX_DELIVERED);
 		if (done)
 		{
-			rxs->state = RX_FILLING;
+			rxs->state = RX_IDLE;
 		}
 
 		pthread_mutex_unlock(&s->mutex);
@@ -552,41 +775,75 @@ static void rxTakeBack(QbclConn *qc)
 			continue;
 		}
 
+		rxs->out = 0;
+		qc->rxOut--;
 		if (rxs->result < 0)
 		{
 			failConn(qc);
 			continue;
 		}
 
+		rxFreePages(qc, rxs,
+				(rxs->jobLen + QBCL_RX_PAGE - 1) / QBCL_RX_PAGE);
 		ngtcp2_conn_extend_max_offset(qc->conn, (uint64_t) rxs->jobLen);
-		rxs->len = 0;
-		if (rxs->jobFin || rxs->aborted)
+		if (rxs->jobFin)
 		{
-			/* The stream is spent. */
+			/* The stream is spent, its bundle delivered. */
 
-			if (rxs->jobFin)
-			{
-				qc->inBundles++;
-				qc->inOctets += (uvast) rxs->total;
-				rxs->total = 0; /* Delivered: no cancel. */
-			}
-
+			qc->inBundles++;
+			qc->inOctets += (uvast) rxs->total;
+			rxs->total = 0; /* Delivered: no cancel. */
 			rxRelease(qc, rxs);
 			rxGrantStream(qc);
 			continue;
 		}
 
-		ngtcp2_conn_extend_max_stream_offset(qc->conn, rxs->id,
-				(uint64_t) rxs->jobLen);
-		if (rxs->fin)
+		if (rxs->aborted)
 		{
-			rxQueue(qc, rxs, 1); /* FIN came while delivering. */
+			rxDrop(qc, rxs);
+			rxGrantStream(qc);
+			continue;
 		}
+
+		if (!rxs->fin)
+		{
+			ngtcp2_conn_extend_max_stream_offset(qc->conn, rxs->id,
+					(uint64_t) rxs->jobLen);
+		}
+
+		rxPump(qc, rxs);
+	}
+
+	rxFlush(qc);
+}
+
+/*
+ * Copy a batch out of its pages, which the delivery thread reads but the
+ * I/O thread does not change until the batch is taken back - except the
+ * link from its last page, which is not followed.
+ */
+
+static void rxGather(const QbclConn *qc, int page, size_t len, unsigned char *to)
+{
+	size_t n;
+
+	for (;;)
+	{
+		n = len < QBCL_RX_PAGE ? len : QBCL_RX_PAGE;
+		memcpy(to, qc->rxPages + (size_t) page * QBCL_RX_PAGE, n);
+		to += n;
+		len -= n;
+		if (len == 0)
+		{
+			return;
+		}
+
+		page = qc->rxNext[page];
 	}
 }
 
 /*
- * The delivery thread: hands each queued window to the bundle agent,
+ * The delivery thread: hands each queued batch to the bundle agent,
  * which may wait for reception space, while the I/O thread goes on.
  */
 
@@ -594,6 +851,10 @@ static void *engineDeliver(void *parm)
 {
 	QbclSession  *s = parm;
 	QbclRxStream *rxs;
+	QbclConn     *qc;
+	int	      page;
+	size_t	      len;
+	int	      fin;
 	int	      rc;
 
 	pthread_mutex_lock(&s->mutex);
@@ -617,15 +878,20 @@ static void *engineDeliver(void *parm)
 		}
 
 		rxs->state = RX_DELIVERING;
+		qc = rxs->conn;
+		page = rxs->jobPage;
+		len = rxs->jobLen;
+		fin = rxs->jobFin;
 		pthread_mutex_unlock(&s->mutex);
 
 		rc = 0;
-		if (rxs->jobLen > 0)
+		if (len > 0)
 		{
-			rc = s->rxOps.append(rxs->acq, rxs->buf, rxs->jobLen);
+			rxGather(qc, page, len, s->rxStage);
+			rc = s->rxOps.append(rxs->acq, s->rxStage, (int) len);
 		}
 
-		if (rc == 0 && rxs->jobFin)
+		if (rc == 0 && fin)
 		{
 			rc = s->rxOps.end(rxs->acq);
 		}
@@ -643,7 +909,7 @@ static void *engineDeliver(void *parm)
 }
 
 /*
- * Give a connection its reception windows and contexts, and its transmit
+ * Give a connection its reception pool and contexts, and its transmit
  * slots and ring, when it is set up, so that what it holds does not grow
  * with what is sent either way.
  */
@@ -652,8 +918,8 @@ uvast qbclConnFootprint(const QbclConfig *cfg)
 {
 	return (uvast) sizeof(QbclConn) +
 			(uvast) cfg->txWindow *
-			(sizeof(QbclTxSlot) + sizeof(QbclRxStream) +
-					(uvast) cfg->window) +
+			(sizeof(QbclTxSlot) + sizeof(QbclRxStream)) +
+			(uvast) rxPoolPages(cfg) * (QBCL_RX_PAGE + sizeof(int)) +
 			(uvast) cfg->txWindowBytes;
 }
 
@@ -661,6 +927,7 @@ static int allocRx(QbclConn *qc)
 {
 	QbclSession *s = qc->owner;
 	size_t	     size;
+	int	     pages;
 	int	     i;
 
 	size = sizeof(QbclTxSlot) * (size_t) s->cfg.txWindow;
@@ -677,16 +944,24 @@ static int allocRx(QbclConn *qc)
 
 	memset(qc->tx, 0, sizeof(QbclTxSlot) * (size_t) s->cfg.txWindow);
 	memset(qc->rx, 0, size);
+	pages = rxPoolPages(&s->cfg);
+	qc->rxPages = MTAKE((size_t) pages * QBCL_RX_PAGE);
+	qc->rxNext = MTAKE(sizeof(int) * (size_t) pages);
+	if (qc->rxPages == NULL || qc->rxNext == NULL)
+	{
+		putErrmsg("qbcla: no memory for a reception pool.",
+				itoa(s->cfg.txWindowBytes));
+		return -1;
+	}
+
+	for (i = 0; i < pages; i++)
+	{
+		qc->rxNext[i] = (i + 1 < pages) ? i + 1 : -1;
+	}
+
+	qc->rxFree = 0;
 	for (i = 0; i < s->cfg.txWindow; i++)
 	{
-		qc->rx[i].buf = MTAKE(s->cfg.window);
-		if (qc->rx[i].buf == NULL)
-		{
-			putErrmsg("qbcla: no memory for a reception window.",
-					itoa(s->cfg.window));
-			return -1;
-		}
-
 		qc->rx[i].acq = s->rxOps.open(s->rxOps.user);
 		if (qc->rx[i].acq == NULL)
 		{
@@ -715,6 +990,18 @@ static void freeRx(QbclConn *qc)
 		qc->txRing = NULL;
 	}
 
+	if (qc->rxPages != NULL)
+	{
+		MRELEASE(qc->rxPages);
+		qc->rxPages = NULL;
+	}
+
+	if (qc->rxNext != NULL)
+	{
+		MRELEASE(qc->rxNext);
+		qc->rxNext = NULL;
+	}
+
 	if (qc->rx == NULL)
 	{
 		return;
@@ -731,12 +1018,6 @@ static void freeRx(QbclConn *qc)
 		{
 			s->rxOps.close(qc->rx[i].acq);
 			qc->rx[i].acq = NULL;
-		}
-
-		if (qc->rx[i].buf != NULL)
-		{
-			MRELEASE(qc->rx[i].buf);
-			qc->rx[i].buf = NULL;
 		}
 	}
 
@@ -1008,10 +1289,11 @@ static int handshakeDoneCb(ngtcp2_conn *conn, void *user_data)
 }
 
 /*
- * A stream carries exactly one bundle: accumulate its octets and, when
- * the FIN arrives, hand the bundle to the BPA.  Delivery blocks while
- * ZCO reception space is exhausted, which stalls this (the engine's I/O)
- * thread and so lets QUIC flow control backpressure the peer.
+ * A stream carries exactly one bundle: keep its octets and hand them to
+ * the BPA a batch at a time, the last with the FIN.  Delivery waits while
+ * ZCO reception space is exhausted, on the delivery thread, and what is
+ * kept meanwhile is not returned as credit, which lets QUIC flow control
+ * backpressure the peer.
  */
 
 static int recvStreamDataCb(ngtcp2_conn *conn, uint32_t flags,
@@ -1021,7 +1303,6 @@ static int recvStreamDataCb(ngtcp2_conn *conn, uint32_t flags,
 	QbclConn     *qc = user_data;
 	QbclSession  *s = qc->owner;
 	QbclRxStream *rxs;
-	int	      queued;
 
 	(void) conn;
 	(void) offset;
@@ -1038,20 +1319,6 @@ static int recvStreamDataCb(ngtcp2_conn *conn, uint32_t flags,
 		rxs->fin = 1;
 	}
 
-	pthread_mutex_lock(&s->mutex);
-	queued = (rxs->state != RX_FILLING);
-	pthread_mutex_unlock(&s->mutex);
-	if (queued)
-	{
-		/*
-		 * The window is with the delivery thread, and the peer has
-		 * no credit for more octets: only a FIN can come, which is
-		 * acted on once the window is taken back.
-		 */
-
-		return datalen == 0 ? 0 : NGTCP2_ERR_CALLBACK_FAILURE;
-	}
-
 	if (datalen > s->cfg.mru || rxs->total > s->cfg.mru - datalen)
 	{
 		writeMemoNote("[?] qbcl: bundle exceeds the MRU",
@@ -1061,26 +1328,23 @@ static int recvStreamDataCb(ngtcp2_conn *conn, uint32_t flags,
 		return NGTCP2_ERR_CALLBACK_FAILURE;
 	}
 
-	if (datalen > (size_t) (s->cfg.window - rxs->len))
+	if (rxKeep(qc, rxs, data, datalen) < 0)
 	{
 		return NGTCP2_ERR_CALLBACK_FAILURE; /* Beyond its credit. */
 	}
 
 	rxs->total += datalen;
-	memcpy(rxs->buf + rxs->len, data, datalen);
-	rxs->len += (int) datalen;
 	if (rxs->fin && rxs->total == 0)
 	{
 		/* An empty stream: no bundle, so just free its slot. */
 
 		rxRelease(qc, rxs);
 		rxGrantStream(qc);
-	}
-	else if (rxs->fin || rxs->len == s->cfg.window)
-	{
-		rxQueue(qc, rxs, rxs->fin);
+		return 0;
 	}
 
+	rxPump(qc, rxs);
+	rxFlush(qc);
 	return 0;
 }
 
@@ -1131,7 +1395,8 @@ static int streamOpenCb(ngtcp2_conn *conn, int64_t stream_id, void *user_data)
 
 /*
  * An inbound stream that ends before its FIN was aborted: discard the
- * partial bundle and return the credit the FIN path would have returned.
+ * partial bundle and return the credit of what it held, and the stream
+ * credit the FIN path would have returned.
  * Our own stream ending means the bundle was carried (a clean close
  * implies every octet and the FIN were acknowledged) unless the peer
  * cancelled it, which fails that transfer alone.
@@ -1148,17 +1413,13 @@ static int streamCloseCb(ngtcp2_conn *conn, uint32_t flags, int64_t stream_id,
 	if (!ngtcp2_conn_is_local_stream(conn, stream_id))
 	{
 		QbclRxStream *rxs = rxSlot(qc, stream_id, 0);
-		int	      queued;
 
 		if (rxs != NULL && !rxs->fin)
 		{
-			pthread_mutex_lock(&s->mutex);
-			queued = (rxs->state != RX_FILLING);
 			rxs->aborted = 1;
-			pthread_mutex_unlock(&s->mutex);
-			if (!queued)
+			if (!rxs->out)
 			{
-				rxRelease(qc, rxs);
+				rxDrop(qc, rxs);
 				rxGrantStream(qc);
 			}
 		}
@@ -1223,8 +1484,9 @@ static void setCallbacks(ngtcp2_callbacks *cb, int isServer)
 /*
  * Bundles travel on unidirectional streams only, so no bidirectional
  * stream is ever opened.  A peer may have as many streams open at once
- * as -W count, each with one acquisition window of flow-control credit,
- * and the connection's credit is all of those windows.
+ * as -W count, and as many octets unreturned as -W bytes, the size of the
+ * connection's reception pool: on one stream or spread over many, so
+ * that one bundle may have the whole of it.
  */
 
 static void defaultTransportParams(const QbclConfig *cfg,
@@ -1233,9 +1495,8 @@ static void defaultTransportParams(const QbclConfig *cfg,
 	ngtcp2_transport_params_default(params);
 	params->initial_max_streams_uni = (uint64_t) cfg->txWindow;
 	params->initial_max_streams_bidi = 0;
-	params->initial_max_stream_data_uni = (uint64_t) cfg->window;
-	params->initial_max_data =
-			(uint64_t) cfg->window * (uint64_t) cfg->txWindow;
+	params->initial_max_stream_data_uni = (uint64_t) cfg->txWindowBytes;
+	params->initial_max_data = (uint64_t) cfg->txWindowBytes;
 	params->max_idle_timeout = (ngtcp2_tstamp) cfg->idleSec * NGTCP2_SECONDS;
 }
 
@@ -1792,6 +2053,13 @@ QbclSession *qbclEngineStart(const QbclConfig *cfg, const QbclRxOps *rx,
 	pthread_cond_init(&s->cond, NULL);
 	pthread_cond_init(&s->deliverCond, NULL);
 	s->randState = (unsigned int) (getpid() ^ (int) time(NULL));
+	s->rxStage = MTAKE(rxBatchMax(cfg));
+	if (s->rxStage == NULL)
+	{
+		putErrmsg("qbcla: no memory for the delivery buffer.",
+				itoa(cfg->window));
+		goto fail;
+	}
 
 	/*
 	 * Two credential sets: one for connections this node accepts (TLS
@@ -1886,6 +2154,11 @@ fail:
 
 	qbclTlsCredsFree(s->serverCreds);
 	qbclTlsCredsFree(s->clientCreds);
+	if (s->rxStage != NULL)
+	{
+		MRELEASE(s->rxStage);
+	}
+
 	pthread_mutex_destroy(&s->mutex);
 	pthread_cond_destroy(&s->cond);
 	pthread_cond_destroy(&s->deliverCond);
@@ -3110,6 +3383,11 @@ void qbclEngineStop(QbclSession *s)
 
 	qbclTlsCredsFree(s->serverCreds);
 	qbclTlsCredsFree(s->clientCreds);
+	if (s->rxStage != NULL)
+	{
+		MRELEASE(s->rxStage);
+	}
+
 	pthread_mutex_destroy(&s->mutex);
 	pthread_cond_destroy(&s->cond);
 	pthread_cond_destroy(&s->deliverCond);

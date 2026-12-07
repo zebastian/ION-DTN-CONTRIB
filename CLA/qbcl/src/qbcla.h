@@ -39,14 +39,14 @@ extern "C" {
 #define QBCL_DEFAULT_IDLE_SEC 30
 
 /*
- * The transmission window of one connection, -W count[:bytes]: how many
- * bundles may be in flight on it at once, each on a stream of its own,
- * and the octets of the transmit ring they pass through, which bounds the
- * octets awaiting acknowledgement.  A link carries about one window per
- * round trip.  count also bounds the streams a peer may have open to
- * this node at once, each with an acquisition window (-M) of its own, so
- * a connection holds count windows and the ring from the moment it is
- * set up.
+ * The window of one connection, -W count[:bytes]: how many bundles may be
+ * in flight on it at once, each on a stream of its own, and the octets of
+ * the transmit ring they pass through, which bounds the octets awaiting
+ * acknowledgement.  A link carries about one window per round trip.  It
+ * holds inbound too: count bounds the streams a peer may have open to
+ * this node at once, and bytes the octets of the reception pool, the
+ * flow-control credit the peer has.  A connection holds the ring and the
+ * pool from the moment it is set up.
  */
 #define QBCL_TX_WINDOW	      16
 #define QBCL_TX_WINDOW_BYTES  (256 * 1024)
@@ -146,9 +146,9 @@ typedef struct
 	int	 rcvBufSize;	/* SO_RCVBUF, bytes; 0 = OS default. */
 	int	 sndBufSize;	/* SO_SNDBUF, bytes; 0 = OS default. */
 	uint64_t mru;		/* Largest bundle accepted; 0 = ION's budget. */
-	int	 window;	/* -M window: octets held at once. */
+	int	 window;	/* -M window: octets handed to ION at once. */
 	int	 txWindow;	/* -W count: bundles in flight, each way. */
-	int	 txWindowBytes; /* -W bytes: the transmit ring. */
+	int	 txWindowBytes; /* -W bytes: ring, reception pool. */
 	int	 maxSessions;	/* -L: connections open at once. */
 	int	 sessIdleSec;  /* -I: end a session idle this long; 0: never. */
 	int	 ccAlgo;       /* -G: the congestion controller, a QBCL_CC_. */
