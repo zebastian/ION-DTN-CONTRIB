@@ -3990,6 +3990,22 @@ static void closeConn(QuicConn *qc)
 }
 
 /*
+ * Whether QUIC is closing conn already, or draining it.  ngtcp2 1.0
+ * renamed both calls.
+ */
+
+static int connClosing(ngtcp2_conn *conn)
+{
+#if NGTCP2_VERSION_NUM >= 0x010000
+	return ngtcp2_conn_in_closing_period(conn) ||
+			ngtcp2_conn_in_draining_period(conn);
+#else
+	return ngtcp2_conn_is_in_closing_period(conn) ||
+			ngtcp2_conn_is_in_draining_period(conn);
+#endif
+}
+
+/*
  * A connection that failed is closed with a CONNECTION_CLOSE before it
  * is let go of, unless QUIC has closed it already - the peer closed it,
  * it idled out, or its handshake never completed - so that the peer
@@ -4000,8 +4016,7 @@ static void closeConn(QuicConn *qc)
 static void closeFailed(QuicConn *qc)
 {
 	if (!qc->closeSent && !qc->silent && qc->handshakeDone &&
-			!ngtcp2_conn_is_in_closing_period(qc->conn) &&
-			!ngtcp2_conn_is_in_draining_period(qc->conn))
+			!connClosing(qc->conn))
 	{
 		closeConn(qc);
 	}

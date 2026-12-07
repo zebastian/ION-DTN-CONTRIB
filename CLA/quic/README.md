@@ -4,7 +4,9 @@ A Bundle Protocol v7 convergence layer adapter that carries bundles over
 QUIC, implementing the **QUICCL** protocol of
 [draft-caini-dtn-quiccl](https://datatracker.ietf.org/doc/draft-caini-dtn-quiccl/)
 (QUICCLv1). Built on [ngtcp2](https://github.com/ngtcp2/ngtcp2) with the
-**GnuTLS** crypto backend.
+**GnuTLS** crypto backend: ngtcp2 0.12, which Ubuntu 24.04 carries, or 1.x,
+the calls that 1.0 renamed being chosen by `NGTCP2_VERSION_NUM`. Both pass
+the tests: 0.12.1, and ngtcp2's main branch of 2026-12-05 (1.26.90).
 
 QUICCL sessions are **peer-symmetric**: once established, either peer may send
 bundles over the connection regardless of which peer opened it.
@@ -720,8 +722,8 @@ bundle per round trip, as an earlier run had done. Why it falls was not
 looked into. That is ngtcp2 0.12.1, whose `bbr` is BBR v2 as
 draft-cardwell-iccrg-bbr-congestion-control-01 has it. ngtcp2's 1.x
 releases (1.26 the latest looked at) implement the same draft, and its
-main branch has moved on to draft-ietf-ccwg-bbr (BBR v3): whoever ports
-`quiccla` to ngtcp2 1.x, rerun this row a dozen times and see whether
+main branch has moved on to draft-ietf-ccwg-bbr (BBR v3). `quiccla`
+builds against both: rerun this row a dozen times on them and see whether
 the fall remains. For a long, lossy link, measure both:
 
     BENCH_IMPAIRER=netem BENCH_CCS="cubic bbr" BENCH_DELAYS=300 \
