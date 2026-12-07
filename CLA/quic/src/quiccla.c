@@ -768,7 +768,7 @@ int main(int argc, char *argv[])
 		     "[-n] [-E require|prefer|none] [-B require|prefer|none] "
 		     "[-N nodeid] [-u] [-A alpn] [-t idlesec] [-I sessidlesec] "
 		     "[-L sessions] [-W count[:bytes]] [-M mru[:window]] "
-		     "[-G reno|cubic|bbr] <host[:port]>");
+		     "[-G reno|cubic|bbr] [-a packets] <host[:port]>");
 		PUTS("  -E: whether a peer's certificate must name the node "
 		     "it claims to be before bundles are routed to it "
 		     "(default require; -n implies none).");
@@ -793,8 +793,11 @@ int main(int argc, char *argv[])
 		     "carries about one window per round trip, and a "
 		     "window past the default needs -W at both ends.");
 		PUTS("  -G chooses the congestion control (default cubic); "
-		     "on a link whose losses are noise rather than "
-		     "congestion, bbr keeps far more of its rate.");
+		     "bbr keeps far more of a link with random loss, cubic "
+		     "more of a long link that fades.");
+		PUTS("  -a acknowledges after that many packets that ask for "
+		     "it (default 2, as RFC 9000 advises); more spare a "
+		     "narrow return link.");
 		return 0;
 	}
 

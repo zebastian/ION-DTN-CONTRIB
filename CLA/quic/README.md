@@ -374,7 +374,8 @@ service, `-r`/`-w` UDP socket receive/send buffer sizes in bytes
 (`SO_RCVBUF`/`SO_SNDBUF`; 0 = OS default), `-W count[:bytes]` transmission
 window (default `64:262144`), `-M mru[:window]` the largest bundle accepted
 (default ION's reception budget, `0` no limit) and the acquisition window
-(default 262144), `-G reno|cubic|bbr` congestion control (default `cubic`).
+(default 262144), `-G reno|cubic|bbr` congestion control (default `cubic`),
+`-a packets` acknowledge after that many packets that ask for it (default 2).
 
 `-W` bounds how many transfers, and how many octets of their frames, may
 await acknowledgement on one session at once. A session carries about one
@@ -407,8 +408,25 @@ spooled through a file.
 dropped v1 and kept the v2 line, under the name BBR. Loss-based CUBIC and
 Reno read every lost packet as congestion, so the random loss of a radio
 link holds them far below its rate, while BBR paces at the bandwidth it
-measures. The congestion control governs what a node sends, so a link that
-needs `bbr` both ways needs it at both ends.
+measures. A link that fades, losing everything for a while at a time as rain
+or scintillation make it, is another matter: over `misc/linkbench`'s links,
+ngtcp2 0.12's `bbr` kept less of a long link's rate than `cubic` did (GEO
+with scintillation 71% against 77%, lunar 25% against 40%; GEO with rain
+fades 70% either way), and more only of an optical downlink that fades for
+milliseconds at a time (20% against 10%); hence `cubic` stays the default.
+The congestion control governs what a node sends, so a link that needs `bbr`
+both ways needs it at both ends.
+
+A session acknowledges after every second packet that asks for it, as RFC
+9000 13.2.2 advises, or once the max_ack_delay it advertises (25 ms) has
+passed; a packet that arrives out of order is acknowledged at once. `-a
+packets` raises the count, which RFC 9000 leaves to what a receiver knows of
+the network: a link whose return direction is much narrower than its data
+direction, such as a spacecraft's uplink, then carries fewer
+acknowledgements. It governs what a node acknowledges, so the end that
+receives the bundles needs it. Over `misc/linkbench`'s links `-a 8` left the
+return direction a quarter to a third of what it carried, half on a 2 Mbit/s
+link, where max_ack_delay passes first, and no link kept less of its rate.
 
 On Linux the datapath uses UDP GSO (segmentation offload) on transmit and GRO
 on receive when the kernel supports them, coalescing many QUIC packets into a
@@ -580,6 +598,11 @@ bench/bench-quic-impaired    throughput over a delayed, lossy link, per
   the dissector plugin (see below). It runs `quiccla` with `QUICCLA_GSO=0`,
   so that every packet, `SESS_INIT`'s included, can be decrypted, and checks
   for `SESS_INIT` as well as `XFER_SEGMENT`.
+- `tests/acks-quic` — one node sending 50 bundles of 64 KiB to itself through
+  netem on the loopback of private namespaces, 10 ms each way at 20 Mbit/s,
+  one packet a datagram (`QUICCLA_GSO=0`): with `-a 8` they must take at
+  most 85% of the packets they take at the default, both ways together.
+  Under `vgcheck` the bundles are sent but the packets are not counted.
 
 ## Benchmarking
 

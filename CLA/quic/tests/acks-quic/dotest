@@ -1,0 +1,215 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 Sebastian Jennen
+#
+# Acknowledgement test for the QUIC CLA (quiccla -a).
+#
+# A single ION node sends to itself over QUIC, through netem on the
+# loopback interface: 10 ms each way at 20 Mbit/s, so that packets arrive
+# one by one, as off a radio link.  It sends the same 50 bundles of 64 KiB
+# twice, at the default and with -a 8, and netem counts the packets both
+# ways.  At the default a receiver acknowledges every second packet that
+# asks for it (RFC 9000 13.2.2), so the acknowledgements come to about one
+# for two packets of data; with -a 8 to about one for eight, and the same
+# bundles must take at most 85% of the packets they took at the default.
+# Every packet goes in a datagram of its own (QUICCLA_GSO=0), as netem would
+# otherwise count a GSO train as one.
+#
+# The test runs itself in private user, PID, network, IPC and mount
+# namespaces when the kernel allows, so that netem needs no privilege and
+# delays nothing but its own loopback.  Where it cannot, or tc cannot
+# install netem, it skips.
+#
+# Under misc/valgrind/vgcheck the tools slow everything many times over,
+# and the test runs without the capabilities netem needs: 10 bundles are
+# still sent each way, unimpaired, for coverage, but the packets are not
+# counted.
+#
+# Requires openssl, tc and the standard bp test tools.
+
+# Tear ION down on every exit path, a skip or a failure included.
+trap 'killm f >/dev/null 2>&1' EXIT
+
+QUIC_PORT="${QUIC_PORT:-4668}"
+QUICDUCT="127.0.0.1:${QUIC_PORT}"
+CONFIGDIR="./config"
+BUNDLES=50
+SIZE=65536
+WAIT=60
+QUICCLA_GSO=0
+export QUICCLA_GSO
+
+# Into private namespaces first, unless this already is the inner run or
+# vgcheck has put the test in namespaces of its own.
+if [ -z "${ACKS_INNER:-}" ] && [ -z "${VGCHECK_LOGDIR:-}" ] \
+        && command -v unshare >/dev/null 2>&1 \
+        && unshare --user --map-current-user --net --ipc true \
+            >/dev/null 2>&1; then
+    export ACKS_INNER=1
+    # The inner shell expands $0 and $@ itself.
+    # shellcheck disable=SC2016
+    exec unshare --user --map-current-user --keep-caps --pid --fork \
+        --mount-proc --net --ipc --mount --propagation private -- \
+        sh -c 'mount -t tmpfs tmpfs /dev/shm && ip link set lo up &&
+            exec "$0" "$@"' "$PWD/dotest" "$@"
+fi
+
+echo "########################################"
+echo
+pwd | sed "s/\/.*\///" | xargs echo "NAME: "
+echo
+echo "PURPOSE: Testing that the QUIC CLA acknowledges fewer packets"
+echo "         with -a."
+echo
+echo "########################################"
+
+FAIL=0
+fail() { echo "FAILURE: $1"; FAIL=1; }
+
+for t in quiccla openssl tc bpdriver bpcounter; do
+    if ! command -v "$t" >/dev/null 2>&1; then
+        echo "SKIP: '$t' not found."
+        exit 2
+    fi
+done
+
+APPLY=1
+if [ -n "${VGCHECK_LOGDIR:-}" ]; then
+    APPLY=0
+    BUNDLES=10
+    WAIT=180
+    echo "Under vgcheck: sending only, packets not counted."
+fi
+
+# The induct's command is an SDR string of at most 255 characters, which a
+# deep checkout's absolute paths would overrun; quiccla runs here, so the
+# plain names do.
+CERT="server.pem"
+KEY="server.key"
+
+NETEM=1
+if ! tc qdisc add dev lo root netem delay 10ms rate 20mbit >/dev/null 2>&1
+then
+    if [ "$APPLY" -eq 1 ]; then
+        echo "SKIP: cannot install netem on lo (no namespace, no privilege)."
+        exit 2
+    fi
+    NETEM=0
+    echo "No netem: the link is not impaired."
+fi
+
+# lo_packets: the packets netem has sent on the loopback so far.
+lo_packets()
+{
+    tc -s qdisc show dev lo |
+        sed -n 's/.*Sent [0-9]* bytes \([0-9]*\) pkt.*/\1/p' | head -n 1
+}
+
+# count_run <bundles> <size> <limit_s>: send <bundles> bundles of <size>
+# octets to ipn:1.2 and wait up to <limit_s> seconds for all of them;
+# prints "ok" if they all arrived, nothing if they did not.
+count_run()
+{
+    rm -f counter.out
+    bpcounter ipn:1.2 "$1" > counter.out 2>&1 &
+    _cr_cp=$!
+    sleep 1
+    bpdriver "$1" ipn:1.1 ipn:1.2 "-$2" >/dev/null 2>&1
+    _cr_i=0
+    while kill -0 "$_cr_cp" 2>/dev/null; do
+        _cr_i=$((_cr_i + 1))
+        [ "$_cr_i" -ge $(($3 * 10)) ] && break
+        sleep 0.1
+    done
+    kill -INT "$_cr_cp" 2>/dev/null
+    wait "$_cr_cp" 2>/dev/null
+    if grep -q "bundles received: $1" counter.out; then
+        echo "ok"
+    fi
+}
+
+# phase <quiccla options>: start ION with them, send the bundles, stop ION;
+# sets PACKETS to what netem counted while the bundles went, or empty if
+# they did not all arrive.
+phase()
+{
+    PACKETS=""
+    echo "Killing old ION..."
+    ./cleanup
+    sleep 1
+
+    # cleanup takes the certificate away with the rest.
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
+        -keyout "$KEY" -out "$CERT" -days 1 -nodes -subj "/CN=localhost" \
+        -addext "subjectAltName=otherName:1.3.6.1.5.5.7.8.11;IA5:ipn:1.0" \
+        >/dev/null 2>&1
+    if [ ! -f "$CERT" ] || [ ! -f "$KEY" ]; then
+        echo "SKIP: could not generate a certificate."
+        exit 2
+    fi
+
+    sed -e "s|QUICDUCT|${QUICDUCT}|g" -e "s|CERT|${CERT}|g" \
+        -e "s|KEY|${KEY}|g" -e "s|QUICOPTS|$1|g" \
+        "${CONFIGDIR}/acks.bprc" > "${CONFIGDIR}/acks_runtime.bprc"
+    sed -e "s|QUICDUCT|${QUICDUCT}|g" \
+        "${CONFIGDIR}/acks.ipnrc" > "${CONFIGDIR}/acks_runtime.ipnrc"
+
+    echo "Starting ION (quiccla -n $1)..."
+    ionadmin "${CONFIGDIR}/acks.ionrc" >/dev/null
+    sleep 1
+    bpadmin "${CONFIGDIR}/acks_runtime.bprc" >/dev/null
+
+    _ph_i=0
+    until grep -q "quiccla is running" ion.log 2>/dev/null; do
+        _ph_i=$((_ph_i + 1))
+        if [ "$_ph_i" -ge 50 ]; then
+            echo "ERROR: QUIC CLA daemon did not start."
+            tail -20 ion.log 2>/dev/null
+            return 1
+        fi
+        sleep 0.2
+    done
+
+    # Set the session up first, so that the handshake is not counted.
+    count_run 5 100 20 >/dev/null
+
+    echo "Sending $BUNDLES bundles of $SIZE octets through 20 Mbit/s..."
+    _ph_before=$(lo_packets)
+    _ph_ok=$(count_run "$BUNDLES" "$SIZE" "$WAIT")
+    _ph_after=$(lo_packets)
+    if [ -z "$_ph_ok" ]; then
+        grep "quic" ion.log | tail -5 | sed 's/^/      | /'
+        grep -h "bundles received" counter.out | sed 's/^/      | /'
+        return 0
+    fi
+
+    if [ "$NETEM" -eq 1 ]; then
+        PACKETS=$((_ph_after - _ph_before))
+    else
+        PACKETS=0
+    fi
+    return 0
+}
+
+phase "" || exit 1
+at2="$PACKETS"
+phase "-a 8" || exit 1
+at8="$PACKETS"
+
+if [ -z "$at2" ]; then
+    fail "$BUNDLES bundles did not arrive within $WAIT s at the default."
+elif [ -z "$at8" ]; then
+    fail "$BUNDLES bundles did not arrive within $WAIT s with -a 8."
+elif [ "$NETEM" -eq 0 ] || [ "$APPLY" -eq 0 ]; then
+    echo "  PASS: $BUNDLES bundles arrived each way (packets not counted)."
+elif [ $((at8 * 100)) -le $((at2 * 85)) ]; then
+    echo "  PASS: $BUNDLES bundles in $at2 packets at the default, $at8" \
+        "with -a 8."
+else
+    fail "$BUNDLES bundles in $at2 packets at the default, $at8 with -a 8: not 85% or fewer."
+fi
+
+echo "Cleaning up..."
+./cleanup
+
+exit $FAIL

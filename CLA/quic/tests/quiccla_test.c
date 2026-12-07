@@ -430,6 +430,52 @@ static void test_poll_timeout(void)
 	assert(quicPollTimeoutMs(UINT64_MAX, 1, 1000) == 1000);
 }
 
+/*
+ * -a: acknowledge after that many packets that ask for it, 2 (RFC 9000
+ * 13.2.2's advice, and ngtcp2's) unless given; from 1 to 1000.
+ */
+static void test_ack_threshold(void)
+{
+	QuicClaConfig cfg;
+
+	{
+		const char *args[] = { NULL };
+
+		assert(parseArgs(args, &cfg) == 0);
+		assert(cfg.ackThresh == 2);
+	}
+	{
+		const char *args[] = { "-a", "8", NULL };
+
+		assert(parseArgs(args, &cfg) == 0);
+		assert(cfg.ackThresh == 8);
+	}
+	{
+		const char *args[] = { "-a", "1", NULL };
+
+		assert(parseArgs(args, &cfg) == 0);
+		assert(cfg.ackThresh == 1);
+	}
+
+	errmsgs = 0;
+	{
+		const char *args[] = { "-a", "0", NULL };
+
+		assert(parseArgs(args, &cfg) < 0);
+	}
+	{
+		const char *args[] = { "-a", "1001", NULL };
+
+		assert(parseArgs(args, &cfg) < 0);
+	}
+	{
+		const char *args[] = { "-a", "two", NULL };
+
+		assert(parseArgs(args, &cfg) < 0);
+	}
+	assert(errmsgs == 3);
+}
+
 int main(void)
 {
 	test_policy_names();
@@ -439,6 +485,7 @@ int main(void)
 	test_plan_node_id();
 	test_own_node_id();
 	test_poll_timeout();
+	test_ack_threshold();
 	printf("quiccla_test: all tests passed\n");
 	return 0;
 }

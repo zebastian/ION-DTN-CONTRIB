@@ -9,7 +9,7 @@ B<quiccla> B<-c> I<cert> B<-k> I<key> [B<-C> I<cafile>] [B<-R> I<crlfile>]
 [B<-B> B<require>|B<prefer>|B<none>] [B<-u>]
 [B<-A> I<alpn>] [B<-r> I<bytes>] [B<-w> I<bytes>] [B<-t> I<idlesec>]
 [B<-W> I<count>[:I<bytes>]] [B<-M> I<mru>[:I<window>]]
-[B<-G> B<reno>|B<cubic>|B<bbr>]
+[B<-G> B<reno>|B<cubic>|B<bbr>] [B<-a> I<packets>]
 I<host>[:I<port>]
 
 =head1 DESCRIPTION
@@ -227,11 +227,26 @@ could take more ION working memory than B<wmSize>.
 
 =item B<-G> B<reno>|B<cubic>|B<bbr>
 
-Congestion control for every session (default B<cubic>).  On a link whose
-losses are noise rather than congestion, such as a radio link, B<bbr> keeps
-far more of the link's rate than loss-based B<cubic> or B<reno>.  It governs
-what this node sends, so a link that needs it both ways needs it at both
-ends.
+Congestion control for every session (default B<cubic>).  Loss-based
+B<cubic> and B<reno> read every lost packet as congestion, so the random loss
+of a radio link holds them far below its rate, where B<bbr> keeps most of it.
+A link that fades, losing everything for a while at a time as rain or
+scintillation make it, is another matter: over F<misc/linkbench>'s links
+ngtcp2 0.12's B<bbr> kept less of a long link's rate than B<cubic> did, 25%
+against 40% at lunar distance, and more only of an optical downlink that
+fades for milliseconds at a time, 20% against 10%.  It governs what this node
+sends, so a link that needs it both ways needs it at both ends.
+
+=item B<-a> I<packets>
+
+Acknowledge after this many packets that ask for it (default 2, as RFC 9000
+13.2.2 advises), or once the max_ack_delay this node advertises (25 ms) has
+passed, whichever comes first; a packet that arrives out of order is
+acknowledged at once, whatever the count.  On a link whose return direction
+is much narrower than its data direction, such as a spacecraft's uplink,
+B<-a> 8 takes up to three quarters of the acknowledgements off it.  It
+governs what this node acknowledges, so the end that receives the bundles
+needs it.
 
 =back
 

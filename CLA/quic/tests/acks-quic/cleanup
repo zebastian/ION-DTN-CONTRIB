@@ -1,0 +1,10 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 Sebastian Jennen
+pkill -9 -f "bpcounter" 2>/dev/null
+ionstop >/dev/null 2>&1
+pkill -9 -f "quiccla -c" 2>/dev/null
+killm f >/dev/null 2>&1
+rm -f ion.log counter.out server.pem server.key bpdriverAduFile
+rm -f config/acks_runtime.bprc config/acks_runtime.ipnrc
+exit 0

@@ -31,6 +31,13 @@ extern "C" {
 #define QUIC_DEFAULT_IDLE_SEC 30
 
 /*
+ * -a: a session acknowledges after this many packets that ask for it, or
+ * once the max_ack_delay it advertises has passed.  2 is what RFC 9000
+ * 13.2.2 advises, and ngtcp2's default.
+ */
+#define QUIC_ACK_THRESH	      2
+
+/*
  * -L: past this many sessions a new one is refused with SESS_TERM
  * "Busy"; past QUIC_BUSY_SLACK more, its handshake is not even begun.
  * Sessions being negotiated, the phase an unauthenticated peer drives,
@@ -154,6 +161,9 @@ typedef struct
 
 	/* -G: the congestion controller, a QUIC_CC_ value. */
 	int ccAlgo;
+
+	/* -a: acknowledge after this many packets that ask for it. */
+	int ackThresh;
 
 	/* -I: end a session that carried no transfer this long; 0: never. */
 	int sessIdleSec;
@@ -508,6 +518,8 @@ static inline int parseQuicPolicy(const char *arg, int *policy)
  *   -M <mru>[:<window>]  largest bundle accepted (0: no limit; default
  *                  ION's reception budget), and the octets of one
  *                  acquired at a time (default 262144)
+ *   -a <packets>   acknowledge after this many packets that ask for it
+ *                  (default 2)
  *
  * Scans the options in argv[1..argc-2]; ION appends the duct name as
  * the final argument (the host), which the caller consumes.
@@ -525,6 +537,7 @@ static inline int parseQuicArgs(int argc, char *argv[], QuicClaConfig *cfg)
 	cfg->txWindow = QUIC_TX_WINDOW;
 	cfg->txWindowBytes = QUIC_TX_WINDOW_BYTES;
 	cfg->ccAlgo = QUIC_CC_CUBIC;
+	cfg->ackThresh = QUIC_ACK_THRESH;
 	cfg->ekuPolicy = QUIC_POL_PREFER;
 	cfg->acqWindow = QUIC_ACQ_WINDOW;
 	istrcpy(cfg->alpn, QUIC_ALPN, QUIC_MAX_ALPN_LEN);
@@ -638,6 +651,15 @@ static inline int parseQuicArgs(int argc, char *argv[], QuicClaConfig *cfg)
 			{
 				putErrmsg("quiccla: bad -M mru[:window].",
 						argv[i]);
+				return -1;
+			}
+		}
+		else if (strcmp(argv[i], "-a") == 0 && i + 1 < argc)
+		{
+			if (contribParseInt(argv[++i], 1, 1000,
+					    &cfg->ackThresh) < 0)
+			{
+				putErrmsg("quiccla: bad -a packets.", argv[i]);
 				return -1;
 			}
 		}

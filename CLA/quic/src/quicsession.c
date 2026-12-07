@@ -3666,6 +3666,7 @@ static int quicEngineConnect(QuicSession *s, const char *nodeId,
 	ngtcp2_settings_default(&settings);
 	settings.initial_ts = quicNow();
 	settings.cc_algo = ccAlgo(&s->cfg);
+	settings.ack_thresh = (size_t) s->cfg.ackThresh;
 	defaultTransportParams(&s->cfg, &params);
 	setCallbacks(&callbacks, 0);
 	ngtcp2_path_storage_init(&ps, (struct sockaddr *) &qc->local,
@@ -5180,6 +5181,7 @@ static QuicConn *acceptConn(QuicSession *s, const uint8_t *pkt, size_t pktlen,
 	ngtcp2_settings_default(&settings);
 	settings.initial_ts = quicNow();
 	settings.cc_algo = ccAlgo(&s->cfg);
+	settings.ack_thresh = (size_t) s->cfg.ackThresh;
 	defaultTransportParams(&s->cfg, &params);
 	params.original_dcid = hd.dcid;
 #if NGTCP2_VERSION_NUM >= 0x010000
