@@ -53,8 +53,13 @@
 # Tunables (env overridable):
 #   BENCH_DELAYS      one-way delays to sweep, ms   (default "0 5 25 100")
 #   BENCH_JITTER      extra uniform jitter, ms      (default 0)
-#   BENCH_LOSS        packets dropped, percent      (default 0; netem
-#                     takes fractions such as 0.1, linkimpair whole ones)
+#   BENCH_LOSS        packets dropped, percent      (default 0, e.g. 0.1;
+#                     with BENCH_FADE, the good state's loss)
+#   BENCH_FADE        linkimpair -g fades           (default none, e.g.
+#                     400:60; as UP/DOWN, e.g. 0/400:60, up being the
+#                     data towards the CL port, each direction fades
+#                     on its own)
+#   BENCH_SEED        linkimpair -s seed            (default 1)
 #   BENCH_RATE        link rate, netem only         (default none, e.g. 20mbit)
 #   BENCH_LIMIT       netem queue, packets          (default netem's 1000)
 #   BENCH_MSS         clamp TCP MSS, bytes          (default 0 = off)
@@ -76,8 +81,8 @@
 #   STALL_SECS        seconds without an arrival before a delay is done (30)
 #
 # Output: a table on stdout and results-impaired.csv
-# (mode,delay_ms,jitter_ms,loss_pct,size_bytes,sent,received,seconds,mbps,
-#  bundles_per_s).
+# (mode,delay_ms,jitter_ms,loss_pct,fade,seed,mss,size_bytes,sent,received,
+#  seconds,mbps,bundles_per_s).
 #
 # The byte budget per delay is much smaller than bench-tcpv4's, because a
 # delayed link is slower by construction and the point here is the ratio
@@ -117,6 +122,8 @@ set -u
 BENCH_DELAYS="${BENCH_DELAYS:-0 5 25 100}"
 BENCH_JITTER="${BENCH_JITTER:-0}"
 BENCH_LOSS="${BENCH_LOSS:-0}"
+BENCH_FADE="${BENCH_FADE:-}"
+BENCH_SEED="${BENCH_SEED:-1}"
 BENCH_RATE="${BENCH_RATE:-}"
 BENCH_LIMIT="${BENCH_LIMIT:-}"
 BENCH_MSS="${BENCH_MSS:-0}"
@@ -202,16 +209,13 @@ esac
 # long delay its default 1000 packets drop on their own: set BENCH_LIMIT
 # above rate x delay in packets.
 if [ "$BENCH_IMPAIRER" = linkimpair ]; then
-    case "$BENCH_LOSS" in
-    *[!0-9]*)
-        echo "ERROR: linkimpair takes BENCH_LOSS in whole percent." >&2
-        exit 1
-        ;;
-    esac
     if [ -n "$BENCH_RATE" ] || [ -n "$BENCH_LIMIT" ]; then
         echo "ERROR: BENCH_RATE and BENCH_LIMIT need netem." >&2
         exit 1
     fi
+elif [ -n "$BENCH_FADE" ]; then
+    echo "ERROR: BENCH_FADE needs linkimpair." >&2
+    exit 1
 fi
 
 for tool in tcpv4cla tcpcli bpdriver bpcounter openssl ionadmin bpadmin; do
@@ -312,6 +316,7 @@ stop_impair()
 start_impair()
 {
     delay="$1"
+    impair_port="$2"
 
     if [ "$BENCH_IMPAIRER" = netem ]; then
         # netem delays every packet on the device, in the kernel, so
@@ -330,8 +335,16 @@ start_impair()
         return 0
     fi
 
-    "$LINKIMPAIR" -q "$NFQUEUE_NUM" -d "$delay" -j "$BENCH_JITTER" \
-        -l "$BENCH_LOSS" -v >>impair.log 2>&1 &
+    set -- -q "$NFQUEUE_NUM" -d "$delay" -j "$BENCH_JITTER" \
+        -l "$BENCH_LOSS" -s "$BENCH_SEED"
+    if [ -n "$BENCH_FADE" ]; then
+        set -- "$@" -g "$BENCH_FADE"
+        case "$BENCH_FADE" in
+        */*) set -- "$@" -p "$impair_port" ;;
+        esac
+    fi
+
+    "$LINKIMPAIR" "$@" -v >>impair.log 2>&1 &
     IMPAIR_PID=$!
     sleep 1
     if ! kill -0 "$IMPAIR_PID" 2>/dev/null; then
@@ -401,7 +414,7 @@ preflight()
 
     del_rules
 
-    if ! start_impair 0; then
+    if ! start_impair 0 "$TCPV4_PORT"; then
         echo >&2
         echo "SKIP: linkimpair cannot bind NFQUEUE $NFQUEUE_NUM." >&2
         print_sudoers
@@ -442,8 +455,11 @@ check_impairment()
     [ "$BENCH_IMPAIRER" = linkimpair ] || return 0
     [ "$matched" -gt 0 ] || return 0
 
-    handled="$(grep -o 'delayed [0-9]*' impair.log 2>/dev/null | tail -1 \
-        | grep -o '[0-9]*')"
+    handled="$(awk '/ dropped [0-9]/ {
+            n = 0
+            for (i = 2; i < NF; i++)
+                if ($i ~ /^(passed|delayed|dropped)$/) n += $(i + 1)
+        } END { if (n != "") print n }' impair.log 2>/dev/null)"
     [ -n "$handled" ] || return 0
 
     # Report what the impairer actually sustained.  A userspace NFQUEUE
@@ -470,6 +486,17 @@ check_impairment()
             "BENCH_IMPAIRER=netem, which impairs in the kernel" \
             "and has no such queue." >&2
     fi
+}
+
+# The fades linkimpair met during the run it has just ended.
+report_fades()
+{
+    [ -n "$BENCH_FADE" ] || return 0
+
+    awk '/^linkimpair: queue/ { n = 0 }
+        / fades in / { line[n++] = $0 }
+        END { for (i = 0; i < n; i++) print "  " line[i] }' \
+        impair.log >&2
 }
 
 # ------------------------------------------------------------- node setup
@@ -643,9 +670,10 @@ measure()
     printf '%-11s %8s %9s %8s %9s %8s %11s %11s\n' \
         "$mode" "$delay" "$count" "$rcvd" "$secs" "$mbps" "$bps" \
         "$(awk -v d="$delay" 'BEGIN{printf "%d", d*2}')"
-    printf '%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s\n' "$mode" "$delay" \
-        "$BENCH_JITTER" "$BENCH_LOSS" "$BENCH_MSS" "$MESSAGE_SIZE" \
-        "$count" "$rcvd" "$secs" "$mbps" "$bps" >> "$RESULTS"
+    printf '%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s\n' "$mode" "$delay" \
+        "$BENCH_JITTER" "$BENCH_LOSS" "${BENCH_FADE:-0}" "$BENCH_SEED" \
+        "$BENCH_MSS" "$MESSAGE_SIZE" "$count" "$rcvd" "$secs" "$mbps" \
+        "$bps" >> "$RESULTS"
 
     if [ "$rcvd" -lt "$count" ]; then
         echo "  note: $mode at ${delay}ms delivered $rcvd of $count;" \
@@ -670,6 +698,7 @@ fi
 
 echo "one-way delays [${BENCH_DELAYS}] ms; RTT is about twice that."\
     "jitter ${BENCH_JITTER} ms, loss ${BENCH_LOSS}%,"\
+    "fades ${BENCH_FADE:-none} (seed ${BENCH_SEED}),"\
     "rate ${BENCH_RATE:-unlimited}, ${mssnote}"
 
 # During the preflight only the rules need undoing; ION is not running yet,
@@ -689,8 +718,8 @@ cleanup_ion
 del_rules
 sleep 1
 rm -f ion.log impair.log server.pem server.key counter.out
-echo "mode,delay_ms,jitter_ms,loss_pct,mss,size_bytes,sent,received,\
-seconds,mbps,bundles_per_s" > "$RESULTS"
+echo "mode,delay_ms,jitter_ms,loss_pct,fade,seed,mss,size_bytes,sent,\
+received,seconds,mbps,bundles_per_s" > "$RESULTS"
 
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
     -keyout "$KEY" -out "$CERT" -days 1 -nodes -subj "/CN=localhost" \
@@ -721,8 +750,9 @@ for mode in $BENCH_MODES; do
     for delay in $BENCH_DELAYS; do
         impaired=0
         if [ "$delay" -gt 0 ] || [ "$BENCH_JITTER" -gt 0 ] \
-                || [ "$BENCH_LOSS" != 0 ] || [ -n "$BENCH_RATE" ]; then
-            start_impair "$delay" || exit 1
+                || [ "$BENCH_LOSS" != 0 ] || [ -n "$BENCH_RATE" ] \
+                || [ -n "$BENCH_FADE" ]; then
+            start_impair "$delay" "$port" || exit 1
             impaired=1
         fi
 
@@ -732,6 +762,7 @@ for mode in $BENCH_MODES; do
         stop_impair
         if [ "$impaired" -eq 1 ]; then
             check_impairment "$((after - before))"
+            report_fades
         fi
     done
 

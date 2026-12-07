@@ -922,9 +922,10 @@ nor care, and also allows a real 1500-octet MTU instead of `BENCH_MSS`:
         MESSAGE_SIZE=65536 TOTALBYTES=4000000 \
         BENCH_WINDOW=1000:16777216 ./bench-tcpv4-impaired'
 
-`BENCH_LOSS` takes fractions with netem, `BENCH_RATE` caps the link and
-`BENCH_LIMIT` sizes netem's queue, which holds the packets it is delaying
-too: keep it above rate times delay, in packets. `BENCH_CC` passes `-G`.
+`BENCH_LOSS` takes fractions, `BENCH_RATE` caps the link and `BENCH_LIMIT`
+sizes netem's queue, which holds the packets it is delaying too: keep it
+above rate times delay, in packets. `BENCH_CC` passes `-G`. With linkimpair,
+`BENCH_FADE` adds fades (its `-g`) and `BENCH_SEED` picks them.
 
 ### Latency
 
