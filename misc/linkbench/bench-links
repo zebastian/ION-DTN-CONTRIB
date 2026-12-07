@@ -1,0 +1,533 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 Sebastian Jennen
+#
+# bench-links - tcpv4cla, quiccla and qbcla over realistic space links.
+#
+# The CLAs' own benches sweep one impairment at a time.  This one sends
+# 64 KiB bundles from one ION node to another,
+#
+#	bpdriver -> node 1 -> [CLA] -> link -> [CLA] -> node 2 -> bpcounter
+#
+# over links built from published channel behaviour (README.md gives the
+# sources): each direction has its own rate, delay and loss, and the data
+# direction fades - stretches of time in which every packet is lost - as
+# rain, scintillation, turbulence or a handover would have it.  netem on the
+# loopback gives each direction its rate and a finite queue; behind it, at
+# ingress, misc/linkimpair gives the delay, the loss and the fades.  The
+# fades follow from the seed and the time since linkimpair started, so a
+# seed meets every CLA with the same fades.  Every CLA sends one packet per
+# datagram, as a radio link carries them: QUICCLA_GSO=0, QBCLA_GSO=0, and a
+# loopback that takes one TCP segment at a time (gso_max_segs 1).
+#
+# Each run - one link, CLA, congestion controller and seed - has private
+# user, PID, network, IPC and mount namespaces of its own, as root there:
+# the rules, the queue and netem need no privilege on the host and touch
+# nothing on it, ION's shared memory goes with the namespaces, and
+# BENCH_JOBS runs go at once.
+#
+# Usage: bench-links [link ...]          (default: all the links)
+#
+# Tunables (env overridable):
+#   BENCH_CLAS     convergence layers           (default "tcpv4 quic qbcl")
+#   BENCH_CCS      congestion controllers, -G   (default "cubic bbr")
+#   BENCH_SEEDS    linkimpair seeds, a run each (default "1 2 3")
+#   BENCH_JOBS     runs at once  (default: half the CPUs, at most 12)
+#   TCPV4_OPTS     more tcpv4cla options        (default "-W 1000:8388608")
+#   QUIC_OPTS      more quiccla options
+#                               (default "-W 1000:8388608 -M 0:4194304")
+#   QBCL_OPTS      more qbcla options           (default "-W 1000:8388608")
+#   BENCH_RESULTS  the CSV    (default results-links.csv beside this script)
+#   LINKIMPAIR     path of linkimpair   (default misc/linkimpair/linkimpair)
+#
+# The windows are wide enough for the lunar link's 3.3 MB in flight; the
+# CLAs' defaults would measure their windows instead of the link.
+#
+# Output: a line per run as it ends, then the median over the seeds of each
+# link, controller and CLA, and BENCH_RESULTS with a row per run:
+#   link,cla,cc,seed,bundles,received,first_s,done_s,mbps,link_mbps,
+#   fwd_pkts,fwd_drops,rev_pkts,rev_bytes,fades,fade_pct,lost_pct,nfq_drops
+# first_s is when the pilot bundle bpdriver sends ahead of the others
+# arrived, done_s when the last bundle did, both from bpdriver's start, and
+# mbps the payload delivered over done_s.  tcpv4cla sets its session up as
+# ION starts, the QUIC CLAs theirs as the first bundle goes, so their
+# first_s includes the handshake.  fwd_* and rev_* count what netem sent
+# each way while the bundles went, fades and fade_pct the fades linkimpair
+# put on the data direction, lost_pct the share of its packets lost, and
+# nfq_drops packets the kernel dropped on their way to linkimpair (none,
+# or the run did not have the link asked for).
+#
+# Requires the CLAs of BENCH_CLAS, bpdriver, bpcounter, ionadmin, bpadmin,
+# openssl, unshare, ip, tc, iptables, and linkimpair (make in
+# misc/linkimpair).
+
+set -u
+
+HERE=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+SELF="$HERE/bench-links"
+TOP=$(CDPATH='' cd -- "$HERE/../.." && pwd)
+
+# The links: name, one-way delay ms, data and return rate, loss % up (the
+# data direction) and down outside the fades, fades of the data direction
+# (mean ms between, mean ms of a fade), 64 KiB bundles, deadline s.
+LINKS='leo-s     5    2mbit   64kbit  0.01    0.1     2000:100   150  120
+leo-opt   5    100mbit 1mbit   0       0.01    45:5       1000 90
+geo-ka    270  20mbit  2mbit   0.001   0.001   40000:4000 1000 150
+geo-scint 270  5mbit   512kbit 0.01    0.01    5000:500   200  120
+lunar     1300 10mbit  256kbit 0.001   0.001   60000:3000 500  180
+isl       15   100mbit 100mbit 0.00001 0.00001 20000:1000 4000 120'
+
+SIZE=65536
+PORT1=4556
+PORT2=4557
+QUEUE=3
+
+BENCH_CLAS="${BENCH_CLAS:-tcpv4 quic qbcl}"
+BENCH_CCS="${BENCH_CCS:-cubic bbr}"
+BENCH_SEEDS="${BENCH_SEEDS:-1 2 3}"
+TCPV4_OPTS="${TCPV4_OPTS:--W 1000:8388608}"
+QUIC_OPTS="${QUIC_OPTS:--W 1000:8388608 -M 0:4194304}"
+QBCL_OPTS="${QBCL_OPTS:--W 1000:8388608}"
+BENCH_RESULTS="${BENCH_RESULTS:-$HERE/results-links.csv}"
+LINKIMPAIR="${LINKIMPAIR:-$TOP/misc/linkimpair/linkimpair}"
+export TCPV4_OPTS QUIC_OPTS QBCL_OPTS BENCH_RESULTS LINKIMPAIR
+
+# CLAs built in this tree come first, else installed ones.
+for _d in "$TOP/CLA/tcpv4" "$TOP/CLA/quic" "$TOP/CLA/qbcl"; do
+    [ -d "$_d" ] && PATH="$_d:$PATH"
+done
+export PATH
+
+# link_of <name>: the link's row, empty if there is none.
+link_of()
+{
+    printf '%s\n' "$LINKS" | awk -v n="$1" '$1 == n'
+}
+
+# bits <rate>: netem's rate in bit/s.
+bits()
+{
+    echo "$1" | awk '/mbit$/ { print $0 * 1000000; next }
+        /kbit$/ { print $0 * 1000; next } { print $0 + 0 }'
+}
+
+# queue_limit <rate> <delay ms>: the bottleneck's queue, in packets of
+# about 1200 octets: the one-way delay plus 100 ms at the link's rate, and
+# 1000 at least.
+queue_limit()
+{
+    awk -v b="$(bits "$1")" -v d="$2" 'BEGIN {
+        n = b / 8 * (d / 1000 + 0.1) / 1200
+        n = (n == int(n)) ? n : int(n) + 1
+        print (n < 1000) ? 1000 : n
+    }'
+}
+
+cla_proto()
+{
+    echo "$1"
+}
+
+cla_daemon()
+{
+    case "$1" in
+    tcpv4) echo tcpv4cla ;;
+    quic) echo quiccla ;;
+    qbcl) echo qbcla ;;
+    esac
+}
+
+cla_opts()
+{
+    case "$1" in
+    tcpv4) echo "$TCPV4_OPTS" ;;
+    quic) echo "$QUIC_OPTS" ;;
+    qbcl) echo "$QBCL_OPTS" ;;
+    esac
+}
+
+# tc_counts: octets, packets and drops netem has sent on the data
+# direction, then on the return direction.
+tc_counts()
+{
+    tc -s qdisc show dev lo | awk '
+        /^qdisc netem 10:/ { q = "f"; next }
+        /^qdisc netem 20:/ { q = "r"; next }
+        /^qdisc/ { q = ""; next }
+        q != "" && $1 == "Sent" {
+            d = $7
+            sub(/,/, "", d)
+            b[q] = $2; p[q] = $4; x[q] = d; q = ""
+        }
+        END { print b["f"] + 0, p["f"] + 0, x["f"] + 0,
+            b["r"] + 0, p["r"] + 0, x["r"] + 0 }'
+}
+
+# --- one run, inside its namespaces ---------------------------------------
+
+# run_fail <why>: report a run that could not go, with its nodes' last words.
+run_fail()
+{
+    echo "ERROR: $_r_tag: $1" >&2
+    for _rf_n in 1 2; do
+        tail -n 5 "node$_rf_n/ion.log" 2>/dev/null | sed 's/^/      | /' >&2
+    done
+    [ -n "$_r_li" ] && kill "$_r_li" 2>/dev/null
+}
+
+# run_one <dir> <link> <cla> <cc> <seed>
+run_one()
+{
+    _r_dir="$1"
+    _r_cla="$3"
+    _r_cc="$4"
+    _r_seed="$5"
+    _r_tag="$2 $3 $4 seed $5"
+    # The link's fields become $1 to $9.
+    # shellcheck disable=SC2046
+    set -- $(link_of "$2")
+    _r_daemon="$(cla_daemon "$_r_cla")"
+    _r_proto="$(cla_proto "$_r_cla")"
+    _r_li=""
+
+    cd "$_r_dir" || return 1
+    export ION_NODE_LIST_DIR="$_r_dir"
+    QUICCLA_GSO=0
+    QBCLA_GSO=0
+    export QUICCLA_GSO QBCLA_GSO
+
+    # The link: netem's rate and queue each way, sorted by port: node 2's
+    # induct is the data's destination, and the source of what returns.
+    if ! { ip link set lo up mtu 1500 &&
+        ip link set dev lo gso_max_segs 1 &&
+        sysctl -qw net.ipv4.tcp_rmem='4096 131072 33554432' &&
+        sysctl -qw net.ipv4.tcp_wmem='4096 131072 33554432' &&
+        tc qdisc add dev lo root handle 1: prio bands 3 \
+            priomap 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 &&
+        tc qdisc add dev lo parent 1:1 handle 10: netem rate "$3" \
+            limit "$(queue_limit "$3" "$2")" &&
+        tc qdisc add dev lo parent 1:2 handle 20: netem rate "$4" \
+            limit "$(queue_limit "$4" "$2")" &&
+        tc filter add dev lo parent 1: protocol ip prio 1 u32 \
+            match ip dport "$PORT2" 0xffff flowid 1:1 &&
+        tc filter add dev lo parent 1: protocol ip prio 2 u32 \
+            match ip sport "$PORT2" 0xffff flowid 1:2; }; then
+        run_fail "could not set the link up."
+        return 1
+    fi
+
+    # linkimpair binds its queue before any rule hands it packets, and
+    # before ION starts, so that the handshakes cross the link too.
+    "$LINKIMPAIR" -v -q "$QUEUE" -p "$PORT2" -d "$2/$2" -l "$5/$6" \
+        -g "$7/0" -s "$_r_seed" > linkimpair.out 2>&1 &
+    _r_li=$!
+    _r_n=0
+    until grep -q "not to port $PORT2:" linkimpair.out 2>/dev/null; do
+        _r_n=$((_r_n + 1))
+        if [ "$_r_n" -ge 100 ] || ! kill -0 "$_r_li" 2>/dev/null; then
+            cat linkimpair.out >&2
+            run_fail "linkimpair did not bind queue $QUEUE."
+            return 1
+        fi
+        sleep 0.1
+    done
+    for _r_p in udp tcp; do
+        for _r_d in --dport --sport; do
+            iptables -t mangle -A PREROUTING -i lo -p "$_r_p" "$_r_d" \
+                "$PORT2" -j NFQUEUE --queue-num "$QUEUE" ||
+                { run_fail "could not queue $_r_p to linkimpair."; return 1; }
+        done
+    done
+
+    # The nodes.  ION starts an induct's command with 11 arguments at
+    # most, fewer than the options take, so the command is a script that
+    # runs the CLA with them.  The CLAs run in their nodes' directories,
+    # which hold the certificate.
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
+        -keyout server.key -out server.pem -days 1 -nodes \
+        -subj "/CN=localhost" >/dev/null 2>&1 ||
+        { run_fail "could not generate a certificate."; return 1; }
+    mkdir -p bin
+    printf '#!/bin/sh\nexec %s -c server.pem -k server.key -n %s -G %s "$@"\n' \
+        "$_r_daemon" "$(cla_opts "$_r_cla")" "$_r_cc" > bin/linkbench-cla
+    chmod +x bin/linkbench-cla
+    PATH="$_r_dir/bin:$PATH"
+    _r_cmd=linkbench-cla
+    for _r_node in 1 2; do
+        _r_peer=$((3 - _r_node))
+        _r_pn=$PORT1
+        _r_pp=$PORT2
+        if [ "$_r_node" -eq 2 ]; then
+            _r_pn=$PORT2
+            _r_pp=$PORT1
+        fi
+        mkdir -p "node$_r_node"
+        cp server.pem server.key "node$_r_node/"
+        for _r_f in node.ionconfig node.ionrc node.bprc node.ipnrc; do
+            sed -e "s|NODE|$_r_node|g" -e "s|PEER|$_r_peer|g" \
+                -e "s|PROTO|$_r_proto|g" -e "s|PORTN|$_r_pn|g" \
+                -e "s|PORTP|$_r_pp|g" -e "s|CLICMD|$_r_cmd|g" \
+                "$HERE/config/$_r_f" > "node$_r_node/$_r_f"
+        done
+        (
+            cd "node$_r_node" || exit 1
+            ionadmin node.ionrc >/dev/null 2>&1 &&
+                ionadmin "$HERE/config/global.ionrc" >/dev/null 2>&1 &&
+                bpadmin node.bprc >/dev/null 2>&1
+        ) || { run_fail "node $_r_node did not start."; return 1; }
+    done
+    _r_n=0
+    while [ "$(pgrep -x "$_r_daemon" | wc -l)" -lt 2 ]; do
+        _r_n=$((_r_n + 1))
+        if [ "$_r_n" -ge 150 ]; then
+            run_fail "$_r_daemon did not start on both nodes."
+            return 1
+        fi
+        sleep 0.1
+    done
+    sleep 2
+
+    # The bundles: bpcounter on node 2 notes when it has them all, or
+    # is stopped at the deadline.
+    _r_tc0="$(tc_counts)"
+    (
+        cd node2 || exit 1
+        bpcounter ipn:2.1 "$8" > ../counter.out 2>&1
+        date +%s.%N > ../counter.end
+    ) &
+    sleep 1
+    _r_t0="$(date +%s.%N)"
+    (cd node1 && exec bpdriver "$8" ipn:1.1 ipn:2.1 "-$SIZE") \
+        > driver.out 2>&1 &
+    _r_dp=$!
+    _r_end=$(($(date +%s) + $9))
+    while [ ! -s counter.end ] && [ "$(date +%s)" -lt "$_r_end" ]; do
+        sleep 0.2
+    done
+    if [ ! -s counter.end ]; then
+        pkill -INT -x bpcounter
+        _r_n=0
+        while [ ! -s counter.end ] && [ "$_r_n" -lt 50 ]; do
+            _r_n=$((_r_n + 1))
+            sleep 0.2
+        done
+    fi
+    _r_tc1="$(tc_counts)"
+    kill -INT "$_r_dp" 2>/dev/null
+    kill -INT "$_r_li" 2>/dev/null
+    wait "$_r_li" 2>/dev/null
+    _r_nfq=$(awk -v q="$QUEUE" '$1 == q { print $6 + $7; f = 1 }
+        END { if (!f) print 0 }' /proc/net/netfilter/nfnetlink_queue \
+        2>/dev/null)
+
+    _r_rcvd=$(sed -n 's/.*bundles received: *\([0-9][0-9]*\).*/\1/p' \
+        counter.out | tail -n 1)
+    _r_secs=$(sed -n 's/.*Time (seconds): *\([0-9.][0-9.]*\).*/\1/p' \
+        counter.out | tail -n 1)
+    _r_t1=$(cat counter.end 2>/dev/null)
+    [ -n "$_r_t1" ] || _r_t1=$(date +%s.%N)
+    _r_row=$(awk -v t0="$_r_t0" -v t1="$_r_t1" -v n="${_r_rcvd:-0}" \
+        -v s="${_r_secs:-}" -v size="$SIZE" -v b="$(bits "$3")" \
+        -v tc0="$_r_tc0" -v tc1="$_r_tc1" 'BEGIN {
+        done = t1 - t0
+        first = (s == "") ? "" : sprintf("%.2f", done - s)
+        split(tc0, a, " ")
+        split(tc1, z, " ")
+        printf "%d,%s,%.2f,%.3f,%g,%d,%d,%d,%d", n, first, done,
+            n * size * 8 / done / 1e6, b / 1e6,
+            z[2] - a[2], z[3] - a[3], z[5] - a[5], z[4] - a[4]
+    }')
+    _r_fades=$(sed -n 's/^linkimpair: up: \([0-9]*\) fades in .* \([0-9.]*\)% of the time.*/\1,\2/p' \
+        linkimpair.out | tail -n 1)
+    _r_lost=$(sed -n 's/^linkimpair: up: passed \([0-9]*\), delayed \([0-9]*\), lost \([0-9]*\).*/\1 \2 \3/p' \
+        linkimpair.out | tail -n 1 | awk '{ t = $1 + $2 + $3
+            printf "%.2f", t ? 100 * $3 / t : 0 }')
+
+    printf '%s,%s,%s,%s,%s,%s,%s,%s,%s\n' "$1" "$_r_cla" "$_r_cc" \
+        "$_r_seed" "$8" "$_r_row" "${_r_fades:-,}" "${_r_lost:-}" \
+        "${_r_nfq:-0}" >> "$BENCH_RESULTS"
+
+    echo "$_r_row" | awk -F, -v tag="$_r_tag" -v cnt="$8" '{
+        printf "%-28s %5d/%-5d first %6s s  done %7s s  %8s Mbit/s\n",
+            tag, $1, cnt, ($2 == "" ? "-" : $2), $3, $4 }'
+
+    [ "${_r_rcvd:-0}" -eq "$8" ]
+}
+
+if [ "${1:-}" = "--run" ]; then
+    if [ -z "${BENCH_INNER:-}" ]; then
+        echo "ERROR: --run is bench-links' own, for a run in namespaces." >&2
+        exit 1
+    fi
+    shift
+    # The run ends with its namespaces: the kernel kills ION's processes
+    # and frees its shared memory, without killm, whose search of /tmp
+    # would reach the host's.
+    trap 'exit 130' INT TERM
+    run_one "$@"
+    exit $?
+fi
+
+# --- the runs ---------------------------------------------------------------
+
+if [ $# -eq 0 ]; then
+    # shellcheck disable=SC2046
+    set -- $(printf '%s\n' "$LINKS" | awk '{ print $1 }')
+fi
+for _l in "$@"; do
+    if [ -z "$(link_of "$_l")" ]; then
+        echo "ERROR: no link '$_l'; the links are" \
+            "$(printf '%s\n' "$LINKS" | awk '{ printf "%s ", $1 }')." >&2
+        exit 1
+    fi
+done
+
+tools="bpdriver bpcounter ionadmin bpadmin openssl unshare ip tc iptables"
+for _c in $BENCH_CLAS; do
+    _d="$(cla_daemon "$_c")"
+    if [ -z "$_d" ]; then
+        echo "ERROR: no CLA '$_c'; they are tcpv4, quic and qbcl." >&2
+        exit 1
+    fi
+    tools="$tools $_d"
+done
+for _t in $tools; do
+    if ! command -v "$_t" >/dev/null 2>&1; then
+        echo "ERROR: '$_t' not found in PATH." >&2
+        exit 1
+    fi
+done
+if [ ! -x "$LINKIMPAIR" ]; then
+    echo "ERROR: no linkimpair at $LINKIMPAIR; run make in" \
+        "misc/linkimpair, or set LINKIMPAIR." >&2
+    exit 1
+fi
+if ! unshare --user --map-root-user --net --ipc true >/dev/null 2>&1; then
+    echo "ERROR: this script needs unprivileged user and network" \
+        "namespaces." >&2
+    exit 1
+fi
+
+JOBS="${BENCH_JOBS:-}"
+if [ -z "$JOBS" ]; then
+    JOBS=$(($(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2) / 2))
+    [ "$JOBS" -gt 12 ] && JOBS=12
+fi
+[ "$JOBS" -lt 1 ] && JOBS=1
+
+WORK=$(mktemp -d "${TMPDIR:-/tmp}/bench-links.XXXXXX") || exit 1
+trap 'echo "Interrupted; the runs are in $WORK." >&2; exit 130' INT TERM
+
+# Longest deadline first, dealt round the lanes, a lane's runs one by one.
+for _l in "$@"; do
+    for _c in $BENCH_CLAS; do
+        for _g in $BENCH_CCS; do
+            for _s in $BENCH_SEEDS; do
+                echo "$_l $_c $_g $_s $(link_of "$_l" | awk '{ print $9 }')"
+            done
+        done
+    done
+done | sort -k5,5nr > "$WORK/runs"
+_total=$(wc -l < "$WORK/runs")
+
+echo "bench-links: links [$*], CLAs [$BENCH_CLAS], controllers" \
+    "[$BENCH_CCS], seeds [$BENCH_SEEDS]: $_total runs, $JOBS at a time."
+echo "link,cla,cc,seed,bundles,received,first_s,done_s,mbps,link_mbps,\
+fwd_pkts,fwd_drops,rev_pkts,rev_bytes,fades,fade_pct,lost_pct,nfq_drops" \
+    > "$BENCH_RESULTS"
+
+_lane=0
+while [ "$_lane" -lt "$JOBS" ]; do
+    awk -v j="$JOBS" -v l="$_lane" '(NR - 1) % j == l' "$WORK/runs" \
+        > "$WORK/lane$_lane"
+    (
+        while read -r _l _c _g _s _; do
+            _dir="$WORK/$_l-$_c-$_g-$_s"
+            mkdir -p "$_dir"
+            # The inner shell expands $0 and $@ itself.
+            # shellcheck disable=SC2016
+            if BENCH_INNER=1 unshare --user --map-root-user --pid --fork \
+                    --mount-proc --net --ipc --mount --propagation private \
+                    -- sh -c 'mount -t tmpfs tmpfs /dev/shm &&
+                        exec "$0" "$@"' \
+                    "$SELF" --run "$_dir" "$_l" "$_c" "$_g" "$_s" \
+                    < /dev/null; then
+                rm -rf "$_dir"
+            else
+                echo "$_l $_c $_g $_s" >> "$WORK/failed"
+            fi
+        done < "$WORK/lane$_lane"
+    ) &
+    _lane=$((_lane + 1))
+done
+wait
+trap - INT TERM
+
+# The median over the seeds, link by link.
+_order=""
+for _l in "$@"; do
+    for _g in $BENCH_CCS; do
+        for _c in $BENCH_CLAS; do
+            _order="$_order $_l,$_c,$_g"
+        done
+    done
+done
+echo
+awk -F, -v order="$_order" -v size="$SIZE" '
+function median(s,    a, n, i, j, t) {
+    n = split(s, a, " ")
+    if (n == 0)
+        return ""
+    for (i = 2; i <= n; i++) {
+        t = a[i]
+        for (j = i - 1; j >= 1 && a[j] + 0 > t + 0; j--)
+            a[j + 1] = a[j]
+        a[j + 1] = t
+    }
+    return (n % 2) ? a[(n + 1) / 2] : (a[n / 2] + a[n / 2 + 1]) / 2
+}
+NR > 1 {
+    k = $1 "," $2 "," $3
+    runs[k]++
+    if (!(k in least) || $6 / $5 < least[k])
+        least[k] = $6 / $5
+    mbps[k] = mbps[k] " " $9
+    pct[k] = pct[k] " " 100 * $9 / $10
+    if ($7 != "")
+        first[k] = first[k] " " $7
+    if ($6 == $5)
+        done[k] = done[k] " " $8
+    if ($6 > 0)
+        back[k] = back[k] " " $14 / ($6 * size / 1e6) / 1000
+    fade[k] = fade[k] " " $16
+}
+END {
+    printf "%-10s %-6s %-6s %4s %9s %8s %6s %8s %7s %9s %6s\n", "link",
+        "cc", "cla", "runs", "delivered", "Mbit/s", "link", "first s",
+        "done s", "kB back", "fades"
+    printf "%-10s %-6s %-6s %4s %9s %8s %6s %8s %7s %9s %6s\n", "", "", "",
+        "", "(least)", "", "", "", "", "per MB", ""
+    n = split(order, keys, " ")
+    for (i = 1; i <= n; i++) {
+        k = keys[i]
+        if (!(k in runs))
+            continue
+        split(k, f, ",")
+        d = median(done[k])
+        printf "%-10s %-6s %-6s %4d %8.0f%% %8.2f %5.0f%% %8s %7s %9.1f %5.1f%%\n",
+            f[1], f[3], f[2], runs[k], 100 * least[k], median(mbps[k]),
+            median(pct[k]), first[k] == "" ? "-" : sprintf("%.1f",
+            median(first[k])), d == "" ? "-" : sprintf("%.0f", d),
+            median(back[k]), median(fade[k])
+    }
+}' "$BENCH_RESULTS"
+
+echo
+echo "Results written to $BENCH_RESULTS"
+if [ -s "$WORK/failed" ]; then
+    echo "$(wc -l < "$WORK/failed") of $_total runs did not deliver every" \
+        "bundle or failed; their nodes' logs are in $WORK:" >&2
+    sed 's/^/  /' "$WORK/failed" >&2
+    exit 1
+fi
+rm -rf "$WORK"
