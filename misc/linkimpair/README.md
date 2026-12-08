@@ -11,7 +11,8 @@ one-way delay, and drops a configurable share of them:
 
 ```
 linkimpair [-q queue] [-p port] [-d delay_ms] [-j jitter_ms] [-l loss_pct]
-           [-g good_ms:bad_ms[:bad_loss_pct]] [-s seed] [-S seconds] [-v]
+           [-g good_ms:bad_ms[:bad_loss_pct]] [-L sigma] [-s seed]
+           [-S seconds] [-v]
 ```
 
 The delay is **one-way**.  The usual rule pair queues both directions of a
@@ -34,6 +35,16 @@ the bad one.  So `-l 0.001 -g 400:60` loses 0.001% of the packets and,
 besides, everything in fades of 60 ms every 460 ms on average, 13% of the
 time.
 
+Measured fades are not exponential: there are many short ones and a few far
+longer.  `-L sigma` makes the fades' lengths lognormal, of the same mean,
+with sigma the standard deviation of their logarithm.  The scintillation
+fades [Seo et al. 2009](https://web.stanford.edu/group/scpnt/gpslab/pubs/papers/Seo_RadioScience_2009.pdf)
+measured, of median 0.29 s and 95th percentile 0.88 s, are
+`-L 0.67` with a mean of 0.36 s: sigma is ln(0.88 / 0.29) / 1.645, the mean
+0.29 exp(sigma^2 / 2).  No exponential length matches both, as its 95th
+percentile is always 4.3 times its median.  The time between fades stays
+exponential.
+
 The fades depend on the seed and the time since linkimpair started only, not
 on the traffic: every convergence layer run with the same seed meets the same
 fades at the same times, which loss drawn per packet can't give - there, a
@@ -47,7 +58,7 @@ linkimpair: link: 7861 fades in 3600.0 s, 59.4 ms long and 398.6 ms apart on ave
 
 ### Each direction its own
 
-`-d`, `-j`, `-l` and `-g` take a value for each direction as `UP/DOWN`:
+`-d`, `-j`, `-l`, `-g` and `-L` take a value for each direction as `UP/DOWN`:
 `-p port` makes packets to that port go up, and the others down.  An
 uplink that loses more than the downlink, with fades on the downlink only, is
 `-p 4556 -l 1/0.01 -g 0/400:60`.  To read the ports, `-p` has the kernel

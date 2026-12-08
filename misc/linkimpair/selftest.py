@@ -14,6 +14,8 @@ datagrams through linkimpair:
   2. -p, with -d and -l per direction: each way its own delay and loss
   3. -g: the losses come in fades as long as asked for, and take the
      share of the time that linkimpair reports faded
+  4. -L: the fades' lengths are lognormal, of the mean and spread asked
+     for (from -S, without packets)
 
 Needs unshare, ip, iptables and the kernel's NFQUEUE. Exits 0 if every
 check holds, 77 (skipped) if the namespaces or the queue can't be had.
@@ -21,6 +23,7 @@ check holds, 77 (skipped) if the namespaces or the queue can't be had.
 
 import ctypes
 import ctypes.util
+import math
 import os
 import socket
 import statistics
@@ -206,6 +209,29 @@ def fades():
     )
 
 
+def lognormal():
+    print("4: -g 200:50 -L 0.67, lognormal fades of 50 ms...")
+    out = subprocess.run(
+        [LINKIMPAIR, "-S", "3600", "-v", "-g", "200:50", "-L", "0.67", "-s", "5"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    ms = [
+        float(x.split(", ")[-1].split()[0])
+        for x in out.splitlines()
+        if " fade at " in x
+    ]
+    logs = [math.log(x) for x in ms if x > 0]
+    mean = statistics.mean(ms) if ms else 0.0
+    sigma = statistics.stdev(logs) if len(logs) > 1 else 0.0
+    check(
+        "they are 50 ms long on average, sigma 0.67 of their log",
+        abs(mean - 50) < 2.5 and abs(sigma - 0.67) < 0.03,
+        f"{len(ms)} fades, {mean:.1f} ms on average, sigma {sigma:.3f}",
+    )
+
+
 if __name__ == "__main__":
     if os.environ.get("LINKIMPAIR_SELFTEST_NS") != "1":
         sys.exit(namespaced())
@@ -218,5 +244,6 @@ if __name__ == "__main__":
     legacy()
     per_way()
     fades()
+    lognormal()
     print("FAILED: " + ", ".join(FAILED) if FAILED else "All checks passed.")
     sys.exit(1 if FAILED else 0)

@@ -17,10 +17,11 @@
  * minutes, whatever the packet rate.  -g models that: the channel
  * switches between a good state and a bad one, staying in each for an
  * exponentially distributed time, and a packet takes the loss of the
- * state the channel is in when it arrives.  The fades depend on the seed
- * and the time since linkimpair started only, not on the traffic, so
- * every convergence layer run with the same seed meets the same fades
- * at the same times.
+ * state the channel is in when it arrives.  -L makes the fades' lengths
+ * lognormal instead, as measured fades are: many short ones and a few
+ * far longer.  The fades depend on the seed and the time since
+ * linkimpair started only, not on the traffic, so every convergence
+ * layer run with the same seed meets the same fades at the same times.
  *
  * Every value may differ by direction, as VALUE/VALUE: the first applies
  * to packets towards -p's port (up), the second to the others (down).
@@ -50,7 +51,7 @@
  * Usage:
  *   linkimpair [-q queue] [-p port] [-d delay_ms] [-j jitter_ms]
  *              [-l loss_pct] [-g good_ms:bad_ms[:bad_loss_pct]]
- *              [-s seed] [-S seconds] [-v]
+ *              [-L sigma] [-s seed] [-S seconds] [-v]
  */
 
 #define _DEFAULT_SOURCE /* clock_gettime() and random() under -std */
@@ -111,6 +112,7 @@ struct fade
 	double	 goodMeanNs;
 	double	 badMeanNs;
 	double	 badLoss; /* probability */
+	double	 sigma;	  /* of the log of a fade's length; 0: exponential */
 	int	 bad;
 	int64_t	 since;	  /* ns after the start, when this state began */
 	int64_t	 next;	  /* and when it ends */
@@ -206,12 +208,31 @@ static uint64_t stream(unsigned int seed, unsigned int n)
 	return next64(&s);
 }
 
+/* A standard normal draw (Box-Muller). */
+static double normal(uint64_t *s)
+{
+	double r = sqrt(-2.0 * log(1.0 - uniform(s)));
+
+	return r * cos(2.0 * M_PI * uniform(s));
+}
+
 /* How long the channel stays in the state it has just entered, in ns. */
 static int64_t sojourn(struct fade *f)
 {
 	double mean = f->bad ? f->badMeanNs : f->goodMeanNs;
+	double ns;
 
-	return (int64_t) (-mean * log(1.0 - uniform(&f->rng)));
+	if (f->bad && f->sigma > 0.0)
+	{
+		ns = exp(log(mean) - f->sigma * f->sigma / 2.0 +
+				f->sigma * normal(&f->rng));
+	}
+	else
+	{
+		ns = -mean * log(1.0 - uniform(&f->rng));
+	}
+
+	return (int64_t) fmin(ns, 1e18);
 }
 
 /* Starts the channel in a state drawn as the long run has them. */
@@ -526,6 +547,14 @@ static int parsePct(const char *s, double *p)
 	return 1;
 }
 
+static int parseSigma(const char *s, double *sigma)
+{
+	char *end;
+
+	*sigma = strtod(s, &end);
+	return end != s && *end == '\0' && *sigma >= 0.0 && *sigma <= 10.0;
+}
+
 /* good_ms:bad_ms[:bad_loss_pct], or 0 for no fades. */
 static int parseFade(const char *s, struct fade *f)
 {
@@ -626,6 +655,11 @@ static void describe(const struct way *wp)
 				wp->fade.badMeanNs / 1e6,
 				(wp->fade.goodMeanNs + wp->fade.badMeanNs) / 1e6,
 				100.0 * wp->fade.badLoss);
+		if (wp->fade.sigma > 0.0)
+		{
+			fprintf(stderr, ", fade lengths lognormal, sigma %g",
+					wp->fade.sigma);
+		}
 	}
 }
 
@@ -635,8 +669,8 @@ static void usage(void)
 			"Usage: linkimpair [-q queue] [-p port] [-d delay_ms] "
 			"[-j jitter_ms]\n"
 			"         [-l loss_pct] "
-			"[-g good_ms:bad_ms[:bad_loss_pct]] [-s seed]\n"
-			"         [-S seconds] [-v]\n"
+			"[-g good_ms:bad_ms[:bad_loss_pct]] [-L sigma]\n"
+			"         [-s seed] [-S seconds] [-v]\n"
 			"  -q  NFQUEUE number to bind (default 1)\n"
 			"  -p  the port that makes a packet's direction: up "
 			"towards it, down\n"
@@ -650,12 +684,16 @@ static void usage(void)
 			"of bad_ms on\n"
 			"      average, bad_loss_pct (default 100) lost in "
 			"the bad one; 0 for none\n"
+			"  -L  fade lengths lognormal, of the same mean, sigma "
+			"the standard\n"
+			"      deviation of their log; 0 (default) for "
+			"exponential\n"
 			"  -s  seed for loss, fades and jitter (default 1)\n"
 			"  -S  print the fades the seed gives in that many "
 			"seconds, and exit\n"
 			"  -v  report the packet counts on exit; with -S, "
 			"list the fades\n"
-			"  -d, -j, -l and -g take a value for each "
+			"  -d, -j, -l, -g and -L take a value for each "
 			"direction as UP/DOWN.\n");
 }
 
@@ -729,6 +767,14 @@ int main(int argc, char **argv)
 			ok = splitWays(argv[++i], text) &&
 					parseFade(text[UP], &ways[UP].fade) &&
 					parseFade(text[DOWN], &ways[DOWN].fade);
+		}
+		else if (strcmp(argv[i], "-L") == 0 && i + 1 < argc)
+		{
+			ok = splitWays(argv[++i], text) &&
+					parseSigma(text[UP],
+							&ways[UP].fade.sigma) &&
+					parseSigma(text[DOWN],
+							&ways[DOWN].fade.sigma);
 		}
 		else if (strcmp(argv[i], "-s") == 0 && i + 1 < argc)
 		{
