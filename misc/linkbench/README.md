@@ -2,10 +2,11 @@
 
 `bench-links` sends 64 KiB bundles from one ION node to another over tcpv4cla,
 quiccla and qbcla, through links modelled on what space links do: each
-direction with its own rate, delay and loss, and the data direction fading -
-stretches of time in which every packet is lost - as rain, scintillation,
-turbulence or a handover would have it.  The CLAs' own benches sweep one
-impairment at a time; this one compares them where they will be used.
+direction with its own rate, delay and loss, and the link fading - stretches
+of time in which every packet is lost, or the rate drops - as rain,
+scintillation, turbulence or a handover would have it, in both directions
+where the cause takes both.  The CLAs' own benches sweep one impairment at a
+time; this one compares them where they will be used.
 
 ```sh
 make -C misc/linkimpair                 # once: the channel emulator
@@ -26,14 +27,14 @@ and CLA.
 
 ## The links
 
-| link | one-way delay | data / return rate | loss outside fades, data / return | fades of the data direction |
-|---|---|---|---|---|
-| `leo-s` | 5 ms | 2 Mbit/s / 64 kbit/s | 0.01% / 0.1% | 0.1 s, about every 2 s |
-| `leo-opt` | 5 ms | 100 Mbit/s / 1 Mbit/s | 0 / 0.01% | 5 ms, about every 45 ms (10% of the time) |
-| `geo-ka` | 270 ms | 20 Mbit/s / 2 Mbit/s | 0.001% / 0.001% | 4 s, about every 40 s |
-| `geo-scint` | 270 ms | 5 Mbit/s / 512 kbit/s | 0.01% / 0.01% | 0.5 s, about every 5 s |
-| `lunar` | 1300 ms | 10 Mbit/s / 256 kbit/s | 0.001% / 0.001% | 3 s, about every 60 s |
-| `isl` | 15 ms | 100 Mbit/s / 100 Mbit/s | 0.00001% / 0.00001% | 1 s, about every 20 s |
+| link | one-way delay | data / return rate | loss outside fades, data / return | fades | in a fade |
+|---|---|---|---|---|---|
+| `leo-s` | 5 ms | 2 Mbit/s / 64 kbit/s | 0.01% / 0.1% | 0.1 s, lognormal, about every 2 s | both directions lose all |
+| `leo-opt` | 5 ms | 100 Mbit/s / 1 Mbit/s | 0 / 0.01% | 5 ms, about every 45 ms (10% of the time) | the data direction loses all |
+| `geo-ka` | 270 ms | 20 Mbit/s / 2 Mbit/s | 0.001% / 0.001% | 4 s, about every 40 s | both directions at a quarter of their rates |
+| `geo-scint` | 270 ms | 5 Mbit/s / 512 kbit/s | 0.01% / 0.01% | 0.36 s, lognormal, about every 5 s | both directions lose all |
+| `lunar` | 1300 ms | 10 Mbit/s / 256 kbit/s | 0.001% / 0.001% | 3 s, about every 60 s | both directions lose all |
+| `isl` | 15 ms | 100 Mbit/s / 100 Mbit/s | 0.00001% / 0.00001% | 1 s, about every 20 s | both directions lose all |
 
 Rates are scaled to what a loopback carries one packet at a time; the
 behaviour the links are drawn from is:
@@ -45,59 +46,73 @@ behaviour the links are drawn from is:
   hence the uplink's ten times the downlink's loss.  A LEO pass sweeps the
   ionospheric pierce point at some 5 km/s, so scintillation decorrelates
   within 0.05 to 0.1 s, against 0.2 to 1 s for GEO geometry (inferred from
-  [ITU-R P.531-14](https://www.itu.int/dms_pubrec/itu-r/rec/p/R-REC-P.531-14-201908-S!!PDF-E.pdf)).
+  [ITU-R P.531-14](https://www.itu.int/dms_pubrec/itu-r/rec/p/R-REC-P.531-14-201908-S!!PDF-E.pdf));
+  the fades take the spread of `geo-scint`'s, at that shorter scale.
 - **`leo-opt`**, an optical downlink with no link-layer retransmission and an
   RF uplink.  Turbulence fades for 1 to 10 ms in LEO; TBIRD lost 5 to 15% of
   its 1.5 ms frames before ARQ, averaged over a pass
   ([Schieler et al., ICSOS 2023](https://ntrs.nasa.gov/api/citations/20230014010/downloads/icsos2023-tbird-schieler-paper-v2.pdf)).
-- **`geo-ka`**, a GEO relay at Ka band in rain.  Most rain fades by count last
-  seconds, while most outage time is in fades of minutes
+  The RF uplink doesn't see the turbulence.
+- **`geo-ka`**, a GEO relay at Ka band in rain, with adaptive coding and
+  modulation: rain at the ground station takes both directions down to a
+  lower rate rather than losing them.  DVB-S2 needs an Es/N0 of 10.2 dB for
+  16APSK 3/4, at 2.97 bit/symbol, and of -0.3 dB for QPSK 2/5, at 0.79
+  (ETSI EN 302 307-1, table 13), so a 10 dB fade costs three quarters of the
+  rate.  Most rain fades by count last seconds, while most outage time is in
+  fades of minutes
   ([ITU-R P.1623-1](https://www.itu.int/dms_pubrec/itu-r/rec/p/R-REC-P.1623-1-200503-I!!PDF-E.pdf));
   a run lasts under a minute, so it meets the short kind.  Outside a fade,
   FEC leaves little: 10^-5 of the packets here.
 - **`geo-scint`**, GEO at L or S band in an equatorial scintillation event:
   deep fades of median 0.29 s (95th percentile 0.88 s), a median 5.3 s apart
-  ([Seo et al. 2009](https://web.stanford.edu/group/scpnt/gpslab/pubs/papers/Seo_RadioScience_2009.pdf)).
+  ([Seo et al. 2009](https://web.stanford.edu/group/scpnt/gpslab/pubs/papers/Seo_RadioScience_2009.pdf)),
+  so lognormal with sigma 0.67 and a mean of 0.36 s.  Both directions cross
+  the same ionosphere.
 - **`lunar`**, a ground station and a lunar orbiter: a clean channel, with
   receiver reacquisition after a fade taking 1 to 20 s (Seo et al. 2009) and
   operations outages of about 1% of scheduled time (DSN telemetry
   availability 99.03% in 1981 to 1983,
   [TDA Progress Report](https://ui.adsabs.harvard.edu/abs/1984tdar.nasa..184S/abstract)).
   Operations cause far fewer drop-outs than one a minute; that many are there
-  so that a run meets one.
+  so that a run meets one.  An outage at the station takes both directions.
 - **`isl`**, an optical link between LEO satellites, near lossless while
   locked, with handovers: Starlink's minimum delay shifts about every 15 s,
   which is put down to handover ([arXiv 2408.15581](https://arxiv.org/html/2408.15581v1)).
+  A handover takes both directions.
 
 No primary source was found for the 1:10 to 1:1000 ratios of data to return
 rate that are often quoted, nor for the size of a spacecraft modem's buffer.
 The bottleneck queue each way is the link's one-way delay plus 100 ms at its
-rate, and 1000 packets at least.
+rate, and 1000 packets at least; with ACM it drains at the lower rate in a
+fade.
 
 ## How a run goes
 
 ```
-bpdriver -> node 1 -> CLA -> lo: netem (rate, queue) -> linkimpair -> CLA -> node 2 -> bpcounter
+bpdriver -> node 1 -> CLA -> lo -> linkimpair (rate, queue, delay, loss, fades) -> CLA -> node 2 -> bpcounter
 ```
 
 - **Two nodes.**  The QUIC CLAs dial from the socket of their induct, so a
   node sending to itself would put both directions on one pair of ports.
   Node 2's induct port (4557) tells the data direction (to it) from the
   return direction (from it).
-- **The link.**  netem on the loopback serialises each direction at its rate
-  behind a finite queue; at ingress, behind it, an NFQUEUE hands every packet
-  to `misc/linkimpair`, which delays it and loses it, outside the fades at
-  random and in them every one.  The fades come from the seed and the time
-  since linkimpair started, so one seed meets every CLA with the same fades,
-  give or take the second or so a node takes to start.  linkimpair starts
-  before ION, so that the handshakes cross the link too.
-- **Fades on the data direction only.**  A real fade takes both directions
-  at once, but linkimpair draws each direction's fades on their own; while
-  bundles flow the return direction carries only acknowledgements, so a fade
-  there alone would be the further from the truth.
+- **The link.**  At ingress on the loopback an NFQUEUE hands every packet
+  to `misc/linkimpair`, which sends each direction at its rate behind a
+  finite queue, delays the packets and loses them, outside the fades at
+  random and in them every one, unless the fade only lowers the rate.  The
+  fades come from the seed and the time since linkimpair started, so one
+  seed meets every CLA with the same fades, give or take the second or so a
+  node takes to start.  linkimpair starts before ION, so that the handshakes
+  cross the link too.  netem can't lower a rate in a fade: it times each
+  packet as it queues it.
+- **Fades where their cause is.**  Rain, scintillation, an outage at the
+  station and a handover take both directions at once: linkimpair's `-c to`
+  gives both one channel at the data's receiver, the ground station, where a
+  packet going to it meets a fade as it arrives, and one leaving it as it is
+  sent.  `leo-opt`'s turbulence fades its optical downlink alone.
 - **One packet per datagram,** as a radio link carries them:
   `QUICCLA_GSO=0`, `QBCLA_GSO=0`, and `gso_max_segs 1` on the loopback for
-  TCP.  netem would otherwise queue a GSO train as one packet.
+  TCP.
 - **Windows.**  Every CLA gets `-W 1000:8388608` (quiccla also
   `-M 0:4194304`), enough for the lunar link's 3.3 MB in flight; their
   defaults would measure the window instead of the link.
@@ -106,11 +121,13 @@ bpdriver -> node 1 -> CLA -> lo: netem (rate, queue) -> linkimpair -> CLA -> nod
   bpdriver's start, and Mbit/s is the payload over `done s`.  tcpv4cla sets
   its session up as ION starts, the QUIC CLAs theirs when the first bundle
   goes, so their `first s` includes the handshake.  `kB back per MB` is what
-  the return direction carried per megabyte delivered.
+  the return direction carried, in IP octets, per megabyte delivered.
 
 ## Results
 
-Integration at dd30e0a with `QBCLA_GSO`, 24 cores, 12 runs at a time;
+Integration at dd30e0a with `QBCLA_GSO`, 24 cores, 12 runs at a time,
+still with netem's rate and queue and without the lower rate in fades and
+the fades in both directions (a rerun is pending);
 Mbit/s as a share of the link's rate, the median of three seeds:
 
 | link | cubic: tcpv4 | cubic: quic | cubic: qbcl | bbr: tcpv4 | bbr: quic | bbr: qbcl |

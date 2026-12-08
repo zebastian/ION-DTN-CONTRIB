@@ -146,7 +146,7 @@ exit path.  `bench-quic-impaired` (in `CLA/quic/bench`) does the same for
 the QUIC CLA's UDP port with `impair-link` itself.  Both run as root in
 private user and network namespaces, so that they need no privilege on the
 host.  `misc/linkbench` compares tcpv4cla, quiccla and qbcla over links that
-fade, with linkimpair at ingress behind netem's rate and queue.
+fade, with linkimpair as the whole link.
 
 ## Caveats
 
