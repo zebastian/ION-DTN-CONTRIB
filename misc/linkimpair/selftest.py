@@ -16,6 +16,10 @@ datagrams through linkimpair:
      share of the time that linkimpair reports faded
   4. -L: the fades' lengths are lognormal, of the mean and spread asked
      for (from -S, without packets)
+  5. -r and -Q: packets leave at the rate, and what the queue in front
+     of it can't hold is dropped
+  6. -r rate:fade_rate: the rate drops in the fades and comes back with
+     their end, for the packets already queued as well
 
 Needs unshare, ip, iptables and the kernel's NFQUEUE. Exits 0 if every
 check holds, 77 (skipped) if the namespaces or the queue can't be had.
@@ -70,6 +74,7 @@ class Receiver(threading.Thread):
         super().__init__(daemon=True)
         self.sock = sock
         self.got = {}
+        self.at = {}
         self.sock.settimeout(0.1)
         # The kernel's time of arrival: this thread may get to a
         # datagram late, while the sender holds the interpreter.
@@ -86,12 +91,14 @@ class Receiver(threading.Thread):
             for level, kind, stamp in cmsgs:
                 if (level, kind) == (socket.SOL_SOCKET, SO_TIMESTAMPNS):
                     sec, nsec = struct.unpack("@ll", stamp[:16])
-                    self.got[seq] = sec + nsec * 1e-9 - sent
+                    self.at[seq] = sec + nsec * 1e-9
+                    self.got[seq] = self.at[seq] - sent
 
 
-def run(args, sends, wait):
-    """Runs linkimpair with args and sends (way, seq, at) datagrams, at
-    seconds from the start; what each way received, and its report."""
+def run(args, sends, wait, size=12, arrivals=False):
+    """Runs linkimpair with args and sends (way, seq, at) datagrams of size
+    octets, at seconds from the start; what each way received, the delay
+    or with arrivals the time from the start, and the report."""
     up = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     up.bind(("127.0.0.1", PEER))
     down = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -119,7 +126,8 @@ def run(args, sends, wait):
         while time.time() < t0 + at:
             pass
         sock, to = (up, PORT) if way == "up" else (down, PEER)
-        sock.sendto(struct.pack("!Id", seq, time.time()), ("127.0.0.1", to))
+        data = struct.pack("!Id", seq, time.time())
+        sock.sendto(data.ljust(size, b"\0"), ("127.0.0.1", to))
     time.sleep(wait)
     proc.terminate()
     report = proc.stderr.read()
@@ -129,6 +137,8 @@ def run(args, sends, wait):
         r.join()
     up.close()
     down.close()
+    if arrivals:
+        return {w: {k: v - t0 for k, v in r.at.items()} for w, r in rx.items()}, report
     return {w: r.got for w, r in rx.items()}, report
 
 
@@ -232,6 +242,64 @@ def lognormal():
     )
 
 
+IP_LEN = 1028  # what -r counts of a 1000-octet UDP payload
+GOOD_RATE = 8e6
+FADE_RATE = 2e6
+
+
+def spacing(at):
+    """The times between arrivals, in arrival order."""
+    t = sorted(at.values())
+    return [t[i + 1] - t[i] for i in range(len(t) - 1)]
+
+
+def rate_queue():
+    print("5: -r 8m -Q 50, a burst of 200 packets...")
+    sends = [("up", i, 0.0) for i in range(200)]
+    got, _ = run(["-r", "8m", "-Q", "50"], sends, 0.5, 1000, True)
+    n = len(got["up"])
+    ms = statistics.median(spacing(got["up"])) * 1e3 if n > 1 else 0.0
+    want = IP_LEN * 8 / GOOD_RATE * 1e3
+    check(
+        f"they leave {want:.3f} ms apart, at 8 Mbit/s",
+        abs(ms - want) < 0.03 * want,
+        f"{ms:.3f} ms (median)",
+    )
+    check(
+        "the queue takes 50, and the rest are dropped",
+        50 <= n <= 60,
+        f"{n} of 200 delivered",
+    )
+
+
+def fade_rate():
+    print("6: -r 8m:2m -g 600:300:0 -s 1, a queue never empty for 3 s...")
+    seconds = 3.0
+    args = ["-g", "600:300:0", "-s", "1"]
+    preview = subprocess.run(
+        [LINKIMPAIR, "-S", str(seconds), *args],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    faded = float(preview.split("%")[0].split()[-1]) / 100.0
+    # 10 Mbit/s offered, more than either rate.
+    gap = IP_LEN * 8 / 10e6
+    sends = [("up", i, i * gap) for i in range(int(seconds / gap))]
+    got, _ = run(["-r", "8m:2m", "-Q", "10000", *args], sends, 0.5, 1000, True)
+    n = sum(1 for t in got["up"].values() if t <= seconds)
+    bits = seconds * ((1 - faded) * GOOD_RATE + faded * FADE_RATE)
+    want = bits / (IP_LEN * 8)
+    slow = sum(x for x in spacing(got["up"]) if x > 2.5e-3)
+    check(
+        f"by {seconds:.0f} s, as many as 8 Mbit/s and, faded {100 * faded:.1f}% "
+        "of the time, 2 Mbit/s carry",
+        abs(n - want) < 0.015 * want,
+        f"{n} delivered, {want:.0f} expected; {1e3 * slow:.0f} ms at 2 Mbit/s, "
+        f"{1e3 * seconds * faded:.0f} ms faded",
+    )
+
+
 if __name__ == "__main__":
     if os.environ.get("LINKIMPAIR_SELFTEST_NS") != "1":
         sys.exit(namespaced())
@@ -245,5 +313,7 @@ if __name__ == "__main__":
     per_way()
     fades()
     lognormal()
+    rate_queue()
+    fade_rate()
     print("FAILED: " + ", ".join(FAILED) if FAILED else "All checks passed.")
     sys.exit(1 if FAILED else 0)

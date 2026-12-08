@@ -17,17 +17,22 @@
  * minutes, whatever the packet rate.  -g models that: the channel
  * switches between a good state and a bad one, staying in each for an
  * exponentially distributed time, and a packet takes the loss of the
- * state the channel is in when it arrives.  -L makes the fades' lengths
+ * state the channel is in when it is sent.  -L makes the fades' lengths
  * lognormal instead, as measured fades are: many short ones and a few
  * far longer.  The fades depend on the seed and the time since
  * linkimpair started only, not on the traffic, so every convergence
  * layer run with the same seed meets the same fades at the same times.
  *
+ * -r gives a way a rate: a packet waits in a queue of -Q packets until
+ * those before it are sent, and is sent at the rate in force when its
+ * turn comes.  In a fade that may be a lower one, as a link with adaptive
+ * coding and modulation steps down rather than going dark.
+ *
  * Every value may differ by direction, as VALUE/VALUE: the first applies
  * to packets towards -p's port (up), the second to the others (down).
- * To read the ports, -p has the kernel copy each packet's first bytes,
- * and it computes the checksums of loopback packets in software for
- * that.
+ * To read the ports and lengths, -p and -r have the kernel copy each
+ * packet's first bytes, and it computes the checksums of loopback
+ * packets in software for that.
  *
  * The delay is one-way: impairing both directions of a link (the usual
  * iptables rule pair) makes the round-trip time the sum of the two.
@@ -51,10 +56,11 @@
  * Usage:
  *   linkimpair [-q queue] [-p port] [-d delay_ms] [-j jitter_ms]
  *              [-l loss_pct] [-g good_ms:bad_ms[:bad_loss_pct]]
- *              [-L sigma] [-s seed] [-S seconds] [-v]
+ *              [-L sigma] [-r rate[:fade_rate]] [-Q packets]
+ *              [-s seed] [-S seconds] [-v]
  */
 
-#define _DEFAULT_SOURCE /* clock_gettime() and random() under -std */
+#define _GNU_SOURCE /* ppoll(), clock_gettime() and random() under -std */
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -80,6 +86,7 @@
 #define RING_SIZE      65536 /* more than the kernel's queue holds */
 #define HEADER_BYTES   64    /* an IPv4 header with options, and ports */
 #define VALUE_SIZE     64
+#define DEFAULT_LIMIT  1000  /* -Q, as netem's */
 
 enum
 {
@@ -90,14 +97,15 @@ enum
 
 static const char *wayName[WAYS] = { "up", "down" };
 
-/* One packet held until its delivery deadline. */
+/* One packet held: since when it waits to be sent, then when it is due. */
 struct held
 {
-	uint32_t	id;
-	struct timespec due;
+	uint32_t id;
+	uint32_t len; /* octets */
+	int64_t	 t;   /* ns after the start */
 };
 
-/* The packets one direction holds, oldest first. */
+/* Packets one direction holds, oldest first. */
 struct ring
 {
 	struct held  slot[RING_SIZE];
@@ -126,13 +134,20 @@ struct way
 {
 	long		   delayMs;
 	long		   jitterMs;
-	double		   loss; /* probability, in the good state */
+	double		   loss;     /* probability, in the good state */
+	double		   rate;     /* bit/s, 0 for none */
+	double		   fadeRate; /* bit/s, in the fades */
+	long		   limit;    /* packets the queue holds */
 	struct fade	   fade;
-	uint64_t	   rng;	 /* for loss */
-	struct ring	   ring;
+	uint64_t	   rng;	     /* for loss */
+	struct ring	   queue;    /* waiting to be sent */
+	struct ring	   flight;   /* sent, until due */
+	int64_t		   sentAt;   /* when the first in the queue is sent */
 	unsigned long long nPassed;
 	unsigned long long nDelayed;
 	unsigned long long nDropped;
+	unsigned long long nOverflowed;
+	unsigned long long nOctets;
 };
 
 static struct way	    ways[WAYS];
@@ -163,25 +178,13 @@ static int64_t sinceStart(const struct timespec *ts)
 			(ts->tv_nsec - start.tv_nsec);
 }
 
-static int isDue(const struct timespec *due, const struct timespec *now)
+/* Now, in ns after the start. */
+static int64_t nowNs(void)
 {
-	if (due->tv_sec != now->tv_sec)
-	{
-		return due->tv_sec < now->tv_sec;
-	}
+	struct timespec ts;
 
-	return due->tv_nsec <= now->tv_nsec;
-}
-
-static void addMillis(struct timespec *ts, long ms)
-{
-	ts->tv_sec += ms / 1000;
-	ts->tv_nsec += (ms % 1000) * 1000000L;
-	if (ts->tv_nsec >= 1000000000L)
-	{
-		ts->tv_sec += 1;
-		ts->tv_nsec -= 1000000000L;
-	}
+	nowMonotonic(&ts);
+	return sinceStart(&ts);
 }
 
 /* splitmix64: small, fast, and good enough for an impairment. */
@@ -277,6 +280,20 @@ static int64_t fadedNs(const struct fade *f, int64_t t)
 	return f->badNs + (f->bad ? t - f->since : 0);
 }
 
+/* Whether way w's channel is faded at t, ns after the start. */
+static int fadedAt(int w, int64_t t)
+{
+	struct fade *f = &ways[w].fade;
+
+	if (!f->on)
+	{
+		return 0;
+	}
+
+	fadeAt(f, wayName[w], t);
+	return f->bad;
+}
+
 /* Whether a packet going way w at t, ns after the start, is lost. */
 static int lost(int w, int64_t t)
 {
@@ -288,13 +305,9 @@ static int lost(int w, int64_t t)
 		return legacyPct > 0 && (random() % 100) < legacyPct;
 	}
 
-	if (wp->fade.on)
+	if (fadedAt(w, t))
 	{
-		fadeAt(&wp->fade, wayName[w], t);
-		if (wp->fade.bad)
-		{
-			p = wp->fade.badLoss;
-		}
+		p = wp->fade.badLoss;
 	}
 
 	if (p <= 0.0)
@@ -356,54 +369,180 @@ static int wayOf(struct nfq_data *nfa)
 	return DOWN;
 }
 
-/*
- * Milliseconds until the first held packet is due, for the poll
- * timeout; -1 (wait indefinitely) when nothing is held.
- */
-static int msUntilDue(void)
+/* The packet's length in octets, from its IP header. */
+static uint32_t packetLen(struct nfq_data *nfa)
 {
-	struct timespec now;
-	long		best = -1;
-	int		w;
+	unsigned char *pkt;
+	int	       len = nfq_get_payload(nfa, &pkt);
 
-	nowMonotonic(&now);
-	for (w = 0; w < WAYS; w++)
+	if (len >= 20 && (pkt[0] >> 4) == 4)
 	{
-		const struct ring *r = &ways[w].ring;
-		const struct held *h;
-		long		   ms;
+		return (uint32_t) ((pkt[2] << 8) | pkt[3]);
+	}
 
-		if (r->count == 0)
+	if (len >= 40 && (pkt[0] >> 4) == 6)
+	{
+		return 40 + (uint32_t) ((pkt[4] << 8) | pkt[5]);
+	}
+
+	return len > 0 ? (uint32_t) len : 0;
+}
+
+static int push(struct ring *r, uint32_t id, uint32_t len, int64_t t)
+{
+	struct held *h;
+
+	if (r->count == RING_SIZE)
+	{
+		return 0;
+	}
+
+	h = &r->slot[(r->first + r->count) % RING_SIZE];
+	h->id = id;
+	h->len = len;
+	h->t = t;
+	r->count++;
+	return 1;
+}
+
+static struct held pop(struct ring *r)
+{
+	struct held h = r->slot[r->first];
+
+	r->first = (r->first + 1) % RING_SIZE;
+	r->count--;
+	return h;
+}
+
+/*
+ * Way w starts sending the first packet of its queue at t, at the rate
+ * of the state its channel is in then; the packet is sent when its last
+ * bit is.
+ */
+static void startSending(int w, int64_t t)
+{
+	struct way *wp = &ways[w];
+	double	    bits = 8.0 * wp->queue.slot[wp->queue.first].len;
+	double	    rate;
+
+	wp->sentAt = t;
+	if (wp->rate > 0.0)
+	{
+		rate = fadedAt(w, t) ? wp->fadeRate : wp->rate;
+		wp->sentAt += (int64_t) (bits * 1e9 / rate + 0.5);
+	}
+}
+
+/* Way w has sent the first packet of its queue, at t: lost, or flying. */
+static void sent(int w, int64_t t)
+{
+	struct way *wp = &ways[w];
+	struct held h = pop(&wp->queue);
+	long	    ms;
+
+	wp->nOctets += h.len;
+	if (lost(w, t))
+	{
+		wp->nDropped++;
+		nfq_set_verdict(qh, h.id, NF_DROP, 0, NULL);
+	}
+	else
+	{
+		ms = packetDelay(wp);
+		if (ms <= 0 && wp->rate <= 0.0)
 		{
-			continue;
+			wp->nPassed++;
+		}
+		else
+		{
+			wp->nDelayed++;
 		}
 
-		h = &r->slot[r->first];
-		ms = (h->due.tv_sec - now.tv_sec) * 1000 +
-				(h->due.tv_nsec - now.tv_nsec) / 1000000L;
-		if (ms < 0)
+		if (!push(&wp->flight, h.id, h.len, t + ms * 1000000))
 		{
-			ms = 0;
-		}
+			/*
+			 * The kernel holds no more than QUEUE_MAXLEN, so
+			 * this cannot happen; pass the packet rather than
+			 * lose it, and say so.
+			 */
 
-		if (best < 0 || ms < best)
-		{
-			best = ms;
+			fprintf(stderr,
+					"linkimpair: %s ring full, packet "
+					"passed\n",
+					wayName[w]);
+			nfq_set_verdict(qh, h.id, NF_ACCEPT, 0, NULL);
 		}
 	}
 
-	return (int) best;
+	if (wp->queue.count > 0)
+	{
+		startSending(w, t);
+	}
+}
+
+/*
+ * The time of the next event, a packet sent or one released, and its
+ * way; INT64_MAX if there is none.
+ */
+static int64_t nextEvent(int *way, int *release)
+{
+	int64_t t = INT64_MAX;
+	int	w;
+
+	for (w = 0; w < WAYS; w++)
+	{
+		const struct way *wp = &ways[w];
+
+		if (wp->flight.count > 0 &&
+				wp->flight.slot[wp->flight.first].t < t)
+		{
+			t = wp->flight.slot[wp->flight.first].t;
+			*way = w;
+			*release = 1;
+		}
+
+		if (wp->queue.count > 0 && wp->sentAt < t)
+		{
+			t = wp->sentAt;
+			*way = w;
+			*release = 0;
+		}
+	}
+
+	return t;
+}
+
+/*
+ * Handles every event due by now, earliest first, so that each way's
+ * channel is asked about times in order, and packets leave on time.
+ */
+static void advance(int64_t now)
+{
+	int64_t t;
+	int	w = 0;
+	int	release = 0;
+
+	while ((t = nextEvent(&w, &release)) <= now)
+	{
+		if (release)
+		{
+			nfq_set_verdict(qh, pop(&ways[w].flight).id, NF_ACCEPT,
+					0, NULL);
+		}
+		else
+		{
+			sent(w, t);
+		}
+	}
 }
 
 static int queueCb(struct nfq_q_handle *q, struct nfgenmsg *nfmsg,
 		struct nfq_data *nfa, void *data)
 {
 	struct nfqnl_msg_packet_hdr *ph;
-	struct timespec		     now;
 	struct way		    *wp;
-	struct held		    *h;
 	uint32_t		     id;
-	long			     ms;
+	int64_t			     now;
 	int			     w;
 
 	(void) nfmsg;
@@ -418,67 +557,22 @@ static int queueCb(struct nfq_q_handle *q, struct nfgenmsg *nfmsg,
 	id = ntohl(ph->packet_id);
 	w = wayOf(nfa);
 	wp = &ways[w];
-	nowMonotonic(&now);
-	if (lost(w, sinceStart(&now)))
+	now = nowNs();
+	advance(now);
+	if (wp->queue.count >= wp->limit)
 	{
-		wp->nDropped++;
+		wp->nOverflowed++;
 		return nfq_set_verdict(q, id, NF_DROP, 0, NULL);
 	}
 
-	ms = packetDelay(wp);
-	if (ms <= 0)
+	push(&wp->queue, id, packetLen(nfa), now);
+	if (wp->queue.count == 1)
 	{
-		wp->nPassed++;
-		return nfq_set_verdict(q, id, NF_ACCEPT, 0, NULL);
+		startSending(w, now);
 	}
 
-	if (wp->ring.count == RING_SIZE)
-	{
-		/*
-		 * The kernel holds no more than QUEUE_MAXLEN, so this
-		 * cannot happen; pass the packet rather than lose it,
-		 * and say so.
-		 */
-
-		wp->nPassed++;
-		fprintf(stderr, "linkimpair: %s ring full, packet passed\n",
-				wayName[w]);
-		return nfq_set_verdict(q, id, NF_ACCEPT, 0, NULL);
-	}
-
-	h = &wp->ring.slot[(wp->ring.first + wp->ring.count) % RING_SIZE];
-	h->id = id;
-	h->due = now;
-	addMillis(&h->due, ms);
-	wp->ring.count++;
-	wp->nDelayed++;
+	advance(now);
 	return 0; /* Verdict comes later, when it falls due. */
-}
-
-/* Releases the oldest packet of a ring. */
-static void release(struct ring *r)
-{
-	nfq_set_verdict(qh, r->slot[r->first].id, NF_ACCEPT, 0, NULL);
-	r->first = (r->first + 1) % RING_SIZE;
-	r->count--;
-}
-
-/* Release every packet whose deadline has passed, oldest first. */
-static void releaseDue(void)
-{
-	struct timespec now;
-	int		w;
-
-	nowMonotonic(&now);
-	for (w = 0; w < WAYS; w++)
-	{
-		struct ring *r = &ways[w].ring;
-
-		while (r->count > 0 && isDue(&r->slot[r->first].due, &now))
-		{
-			release(r);
-		}
-	}
 }
 
 /*
@@ -491,9 +585,17 @@ static void releaseAll(void)
 
 	for (w = 0; w < WAYS; w++)
 	{
-		while (ways[w].ring.count > 0)
+		while (ways[w].flight.count > 0)
 		{
-			release(&ways[w].ring);
+			nfq_set_verdict(qh, pop(&ways[w].flight).id, NF_ACCEPT,
+					0, NULL);
+		}
+
+		while (ways[w].queue.count > 0)
+		{
+			ways[w].nDelayed++;
+			nfq_set_verdict(qh, pop(&ways[w].queue).id, NF_ACCEPT,
+					0, NULL);
 		}
 	}
 }
@@ -545,6 +647,64 @@ static int parsePct(const char *s, double *p)
 
 	*p = pct / 100.0;
 	return 1;
+}
+
+/* A rate in bit/s, as tc writes it (2mbit, 64kbit) or as 2m, 64k. */
+static double bitRate(const char *s, char **end)
+{
+	double r = strtod(s, end);
+
+	if (*end == s || !(r >= 0.0 && r < 1e15))
+	{
+		return -1.0;
+	}
+
+	switch (**end)
+	{
+	case 'k':
+	case 'K':
+		r *= 1e3;
+		(*end)++;
+		break;
+	case 'm':
+	case 'M':
+		r *= 1e6;
+		(*end)++;
+		break;
+	case 'g':
+	case 'G':
+		r *= 1e9;
+		(*end)++;
+		break;
+	}
+
+	if (strncmp(*end, "bit", 3) == 0)
+	{
+		*end += 3;
+	}
+
+	return r;
+}
+
+/* rate[:fade_rate], or 0 for none. */
+static int parseRate(const char *s, struct way *wp)
+{
+	char *end;
+
+	wp->rate = bitRate(s, &end);
+	wp->fadeRate = wp->rate;
+	if (wp->rate > 0.0 && *end == ':')
+	{
+		wp->fadeRate = bitRate(end + 1, &end);
+	}
+
+	return *end == '\0' && wp->rate >= 0.0 &&
+			(wp->rate == 0.0 || wp->fadeRate > 0.0);
+}
+
+static int parseLimit(const char *s, long *limit)
+{
+	return parseMs(s, limit) && *limit > 0 && *limit < RING_SIZE;
 }
 
 static int parseSigma(const char *s, double *sigma)
@@ -661,6 +821,17 @@ static void describe(const struct way *wp)
 					wp->fade.sigma);
 		}
 	}
+
+	if (wp->rate > 0.0)
+	{
+		fprintf(stderr, ", %g kbit/s", wp->rate / 1e3);
+		if (wp->fade.on && wp->fadeRate != wp->rate)
+		{
+			fprintf(stderr, " (%g in fades)", wp->fadeRate / 1e3);
+		}
+
+		fprintf(stderr, " behind a queue of %ld packets", wp->limit);
+	}
 }
 
 static void usage(void)
@@ -670,7 +841,8 @@ static void usage(void)
 			"[-j jitter_ms]\n"
 			"         [-l loss_pct] "
 			"[-g good_ms:bad_ms[:bad_loss_pct]] [-L sigma]\n"
-			"         [-s seed] [-S seconds] [-v]\n"
+			"         [-r rate[:fade_rate]] [-Q packets] [-s seed] "
+			"[-S seconds] [-v]\n"
 			"  -q  NFQUEUE number to bind (default 1)\n"
 			"  -p  the port that makes a packet's direction: up "
 			"towards it, down\n"
@@ -688,13 +860,19 @@ static void usage(void)
 			"the standard\n"
 			"      deviation of their log; 0 (default) for "
 			"exponential\n"
+			"  -r  bit/s a packet is sent at (k, m, g: 1e3, 1e6, "
+			"1e9), fade_rate\n"
+			"      in the fades; 0 (default) for no limit\n"
+			"  -Q  packets the queue in front of -r holds "
+			"(default 1000)\n"
 			"  -s  seed for loss, fades and jitter (default 1)\n"
 			"  -S  print the fades the seed gives in that many "
 			"seconds, and exit\n"
 			"  -v  report the packet counts on exit; with -S, "
 			"list the fades\n"
-			"  -d, -j, -l, -g and -L take a value for each "
-			"direction as UP/DOWN.\n");
+			"  -d, -j, -l, -g, -L, -r and -Q take a value for "
+			"each direction as\n"
+			"      UP/DOWN.\n");
 }
 
 /* -S: the fades the seed gives, without a queue. */
@@ -730,11 +908,13 @@ int main(int argc, char **argv)
 	unsigned int	   seed = 1;
 	double		   previewSeconds = 0.0;
 	int		   ok = 1;
+	int		   meta;
 	int		   fd;
 	int		   i;
 	int		   w;
 	char		   buf[PKT_BUF_SIZE] __attribute__((aligned));
 
+	ways[UP].limit = ways[DOWN].limit = DEFAULT_LIMIT;
 	for (i = 1; i < argc && ok; i++)
 	{
 		if (strcmp(argv[i], "-q") == 0 && i + 1 < argc)
@@ -775,6 +955,18 @@ int main(int argc, char **argv)
 							&ways[UP].fade.sigma) &&
 					parseSigma(text[DOWN],
 							&ways[DOWN].fade.sigma);
+		}
+		else if (strcmp(argv[i], "-r") == 0 && i + 1 < argc)
+		{
+			ok = splitWays(argv[++i], text) &&
+					parseRate(text[UP], &ways[UP]) &&
+					parseRate(text[DOWN], &ways[DOWN]);
+		}
+		else if (strcmp(argv[i], "-Q") == 0 && i + 1 < argc)
+		{
+			ok = splitWays(argv[++i], text) &&
+					parseLimit(text[UP], &ways[UP].limit) &&
+					parseLimit(text[DOWN], &ways[DOWN].limit);
 		}
 		else if (strcmp(argv[i], "-s") == 0 && i + 1 < argc)
 		{
@@ -843,11 +1035,12 @@ int main(int argc, char **argv)
 
 	/*
 	 * The packet itself is never changed, only held, so ask the
-	 * kernel for the metadata alone, or the headers for -p.
+	 * kernel for the metadata alone, or the headers for -p and -r.
 	 */
 
-	if ((port < 0 ? nfq_set_mode(qh, NFQNL_COPY_META, 0) :
-			nfq_set_mode(qh, NFQNL_COPY_PACKET, HEADER_BYTES)) < 0)
+	meta = port < 0 && ways[UP].rate <= 0.0 && ways[DOWN].rate <= 0.0;
+	if ((meta ? nfq_set_mode(qh, NFQNL_COPY_META, 0) :
+		    nfq_set_mode(qh, NFQNL_COPY_PACKET, HEADER_BYTES)) < 0)
 	{
 		perror("linkimpair: nfq_set_mode");
 		nfq_destroy_queue(qh);
@@ -885,19 +1078,36 @@ int main(int argc, char **argv)
 	fd = nfq_fd(h);
 	while (running)
 	{
-		struct pollfd pfd;
-		int	      rv;
+		struct pollfd	pfd;
+		struct timespec wait;
+		int64_t		next;
+		int		w0;
+		int		release;
+		int		rv;
 
 		pfd.fd = fd;
 		pfd.events = POLLIN;
 		pfd.revents = 0;
 
 		/*
-		 * Sleep no longer than the next packet is due, so it
-		 * leaves on time.
+		 * Sleep no longer than until the next packet is sent or
+		 * due, so it leaves on time.
 		 */
 
-		rv = poll(&pfd, 1, msUntilDue());
+		next = nextEvent(&w0, &release);
+		if (next != INT64_MAX)
+		{
+			next -= nowNs();
+			if (next < 0)
+			{
+				next = 0;
+			}
+
+			wait.tv_sec = next / 1000000000;
+			wait.tv_nsec = next % 1000000000;
+		}
+
+		rv = ppoll(&pfd, 1, next == INT64_MAX ? NULL : &wait, NULL);
 		if (rv < 0 && errno != EINTR)
 		{
 			perror("linkimpair: poll");
@@ -929,7 +1139,7 @@ int main(int argc, char **argv)
 			}
 		}
 
-		releaseDue();
+		advance(nowNs());
 	}
 
 	releaseAll();
@@ -950,9 +1160,12 @@ int main(int argc, char **argv)
 			{
 				fprintf(stderr,
 						"linkimpair: %s: passed %llu, "
-						"delayed %llu, lost %llu\n",
+						"delayed %llu, lost %llu, "
+						"overflowed %llu, %llu octets "
+						"sent\n",
 						name, wp->nPassed, wp->nDelayed,
-						wp->nDropped);
+						wp->nDropped, wp->nOverflowed,
+						wp->nOctets);
 			}
 
 			if (wp->fade.on && (port >= 0 || w == UP))
@@ -962,7 +1175,7 @@ int main(int argc, char **argv)
 
 			passed += wp->nPassed;
 			delayed += wp->nDelayed;
-			dropped += wp->nDropped;
+			dropped += wp->nDropped + wp->nOverflowed;
 		}
 
 		/* Last, as scripts take the last line with "dropped". */
