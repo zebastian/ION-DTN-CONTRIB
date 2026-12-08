@@ -28,6 +28,12 @@
  * turn comes.  In a fade that may be a lower one, as a link with adaptive
  * coding and modulation steps down rather than going dark.
  *
+ * -c makes both ways meet the same fades, as a fade of pointing, a
+ * handover or a reacquisition takes both at once, at one end of the
+ * link: a packet going towards that end meets a fade as it arrives
+ * there, one coming from it as it is sent.  Events are handled in time
+ * order, so the channel is asked about times in order.
+ *
  * Every value may differ by direction, as VALUE/VALUE: the first applies
  * to packets towards -p's port (up), the second to the others (down).
  * To read the ports and lengths, -p and -r have the kernel copy each
@@ -57,7 +63,7 @@
  *   linkimpair [-q queue] [-p port] [-d delay_ms] [-j jitter_ms]
  *              [-l loss_pct] [-g good_ms:bad_ms[:bad_loss_pct]]
  *              [-L sigma] [-r rate[:fade_rate]] [-Q packets]
- *              [-s seed] [-S seconds] [-v]
+ *              [-c to|from] [-s seed] [-S seconds] [-v]
  */
 
 #define _GNU_SOURCE /* ppoll(), clock_gettime() and random() under -std */
@@ -101,8 +107,9 @@ static const char *wayName[WAYS] = { "up", "down" };
 struct held
 {
 	uint32_t id;
-	uint32_t len; /* octets */
-	int64_t	 t;   /* ns after the start */
+	uint32_t len;	 /* octets */
+	int64_t	 t;	 /* ns after the start */
+	int	 passed; /* sent and due at once */
 };
 
 /* Packets one direction holds, oldest first. */
@@ -156,6 +163,7 @@ static volatile int	    running = 1;
 static struct timespec	    start;
 
 static int  port = -1;
+static int  onArrival = -1; /* -c: the way a shared fade meets on arrival */
 static long legacyPct = -1; /* -l as one whole percent, drawn by random() */
 static int  perWay = 0;	    /* some value given as VALUE/VALUE */
 static int  listFades = 0;
@@ -280,17 +288,28 @@ static int64_t fadedNs(const struct fade *f, int64_t t)
 	return f->badNs + (f->bad ? t - f->since : 0);
 }
 
+/* The channel way w goes through: up's for both ways with -c. */
+static struct fade *channel(int w)
+{
+	return &ways[onArrival >= 0 ? UP : w].fade;
+}
+
+static const char *channelName(int w)
+{
+	return port < 0 || onArrival >= 0 ? "link" : wayName[w];
+}
+
 /* Whether way w's channel is faded at t, ns after the start. */
 static int fadedAt(int w, int64_t t)
 {
-	struct fade *f = &ways[w].fade;
+	struct fade *f = channel(w);
 
 	if (!f->on)
 	{
 		return 0;
 	}
 
-	fadeAt(f, wayName[w], t);
+	fadeAt(f, channelName(w), t);
 	return f->bad;
 }
 
@@ -307,7 +326,7 @@ static int lost(int w, int64_t t)
 
 	if (fadedAt(w, t))
 	{
-		p = wp->fade.badLoss;
+		p = channel(w)->badLoss;
 	}
 
 	if (p <= 0.0)
@@ -388,19 +407,14 @@ static uint32_t packetLen(struct nfq_data *nfa)
 	return len > 0 ? (uint32_t) len : 0;
 }
 
-static int push(struct ring *r, uint32_t id, uint32_t len, int64_t t)
+static int push(struct ring *r, const struct held *h)
 {
-	struct held *h;
-
 	if (r->count == RING_SIZE)
 	{
 		return 0;
 	}
 
-	h = &r->slot[(r->first + r->count) % RING_SIZE];
-	h->id = id;
-	h->len = len;
-	h->t = t;
+	r->slot[(r->first + r->count) % RING_SIZE] = *h;
 	r->count++;
 	return 1;
 }
@@ -441,7 +455,7 @@ static void sent(int w, int64_t t)
 	long	    ms;
 
 	wp->nOctets += h.len;
-	if (lost(w, t))
+	if (w != onArrival && lost(w, t))
 	{
 		wp->nDropped++;
 		nfq_set_verdict(qh, h.id, NF_DROP, 0, NULL);
@@ -449,16 +463,9 @@ static void sent(int w, int64_t t)
 	else
 	{
 		ms = packetDelay(wp);
-		if (ms <= 0 && wp->rate <= 0.0)
-		{
-			wp->nPassed++;
-		}
-		else
-		{
-			wp->nDelayed++;
-		}
-
-		if (!push(&wp->flight, h.id, h.len, t + ms * 1000000))
+		h.t = t + ms * 1000000;
+		h.passed = ms <= 0 && wp->rate <= 0.0;
+		if (!push(&wp->flight, &h))
 		{
 			/*
 			 * The kernel holds no more than QUEUE_MAXLEN, so
@@ -478,6 +485,36 @@ static void sent(int w, int64_t t)
 	{
 		startSending(w, t);
 	}
+}
+
+/* Accepts a packet of way w, sent or held at the end. */
+static void deliver(int w, const struct held *h)
+{
+	if (h->passed)
+	{
+		ways[w].nPassed++;
+	}
+	else
+	{
+		ways[w].nDelayed++;
+	}
+
+	nfq_set_verdict(qh, h->id, NF_ACCEPT, 0, NULL);
+}
+
+/* The first packet in way w's flight arrives, at t: lost, or released. */
+static void arrived(int w, int64_t t)
+{
+	struct held h = pop(&ways[w].flight);
+
+	if (w == onArrival && lost(w, t))
+	{
+		ways[w].nDropped++;
+		nfq_set_verdict(qh, h.id, NF_DROP, 0, NULL);
+		return;
+	}
+
+	deliver(w, &h);
 }
 
 /*
@@ -526,8 +563,7 @@ static void advance(int64_t now)
 	{
 		if (release)
 		{
-			nfq_set_verdict(qh, pop(&ways[w].flight).id, NF_ACCEPT,
-					0, NULL);
+			arrived(w, t);
 		}
 		else
 		{
@@ -541,7 +577,7 @@ static int queueCb(struct nfq_q_handle *q, struct nfgenmsg *nfmsg,
 {
 	struct nfqnl_msg_packet_hdr *ph;
 	struct way		    *wp;
-	uint32_t		     id;
+	struct held		     h;
 	int64_t			     now;
 	int			     w;
 
@@ -554,18 +590,21 @@ static int queueCb(struct nfq_q_handle *q, struct nfgenmsg *nfmsg,
 		return 0;
 	}
 
-	id = ntohl(ph->packet_id);
 	w = wayOf(nfa);
 	wp = &ways[w];
 	now = nowNs();
+	h.id = ntohl(ph->packet_id);
+	h.len = packetLen(nfa);
+	h.t = now;
+	h.passed = 0;
 	advance(now);
 	if (wp->queue.count >= wp->limit)
 	{
 		wp->nOverflowed++;
-		return nfq_set_verdict(q, id, NF_DROP, 0, NULL);
+		return nfq_set_verdict(q, h.id, NF_DROP, 0, NULL);
 	}
 
-	push(&wp->queue, id, packetLen(nfa), now);
+	push(&wp->queue, &h);
 	if (wp->queue.count == 1)
 	{
 		startSending(w, now);
@@ -587,8 +626,9 @@ static void releaseAll(void)
 	{
 		while (ways[w].flight.count > 0)
 		{
-			nfq_set_verdict(qh, pop(&ways[w].flight).id, NF_ACCEPT,
-					0, NULL);
+			struct held h = pop(&ways[w].flight);
+
+			deliver(w, &h);
 		}
 
 		while (ways[w].queue.count > 0)
@@ -765,6 +805,17 @@ static int parseFade(const char *s, struct fade *f)
 	return 1;
 }
 
+/* Whether -g and -L give the ways one channel, as -c needs. */
+static int oneChannel(void)
+{
+	const struct fade *u = &ways[UP].fade;
+	const struct fade *d = &ways[DOWN].fade;
+
+	return u->on && d->on && u->goodMeanNs == d->goodMeanNs &&
+			u->badMeanNs == d->badMeanNs &&
+			u->badLoss == d->badLoss && u->sigma == d->sigma;
+}
+
 /* -l: one whole percent is drawn as it always was. */
 static int parseLoss(const char *arg)
 {
@@ -783,13 +834,14 @@ static int parseLoss(const char *arg)
 }
 
 /* Reports how the channel went, the fades in [0, t]. */
-static void reportFades(FILE *out, int w, const char *name, int64_t t)
+static void reportFades(FILE *out, int w, int64_t t)
 {
-	struct fade *f = &ways[w].fade;
+	struct fade *f = channel(w);
+	const char  *name = channelName(w);
 	double	     faded;
 	double	     n;
 
-	fadeAt(f, wayName[w], t);
+	fadeAt(f, name, t);
 	faded = (double) fadedNs(f, t);
 	n = f->nFades > 0 ? (double) f->nFades : 1.0;
 	fprintf(out,
@@ -803,29 +855,39 @@ static void reportFades(FILE *out, int w, const char *name, int64_t t)
 }
 
 /* The impairment of one way, as the start-up line gives it. */
-static void describe(const struct way *wp)
+static void describe(int w)
 {
+	const struct way  *wp = &ways[w];
+	const struct fade *f = channel(w);
+
 	fprintf(stderr, "one-way delay %ld ms (+0..%ld jitter), loss %g%%",
 			wp->delayMs, wp->jitterMs, 100.0 * wp->loss);
-	if (wp->fade.on)
+	if (f->on)
 	{
 		fprintf(stderr,
 				", fades of %g ms every %g ms, "
 				"%g%% lost in them",
-				wp->fade.badMeanNs / 1e6,
-				(wp->fade.goodMeanNs + wp->fade.badMeanNs) / 1e6,
-				100.0 * wp->fade.badLoss);
-		if (wp->fade.sigma > 0.0)
+				f->badMeanNs / 1e6,
+				(f->goodMeanNs + f->badMeanNs) / 1e6,
+				100.0 * f->badLoss);
+		if (f->sigma > 0.0)
 		{
 			fprintf(stderr, ", fade lengths lognormal, sigma %g",
-					wp->fade.sigma);
+					f->sigma);
+		}
+
+		if (onArrival >= 0)
+		{
+			fprintf(stderr, ", the same both ways, met %s",
+					w == onArrival ? "on arrival" :
+							 "on sending");
 		}
 	}
 
 	if (wp->rate > 0.0)
 	{
 		fprintf(stderr, ", %g kbit/s", wp->rate / 1e3);
-		if (wp->fade.on && wp->fadeRate != wp->rate)
+		if (f->on && wp->fadeRate != wp->rate)
 		{
 			fprintf(stderr, " (%g in fades)", wp->fadeRate / 1e3);
 		}
@@ -841,8 +903,9 @@ static void usage(void)
 			"[-j jitter_ms]\n"
 			"         [-l loss_pct] "
 			"[-g good_ms:bad_ms[:bad_loss_pct]] [-L sigma]\n"
-			"         [-r rate[:fade_rate]] [-Q packets] [-s seed] "
-			"[-S seconds] [-v]\n"
+			"         [-r rate[:fade_rate]] [-Q packets] [-c to|from] "
+			"[-s seed]\n"
+			"         [-S seconds] [-v]\n"
 			"  -q  NFQUEUE number to bind (default 1)\n"
 			"  -p  the port that makes a packet's direction: up "
 			"towards it, down\n"
@@ -865,6 +928,10 @@ static void usage(void)
 			"      in the fades; 0 (default) for no limit\n"
 			"  -Q  packets the queue in front of -r holds "
 			"(default 1000)\n"
+			"  -c  both ways meet the same fades, at one end: "
+			"the end -p's port\n"
+			"      is on (to), or the other (from); -g and -L "
+			"alike both ways\n"
 			"  -s  seed for loss, fades and jitter (default 1)\n"
 			"  -S  print the fades the seed gives in that many "
 			"seconds, and exit\n"
@@ -882,17 +949,15 @@ static int preview(double seconds)
 	int	w;
 
 	listFades = verbose;
-	for (w = 0; w < (port < 0 ? 1 : WAYS); w++)
+	for (w = 0; w < (port < 0 || onArrival >= 0 ? 1 : WAYS); w++)
 	{
-		const char *name = port < 0 ? "link" : wayName[w];
-
-		if (ways[w].fade.on)
+		if (channel(w)->on)
 		{
-			reportFades(stdout, w, name, t);
+			reportFades(stdout, w, t);
 		}
 		else
 		{
-			printf("linkimpair: %s: no fades\n", name);
+			printf("linkimpair: %s: no fades\n", channelName(w));
 		}
 	}
 
@@ -968,6 +1033,22 @@ int main(int argc, char **argv)
 					parseLimit(text[UP], &ways[UP].limit) &&
 					parseLimit(text[DOWN], &ways[DOWN].limit);
 		}
+		else if (strcmp(argv[i], "-c") == 0 && i + 1 < argc)
+		{
+			i++;
+			if (strcmp(argv[i], "to") == 0)
+			{
+				onArrival = UP;
+			}
+			else if (strcmp(argv[i], "from") == 0)
+			{
+				onArrival = DOWN;
+			}
+			else
+			{
+				ok = 0;
+			}
+		}
 		else if (strcmp(argv[i], "-s") == 0 && i + 1 < argc)
 		{
 			seed = (unsigned int) atoi(argv[++i]);
@@ -987,7 +1068,8 @@ int main(int argc, char **argv)
 		}
 	}
 
-	if (!ok || (perWay && port < 0))
+	if (!ok || (perWay && port < 0) ||
+			(onArrival >= 0 && (port < 0 || !oneChannel())))
 	{
 		usage();
 		return 1;
@@ -1059,7 +1141,7 @@ int main(int argc, char **argv)
 	if (port < 0)
 	{
 		fprintf(stderr, "linkimpair: queue %d, ", queueNum);
-		describe(&ways[UP]);
+		describe(UP);
 		fprintf(stderr, "\n");
 	}
 	else
@@ -1069,7 +1151,7 @@ int main(int argc, char **argv)
 			fprintf(stderr, "linkimpair: queue %d, %s port %d: ",
 					queueNum, w == UP ? "to" : "not to",
 					port);
-			describe(&ways[w]);
+			describe(w);
 			fprintf(stderr, "\n");
 		}
 	}
@@ -1168,9 +1250,10 @@ int main(int argc, char **argv)
 						wp->nOctets);
 			}
 
-			if (wp->fade.on && (port >= 0 || w == UP))
+			if (channel(w)->on &&
+					(w == UP || (port >= 0 && onArrival < 0)))
 			{
-				reportFades(stderr, w, name, sinceStart(&now));
+				reportFades(stderr, w, sinceStart(&now));
 			}
 
 			passed += wp->nPassed;

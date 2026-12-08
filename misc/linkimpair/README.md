@@ -12,7 +12,8 @@ rate, holds it for a one-way delay, and drops a configurable share of them:
 ```
 linkimpair [-q queue] [-p port] [-d delay_ms] [-j jitter_ms] [-l loss_pct]
            [-g good_ms:bad_ms[:bad_loss_pct]] [-L sigma]
-           [-r rate[:fade_rate]] [-Q packets] [-s seed] [-S seconds] [-v]
+           [-r rate[:fade_rate]] [-Q packets] [-c to|from] [-s seed]
+           [-S seconds] [-v]
 ```
 
 The delay is **one-way**.  The usual rule pair queues both directions of a
@@ -83,6 +84,21 @@ uplink that loses more than the downlink, with fades on the downlink only, is
 checksums of loopback packets in software for that, which costs some
 throughput; without them linkimpair sees the metadata alone.
 
+### Both directions at once
+
+A fade of pointing, of a tumbling spacecraft, a handover or a receiver's
+reacquisition takes both directions of a link at once.  `-c to|from` gives
+both one channel, at one end of the link: the end `-p`'s port is on (`to`),
+or the other (`from`).  `-g` and `-L` must be alike both ways.  A packet going
+towards that end meets a fade as it arrives there, one delay after it was
+sent; one coming from it, as it is sent.
+
+Which end matters.  With the fade at the data's sender, the sender hears
+nothing from the moment the fade begins, though what it sent before is still
+arriving, and the acknowledgements of that are lost on their way back: it may
+resend what got through.  At the data's receiver, the acknowledgements a fade
+takes would have acknowledged little, as the data was lost in the same fade.
+
 ### Seeds
 
 `-l` given as one whole percent, without `-g`, is drawn from `random()` as it
@@ -105,8 +121,8 @@ make check            # needs unshare and iptables, but no root
 `make check` (`selftest.py`) runs itself as root of new user and network
 namespaces and sends numbered datagrams through linkimpair: a whole percent
 drops the packets `random()` picks, each direction gets its own delay and
-loss, fades come as long as asked for, and packets leave at the rate, lower
-in the fades.
+loss, fades come as long as asked for, packets leave at the rate, lower in
+the fades, and one fade takes both directions where it is.
 
 ## Using it
 

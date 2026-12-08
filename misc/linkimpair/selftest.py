@@ -20,6 +20,8 @@ datagrams through linkimpair:
      of it can't hold is dropped
   6. -r rate:fade_rate: the rate drops in the fades and comes back with
      their end, for the packets already queued as well
+  7. -c: one fade takes both ways, met where it is: the packets towards
+     its end on arrival, those from it on sending
 
 Needs unshare, ip, iptables and the kernel's NFQUEUE. Exits 0 if every
 check holds, 77 (skipped) if the namespaces or the queue can't be had.
@@ -300,6 +302,40 @@ def fade_rate():
     )
 
 
+def coupled():
+    print("7: -p, -d 100, -g 600:300 -c to: one fade, at up's far end...")
+    args = ["-p", str(PORT), "-g", "600:300", "-c", "to", "-s", "1"]
+    preview = subprocess.run(
+        [LINKIMPAIR, "-S", "4", "-v", *args],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    fades = []
+    for x in preview.splitlines():
+        if " fade at " in x:
+            at = float(x.split(" fade at ")[1].split(" s,")[0])
+            fades.append((at, at + float(x.split(", ")[-1].split()[0]) / 1e3))
+    n = 1500
+    gap = 2e-3
+    sends = []
+    for i in range(n):
+        sends += [("up", i, i * gap), ("down", i, i * gap + 1e-3)]
+    got, _ = run(["-d", "100", *args], sends, 0.5)
+    # Up meets the fade as it arrives, 100 ms after it was sent; down as it
+    # is sent.
+    for way, meets, what in (("up", 0.1, "arrival"), ("down", 1e-3, "sending")):
+        right = 0
+        for i in range(n):
+            t = i * gap + meets
+            right += (i not in got[way]) == any(a <= t < b for a, b in fades)
+        check(
+            f"{way}: lost in the fades it meets on {what}",
+            right >= 0.97 * n,
+            f"{100.0 * right / n:.1f}% of {n} as the fades have them",
+        )
+
+
 if __name__ == "__main__":
     if os.environ.get("LINKIMPAIR_SELFTEST_NS") != "1":
         sys.exit(namespaced())
@@ -315,5 +351,6 @@ if __name__ == "__main__":
     lognormal()
     rate_queue()
     fade_rate()
+    coupled()
     print("FAILED: " + ", ".join(FAILED) if FAILED else "All checks passed.")
     sys.exit(1 if FAILED else 0)
