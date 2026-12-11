@@ -1525,9 +1525,10 @@ int qbclAckDelayAvailable(void)
 /*
  * The congestion controller -G chose.  ngtcp2 before 1.0 had BBR v1
  * and v2 side by side, as BBR and BBR2; 1.0 dropped v1 and kept the v2
- * line, under the name BBR, so -G bbr takes v2 either way.  Cruise is in
- * an ngtcp2 that defines NGTCP2_CC_ALGO_CRUISE as a macro, as one patched
- * for it does; qbcla takes it only then (qbclCcAvailable).
+ * line, under the name BBR, so -G bbr takes v2 either way.  Cruise,
+ * Hybla and open loop are in an ngtcp2 that defines NGTCP2_CC_ALGO_CRUISE,
+ * NGTCP2_CC_ALGO_HYBLA or NGTCP2_CC_ALGO_OPEN_LOOP as a macro, as one
+ * patched for them does; qbcla takes each only then (qbclCcAvailable).
  */
 
 int qbclCcAvailable(int ccAlgo)
@@ -1541,6 +1542,16 @@ int qbclCcAvailable(int ccAlgo)
 
 #ifdef NGTCP2_CC_ALGO_CRUISE
 	case QBCL_CC_CRUISE:
+		return 1;
+#endif
+
+#ifdef NGTCP2_CC_ALGO_HYBLA
+	case QBCL_CC_HYBLA:
+		return 1;
+#endif
+
+#ifdef NGTCP2_CC_ALGO_OPEN_LOOP
+	case QBCL_CC_OPENLOOP:
 		return 1;
 #endif
 
@@ -1566,6 +1577,16 @@ static ngtcp2_cc_algo ccAlgo(const QbclConfig *cfg)
 #ifdef NGTCP2_CC_ALGO_CRUISE
 	case QBCL_CC_CRUISE:
 		return NGTCP2_CC_ALGO_CRUISE;
+#endif
+
+#ifdef NGTCP2_CC_ALGO_HYBLA
+	case QBCL_CC_HYBLA:
+		return NGTCP2_CC_ALGO_HYBLA;
+#endif
+
+#ifdef NGTCP2_CC_ALGO_OPEN_LOOP
+	case QBCL_CC_OPENLOOP:
+		return NGTCP2_CC_ALGO_OPEN_LOOP;
 #endif
 
 	default:
@@ -2397,6 +2418,9 @@ static int qbclEngineConnect(QbclSession *s, const char *nodeId,
 #ifdef NGTCP2_SETTINGS_V6
 	settings.ack_delay = (ngtcp2_duration) s->cfg.ackDelayMs *
 			NGTCP2_MILLISECONDS;
+#endif
+#ifdef NGTCP2_CC_ALGO_OPEN_LOOP
+	settings.cc_rate = (uint64_t) s->cfg.ccRate / 8;
 #endif
 	defaultTransportParams(&s->cfg, &params);
 	setCallbacks(&callbacks, 0);
@@ -3576,6 +3600,9 @@ static QbclConn *acceptConn(QbclSession *s, const uint8_t *pkt, size_t pktlen,
 #ifdef NGTCP2_SETTINGS_V6
 	settings.ack_delay = (ngtcp2_duration) s->cfg.ackDelayMs *
 			NGTCP2_MILLISECONDS;
+#endif
+#ifdef NGTCP2_CC_ALGO_OPEN_LOOP
+	settings.cc_rate = (uint64_t) s->cfg.ccRate / 8;
 #endif
 	defaultTransportParams(&s->cfg, &params);
 	params.original_dcid = hd.dcid;

@@ -144,7 +144,9 @@ static int parsePolicy(const char *arg)
  *   -I <seconds>   end a session that carries no bundle for this long
  *                  (default 0: never)
  *   -G <cc>        congestion control: reno, cubic (default), bbr, or,
- *                  where ngtcp2 has it, cruise
+ *                  where ngtcp2 has them, cruise, hybla, or
+ *                  openloop:<bit/s>, which sends at that rate, IP and
+ *                  UDP headers included, whatever the link does
  *   -a <packets>[:<ms>]
  *                  acknowledge after this many packets that ask for it
  *                  (default 2), or after ms (1-16383) when fewer came,
@@ -333,12 +335,17 @@ int parseQbclArgs(int argc, char *argv[], QbclConfig *cfg)
 		}
 		else if (strcmp(argv[i], "-G") == 0 && i + 1 < argc)
 		{
-			int cc;
+			int	    cc;
+			const char *colon;
+			size_t	    len;
 
 			i++;
+			colon = strchr(argv[i], ':');
+			len = colon ? (size_t) (colon - argv[i]) : strlen(argv[i]);
 			for (cc = QBCL_CC_CUBIC; cc <= QBCL_CC_LAST; cc++)
 			{
-				if (strcmp(argv[i], qbclCcName(cc)) == 0)
+				if (strlen(qbclCcName(cc)) == len &&
+				    strncmp(argv[i], qbclCcName(cc), len) == 0)
 				{
 					break;
 				}
@@ -355,6 +362,19 @@ int parseQbclArgs(int argc, char *argv[], QbclConfig *cfg)
 			{
 				putErrmsg("qbcla: this ngtcp2 has no such "
 					  "congestion control.",
+						argv[i]);
+				return -1;
+			}
+
+			/* openloop needs its rate; no other takes one. */
+			cfg->ccRate = 0;
+			if ((cc == QBCL_CC_OPENLOOP) != (colon != NULL) ||
+			    (colon != NULL &&
+			     contribParseLong(colon + 1, 8000, 2000000000L,
+					      &cfg->ccRate) < 0))
+			{
+				putErrmsg("qbcla: bad -G rate; openloop "
+					  "takes openloop:bit/s.",
 						argv[i]);
 				return -1;
 			}
@@ -1162,7 +1182,8 @@ int main(int argc, char *argv[])
 		     "[-n] [-E require|prefer|none] [-B require|prefer|none] "
 		     "[-N nodeid] [-A alpn] "
 		     "[-t idlesec] [-M mru[:window]] [-W count[:bytes]] "
-		     "[-L count] [-I idlesec] [-G reno|cubic|bbr|cruise] "
+		     "[-L count] [-I idlesec] "
+		     "[-G reno|cubic|bbr|cruise|hybla|openloop:bit/s] "
 		     "[-a packets[:ms]] [-r bytes] [-w bytes] <host[:port]>");
 		PUTS("  -G chooses the congestion control (default cubic); "
 		     "bbr keeps far more of a link with random loss, cubic "

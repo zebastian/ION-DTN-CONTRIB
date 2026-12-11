@@ -373,7 +373,7 @@ while it waits.
 
 **Congestion control and pacing.**  `-G` chooses every session's congestion
 controller among ngtcp2's: `cubic` (the default), `reno`, `bbr` or, where
-ngtcp2 has it, `cruise`.  CUBIC
+ngtcp2 has them, `cruise`, `hybla` or `openloop:bit/s`.  CUBIC
 and Reno read every lost packet as congestion, so the random loss of a radio
 link holds them far below its rate; BBR paces at the bandwidth it measures.
 A link that fades, losing everything for a while at a time as rain or
@@ -388,11 +388,18 @@ a node sends, so a link that needs `bbr` both ways needs it at both ends.
 `cruise` is for a link in space that one flow has to itself: Cruise reads
 loss as noise or a fade and paces at the highest rate the link has proven
 within several seconds, holding it through fades.  Over `misc/linkbench`'s
-links with `-a 8:25` it kept 85% of the rate on average, against 68% for
-`bbr` and 60% for `cubic`; on the lunar link 76% against 42% and 50%.  On a
+links with `-a 8:25` it kept 86% of the rate on average, against 68% for
+`bbr` and 58% for `cubic`; on the lunar link 78% against 44% and 50%.  On a
 shared path it takes whatever rate it can prove, so it suits only a
-dedicated link.  Stock ngtcp2 does not have it; the `cruise-cc` branch of
-github.com/zebastian/ngtcp2 does.
+dedicated link.  `hybla` is Reno with the window growing per round trip as
+it would at a 25 ms RTT; it still reads loss as congestion, kept 69%, and
+lost 28 to 64% of its packets to the deep queues of four links.
+`openloop:bit/s` sends at that rate, IP and UDP headers included, whatever
+the path shows, as the deep-space QUIC profile suggests where a schedule
+gives the rate; told each link's rate, it kept 87%, and 83% on the lunar
+link.  A rate above the link's only fills its queue.  Stock ngtcp2 has
+none of the three; the `cruise-cc` branch of github.com/zebastian/ngtcp2
+has `cruise`, and its `hybla-openloop` branch all three.
 Whatever the controller, packets are paced: each pass of the I/O loop
 writes at most ngtcp2's send quantum for a connection and then lets ngtcp2
 set when the next packet may leave, so a window's worth does not go out in

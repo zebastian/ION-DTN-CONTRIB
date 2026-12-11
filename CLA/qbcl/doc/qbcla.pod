@@ -9,7 +9,8 @@ B<qbcla> B<-c> I<cert> B<-k> I<key> [B<-C> I<cafile>] [B<-R> I<crlfile>]
 [B<-B> B<require>|B<prefer>|B<none>] [B<-N> I<nodeid>] [B<-A> I<alpn>]
 [B<-M> I<mru>[:I<window>]] [B<-W> I<count>[:I<bytes>]] [B<-r> I<bytes>]
 [B<-w> I<bytes>] [B<-t> I<idlesec>] [B<-L> I<count>] [B<-I> I<seconds>]
-[B<-G> B<reno>|B<cubic>|B<bbr>|B<cruise>] [B<-a> I<packets>[:I<ms>]]
+[B<-G> B<reno>|B<cubic>|B<bbr>|B<cruise>|B<hybla>|B<openloop>:I<bit/s>]
+[B<-a> I<packets>[:I<ms>]]
 I<host>[:I<port>]
 
 =head1 DESCRIPTION
@@ -231,7 +232,7 @@ address may be under way at once; a fifth is refused the same way.  A session
 this node dialled that ends before it has carried a bundle counts as a
 failed dial, so a busy peer is dialled again only after the backoff.
 
-=item B<-G> B<reno>|B<cubic>|B<bbr>|B<cruise>
+=item B<-G> B<reno>|B<cubic>|B<bbr>|B<cruise>|B<hybla>|B<openloop>:I<bit/s>
 
 The congestion controller of every session, dialled or accepted: ngtcp2's
 CUBIC, the default, Reno, or BBR (v2; ngtcp2 before 1.0 calls it BBR2).
@@ -245,10 +246,18 @@ fades for milliseconds at a time, 21% against 11%.  B<cruise> is for a link
 in space that one flow has to itself: Cruise reads loss as noise or a fade
 and paces at the highest rate the link has proven within several seconds,
 holding it through fades.  Over F<misc/linkbench>'s links, acknowledged
-every 8 packets or after 25 ms, it kept 85% of the rate on average, against
-68% for BBR and 60% for CUBIC.  On a shared path it takes whatever rate it
-can prove, so it suits only a dedicated link.  Stock ngtcp2 does not have
-it; qbcla takes it only when built against an ngtcp2 that does.  It governs
+every 8 packets or after 25 ms, it kept 86% of the rate on average, against
+68% for BBR and 58% for CUBIC.  On a shared path it takes whatever rate it
+can prove, so it suits only a dedicated link.  B<hybla> is Reno with the
+window growing per round trip as it would at a 25 ms RTT, for long satellite
+paths; it still reads loss as congestion, kept 69% there, and filled the deep
+queues of four links, losing 28 to 64% of its packets to them.
+B<openloop:>I<bit/s> sends at that rate, IP and UDP headers included, and
+ignores loss, delay and acknowledgements, as the deep-space QUIC profile
+suggests where a schedule gives the rate.  Told each link's rate, it kept
+87%; a rate above the link's only fills its queue, and nothing slows it on a
+shared path.  Stock ngtcp2 has none of the three; qbcla takes each only when
+built against an ngtcp2 that does.  It governs
 what this node sends, so a link that needs it both ways needs it at both
 ends.  Packets are paced at the controller's rate
 whichever is chosen, once a first round trip has been measured, so that the

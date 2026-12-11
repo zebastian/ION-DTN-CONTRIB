@@ -97,15 +97,20 @@ extern "C" {
  * are noise rather than congestion - but less of a long link that fades
  * (misc/linkbench).  Cruise is made for a link in space that one flow
  * has to itself: it ignores loss and paces at the highest rate the link
- * has proven it carries, holding it through fades.  Stock ngtcp2 does not
- * have it, so it is there only with an ngtcp2 that does
+ * has proven it carries, holding it through fades.  Hybla is Reno with
+ * the window growing per RTT as Reno's would at 25 ms, for long
+ * satellite paths.  Open loop sends at a rate a schedule gives (-G
+ * openloop:bit/s), whatever the link does.  Stock ngtcp2 has none of the
+ * three, so each is there only with an ngtcp2 that has it
  * (qbclCcAvailable).
  */
 #define QBCL_CC_CUBIC	      0
 #define QBCL_CC_RENO	      1
 #define QBCL_CC_BBR	      2
 #define QBCL_CC_CRUISE	      3
-#define QBCL_CC_LAST	      QBCL_CC_CRUISE
+#define QBCL_CC_HYBLA	      4
+#define QBCL_CC_OPENLOOP      5
+#define QBCL_CC_LAST	      QBCL_CC_OPENLOOP
 
 /*
  * The policies -E and -B choose among.
@@ -166,6 +171,7 @@ typedef struct
 	int	 maxSessions;	/* -L: connections open at once. */
 	int	 sessIdleSec;  /* -I: end a session idle this long; 0: never. */
 	int	 ccAlgo;       /* -G: the congestion controller, a QBCL_CC_. */
+	long	 ccRate;       /* -G openloop:bit/s: the rate it sends at. */
 	int	 ackThresh;    /* -a: acknowledge after this many packets. */
 	int	 ackDelayMs;   /* -a packets:ms: or after this long; 0: ngtcp2's. */
 	int	 nodeIdPolicy; /* -E: a QBCL_POL_ value. */
@@ -211,6 +217,12 @@ static inline const char *qbclCcName(int ccAlgo)
 
 	case QBCL_CC_CRUISE:
 		return "cruise";
+
+	case QBCL_CC_HYBLA:
+		return "hybla";
+
+	case QBCL_CC_OPENLOOP:
+		return "openloop";
 
 	default:
 		return "cubic";
