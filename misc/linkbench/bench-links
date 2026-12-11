@@ -31,7 +31,8 @@
 #
 # Tunables (env overridable):
 #   BENCH_CLAS     convergence layers           (default "tcpv4 quic qbcl")
-#   BENCH_CCS      congestion controllers, -G   (default "cubic bbr")
+#   BENCH_CCS      congestion controllers, -G   (default "cubic bbr");
+#                  openloop sends at the link's rate outside the fades
 #   BENCH_SEEDS    linkimpair seeds, a run each (default "1 2 3")
 #   BENCH_JOBS     runs at once  (default: half the CPUs, at most 12)
 #   TCPV4_OPTS     more tcpv4cla options        (default "-W 1000:8388608")
@@ -244,8 +245,12 @@ run_one()
         -subj "/CN=localhost" >/dev/null 2>&1 ||
         { run_fail "could not generate a certificate."; return 1; }
     mkdir -p bin
+    # Open loop is told the link's rate outside the fades, as a schedule
+    # would tell it.
+    _r_g="$_r_cc"
+    [ "$_r_cc" = openloop ] && _r_g="openloop:$(bits "$3")"
     printf '#!/bin/sh\nexec %s -c server.pem -k server.key -n %s -G %s "$@"\n' \
-        "$_r_daemon" "$(cla_opts "$_r_cla")" "$_r_cc" > bin/linkbench-cla
+        "$_r_daemon" "$(cla_opts "$_r_cla")" "$_r_g" > bin/linkbench-cla
     chmod +x bin/linkbench-cla
     PATH="$_r_dir/bin:$PATH"
     _r_cmd=linkbench-cla
