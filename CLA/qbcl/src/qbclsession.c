@@ -1498,6 +1498,28 @@ static void defaultTransportParams(const QbclConfig *cfg,
 	params->initial_max_stream_data_uni = (uint64_t) cfg->txWindowBytes;
 	params->initial_max_data = (uint64_t) cfg->txWindowBytes;
 	params->max_idle_timeout = (ngtcp2_tstamp) cfg->idleSec * NGTCP2_SECONDS;
+
+	/* -a packets:ms longer than max_ack_delay: the peer must know, for
+	 * its probe timeout, and ngtcp2 waits no longer than it says. */
+	if ((ngtcp2_duration) cfg->ackDelayMs * NGTCP2_MILLISECONDS >
+			params->max_ack_delay)
+	{
+		params->max_ack_delay = (ngtcp2_duration) cfg->ackDelayMs *
+				NGTCP2_MILLISECONDS;
+	}
+}
+
+/*
+ * The ACK delay is a setting of an ngtcp2 patched for it, whose settings
+ * are at version 6 (stock ngtcp2 stops at 5).
+ */
+int qbclAckDelayAvailable(void)
+{
+#ifdef NGTCP2_SETTINGS_V6
+	return 1;
+#else
+	return 0;
+#endif
 }
 
 /*
@@ -2346,6 +2368,10 @@ static int qbclEngineConnect(QbclSession *s, const char *nodeId,
 	settings.initial_ts = qbclNow();
 	settings.cc_algo = ccAlgo(&s->cfg);
 	settings.ack_thresh = (size_t) s->cfg.ackThresh;
+#ifdef NGTCP2_SETTINGS_V6
+	settings.ack_delay = (ngtcp2_duration) s->cfg.ackDelayMs *
+			NGTCP2_MILLISECONDS;
+#endif
 	defaultTransportParams(&s->cfg, &params);
 	setCallbacks(&callbacks, 0);
 	ngtcp2_path_storage_init(&ps, (struct sockaddr *) &qc->local,
@@ -3521,6 +3547,10 @@ static QbclConn *acceptConn(QbclSession *s, const uint8_t *pkt, size_t pktlen,
 	settings.initial_ts = qbclNow();
 	settings.cc_algo = ccAlgo(&s->cfg);
 	settings.ack_thresh = (size_t) s->cfg.ackThresh;
+#ifdef NGTCP2_SETTINGS_V6
+	settings.ack_delay = (ngtcp2_duration) s->cfg.ackDelayMs *
+			NGTCP2_MILLISECONDS;
+#endif
 	defaultTransportParams(&s->cfg, &params);
 	params.original_dcid = hd.dcid;
 #if NGTCP2_VERSION_NUM >= 0x010000

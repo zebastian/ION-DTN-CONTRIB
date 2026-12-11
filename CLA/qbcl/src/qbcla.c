@@ -144,8 +144,14 @@ static int parsePolicy(const char *arg)
  *   -I <seconds>   end a session that carries no bundle for this long
  *                  (default 0: never)
  *   -G <cc>        congestion control: reno, cubic (default) or bbr
- *   -a <packets>   acknowledge after this many packets that ask for it
- *                  (default 2)
+ *   -a <packets>[:<ms>]
+ *                  acknowledge after this many packets that ask for it
+ *                  (default 2), or after ms (1-16383) when fewer came,
+ *                  advertised as max_ack_delay where above its 25 ms;
+ *                  without ms, ngtcp2 waits an eighth of the RTT, which
+ *                  on a short path with a narrow return link sends an
+ *                  ACK for nearly every packet of a paced sender.  ms
+ *                  needs an ngtcp2 that has the setting
  *
  * Scans the options in argv[1..argc-2]; ION appends the duct name as the
  * final argument (the host), which the caller consumes.
@@ -280,11 +286,48 @@ int parseQbclArgs(int argc, char *argv[], QbclConfig *cfg)
 		}
 		else if (strcmp(argv[i], "-a") == 0 && i + 1 < argc)
 		{
-			if (contribParseInt(argv[++i], 1, 1000,
+			char packets[16];
+			const char *colon;
+			size_t len;
+
+			i++;
+			colon = strchr(argv[i], ':');
+			len = colon ? (size_t) (colon - argv[i]) : strlen(argv[i]);
+			if (len >= sizeof(packets))
+			{
+				putErrmsg("qbcla: bad -a packets.", argv[i]);
+				return -1;
+			}
+
+			memcpy(packets, argv[i], len);
+			packets[len] = '\0';
+			if (contribParseInt(packets, 1, 1000,
 					    &cfg->ackThresh) < 0)
 			{
 				putErrmsg("qbcla: bad -a packets.", argv[i]);
 				return -1;
+			}
+
+			/* packets:ms waits ms before acknowledging fewer;
+			 * RFC 9000 18.2 keeps max_ack_delay below 2^14 ms. */
+			cfg->ackDelayMs = 0;
+			if (colon != NULL)
+			{
+				if (!qbclAckDelayAvailable())
+				{
+					putErrmsg("qbcla: this ngtcp2 cannot "
+						  "set the ACK delay.",
+							argv[i]);
+					return -1;
+				}
+
+				if (contribParseInt(colon + 1, 1, 16383,
+						    &cfg->ackDelayMs) < 0)
+				{
+					putErrmsg("qbcla: bad -a ms.",
+							argv[i]);
+					return -1;
+				}
 			}
 		}
 		else if (strcmp(argv[i], "-G") == 0 && i + 1 < argc)
@@ -1111,7 +1154,7 @@ int main(int argc, char *argv[])
 		     "[-N nodeid] [-A alpn] "
 		     "[-t idlesec] [-M mru[:window]] [-W count[:bytes]] "
 		     "[-L count] [-I idlesec] [-G reno|cubic|bbr] "
-		     "[-a packets] [-r bytes] [-w bytes] <host[:port]>");
+		     "[-a packets[:ms]] [-r bytes] [-w bytes] <host[:port]>");
 		PUTS("  -G chooses the congestion control (default cubic); "
 		     "bbr keeps far more of a link with random loss, cubic "
 		     "more of a long link that fades.");

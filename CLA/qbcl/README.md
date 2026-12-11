@@ -398,16 +398,25 @@ Pacing does not raise what a peer may send ahead, which the receiver's
 reception pool bounds (see Bundle size).
 
 **Acknowledgements.**  A session acknowledges after every second packet
-that asks for it, as RFC 9000 13.2.2 advises, or once the max_ack_delay it
-advertises (25 ms) has passed; a packet that arrives out of order is
-acknowledged at once.  `-a packets` raises the count, which RFC 9000 leaves
-to what a receiver knows of the network: a link whose return direction is
-much narrower than its data direction, such as a spacecraft's uplink, then
-carries fewer acknowledgements.  It governs what a node acknowledges, so the
-end that receives the bundles needs it.  Over `misc/linkbench`'s links `-a 8`
-left the return direction a quarter to a third of what it carried, half on a
-2 Mbit/s link, where max_ack_delay passes first, and no link kept less of its
-rate.
+that asks for it, as RFC 9000 13.2.2 advises, or once an eighth of the
+smoothed RTT, at most the max_ack_delay it advertises (25 ms), has passed;
+a packet that arrives out of order is acknowledged at once.  `-a packets`
+raises the count, which RFC 9000 leaves to what a receiver knows of the
+network: a link whose return direction is much narrower than its data
+direction, such as a spacecraft's uplink, then carries fewer
+acknowledgements.  It governs what a node acknowledges, so the end that
+receives the bundles needs it.  Over `misc/linkbench`'s links `-a 8` left
+the return direction a quarter to a third of what it carried, half on a
+2 Mbit/s link, where the delay passes first, and no link kept less of its
+rate.  On a short path the eighth of the RTT passes before the count fills,
+and a paced sender's packets are acknowledged nearly one by one;
+`-a packets:ms` waits ms instead, from 1 to 16383, and advertises an ms
+above 25 as max_ack_delay, which the peer's probe timeout must allow for.
+Over linkbench's leo-s link (2 Mbit/s, 64 kbit/s back, a 10 ms round trip)
+`-a 10:1` left every controller 56% of the rate, `-a 10:25` 85 to 89%.  ms
+needs an ngtcp2 that lets the ACK delay be set, such as the `cruise-cc`
+branch of github.com/zebastian/ngtcp2; stock ngtcp2 does not, and qbcla
+refuses ms then.
 
 **Packets.**  Bundles share packets: where one bundle's octets do not fill a
 packet - a small bundle, the tail of a large one, or as much as its stream

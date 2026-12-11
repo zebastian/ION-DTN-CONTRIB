@@ -161,6 +161,7 @@ typedef struct
 	int	 sessIdleSec;  /* -I: end a session idle this long; 0: never. */
 	int	 ccAlgo;       /* -G: the congestion controller, a QBCL_CC_. */
 	int	 ackThresh;    /* -a: acknowledge after this many packets. */
+	int	 ackDelayMs;   /* -a packets:ms: or after this long; 0: ngtcp2's. */
 	int	 nodeIdPolicy; /* -E: a QBCL_POL_ value. */
 	int	 ekuPolicy;    /* -B: id-kp-bundleSecurity, a QBCL_POL_. */
 

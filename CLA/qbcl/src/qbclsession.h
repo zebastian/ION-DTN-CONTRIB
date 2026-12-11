@@ -70,6 +70,12 @@ typedef void (*QbclXmitFn)(Object bundle, int succeeded);
  */
 uvast qbclConnFootprint(const QbclConfig *cfg);
 
+/*
+ * Whether the ngtcp2 qbcla is built against lets the ACK delay be set
+ * (-a packets:ms).
+ */
+int qbclAckDelayAvailable(void);
+
 QbclSession *qbclEngineStart(const QbclConfig *cfg, const QbclRxOps *rx,
 		QbclXmitFn done);
 
