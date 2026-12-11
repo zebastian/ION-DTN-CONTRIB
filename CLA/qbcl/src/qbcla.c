@@ -143,7 +143,8 @@ static int parsePolicy(const char *arg)
  *   -L <count>     connections open at once (default 64)
  *   -I <seconds>   end a session that carries no bundle for this long
  *                  (default 0: never)
- *   -G <cc>        congestion control: reno, cubic (default) or bbr
+ *   -G <cc>        congestion control: reno, cubic (default), bbr, or,
+ *                  where ngtcp2 has it, cruise
  *   -a <packets>[:<ms>]
  *                  acknowledge after this many packets that ask for it
  *                  (default 2), or after ms (1-16383) when fewer came,
@@ -335,7 +336,7 @@ int parseQbclArgs(int argc, char *argv[], QbclConfig *cfg)
 			int cc;
 
 			i++;
-			for (cc = QBCL_CC_CUBIC; cc <= QBCL_CC_BBR; cc++)
+			for (cc = QBCL_CC_CUBIC; cc <= QBCL_CC_LAST; cc++)
 			{
 				if (strcmp(argv[i], qbclCcName(cc)) == 0)
 				{
@@ -343,9 +344,17 @@ int parseQbclArgs(int argc, char *argv[], QbclConfig *cfg)
 				}
 			}
 
-			if (cc > QBCL_CC_BBR)
+			if (cc > QBCL_CC_LAST)
 			{
 				putErrmsg("qbcla: bad -G congestion control.",
+						argv[i]);
+				return -1;
+			}
+
+			if (!qbclCcAvailable(cc))
+			{
+				putErrmsg("qbcla: this ngtcp2 has no such "
+					  "congestion control.",
 						argv[i]);
 				return -1;
 			}
@@ -1153,7 +1162,7 @@ int main(int argc, char *argv[])
 		     "[-n] [-E require|prefer|none] [-B require|prefer|none] "
 		     "[-N nodeid] [-A alpn] "
 		     "[-t idlesec] [-M mru[:window]] [-W count[:bytes]] "
-		     "[-L count] [-I idlesec] [-G reno|cubic|bbr] "
+		     "[-L count] [-I idlesec] [-G reno|cubic|bbr|cruise] "
 		     "[-a packets[:ms]] [-r bytes] [-w bytes] <host[:port]>");
 		PUTS("  -G chooses the congestion control (default cubic); "
 		     "bbr keeps far more of a link with random loss, cubic "

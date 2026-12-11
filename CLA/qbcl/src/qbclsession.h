@@ -71,6 +71,12 @@ typedef void (*QbclXmitFn)(Object bundle, int succeeded);
 uvast qbclConnFootprint(const QbclConfig *cfg);
 
 /*
+ * Whether the ngtcp2 qbcla is built against has the congestion
+ * controller ccAlgo, a QBCL_CC_ value.
+ */
+int qbclCcAvailable(int ccAlgo);
+
+/*
  * Whether the ngtcp2 qbcla is built against lets the ACK delay be set
  * (-a packets:ms).
  */

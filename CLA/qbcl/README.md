@@ -372,7 +372,8 @@ handshake are logged at most once a second, since a peer repeats its Initial
 while it waits.
 
 **Congestion control and pacing.**  `-G` chooses every session's congestion
-controller among ngtcp2's: `cubic` (the default), `reno` or `bbr`.  CUBIC
+controller among ngtcp2's: `cubic` (the default), `reno`, `bbr` or, where
+ngtcp2 has it, `cruise`.  CUBIC
 and Reno read every lost packet as congestion, so the random loss of a radio
 link holds them far below its rate; BBR paces at the bandwidth it measures.
 A link that fades, losing everything for a while at a time as rain or
@@ -384,6 +385,14 @@ and more only of an optical downlink that fades for milliseconds at a time
 is BBR v2; 1.0 dropped v1 and kept the v2 line under
 the name BBR, so `-G bbr` takes v2 either way.  The controller governs what
 a node sends, so a link that needs `bbr` both ways needs it at both ends.
+`cruise` is for a link in space that one flow has to itself: Cruise reads
+loss as noise or a fade and paces at the highest rate the link has proven
+within several seconds, holding it through fades.  Over `misc/linkbench`'s
+links with `-a 8:25` it kept 85% of the rate on average, against 68% for
+`bbr` and 60% for `cubic`; on the lunar link 76% against 42% and 50%.  On a
+shared path it takes whatever rate it can prove, so it suits only a
+dedicated link.  Stock ngtcp2 does not have it; the `cruise-cc` branch of
+github.com/zebastian/ngtcp2 does.
 Whatever the controller, packets are paced: each pass of the I/O loop
 writes at most ngtcp2's send quantum for a connection and then lets ngtcp2
 set when the next packet may leave, so a window's worth does not go out in

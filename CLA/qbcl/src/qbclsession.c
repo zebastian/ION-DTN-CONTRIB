@@ -1525,8 +1525,29 @@ int qbclAckDelayAvailable(void)
 /*
  * The congestion controller -G chose.  ngtcp2 before 1.0 had BBR v1
  * and v2 side by side, as BBR and BBR2; 1.0 dropped v1 and kept the v2
- * line, under the name BBR, so -G bbr takes v2 either way.
+ * line, under the name BBR, so -G bbr takes v2 either way.  Cruise is in
+ * an ngtcp2 that defines NGTCP2_CC_ALGO_CRUISE as a macro, as one patched
+ * for it does; qbcla takes it only then (qbclCcAvailable).
  */
+
+int qbclCcAvailable(int ccAlgo)
+{
+	switch (ccAlgo)
+	{
+	case QBCL_CC_CUBIC:
+	case QBCL_CC_RENO:
+	case QBCL_CC_BBR:
+		return 1;
+
+#ifdef NGTCP2_CC_ALGO_CRUISE
+	case QBCL_CC_CRUISE:
+		return 1;
+#endif
+
+	default:
+		return 0;
+	}
+}
 
 static ngtcp2_cc_algo ccAlgo(const QbclConfig *cfg)
 {
@@ -1540,6 +1561,11 @@ static ngtcp2_cc_algo ccAlgo(const QbclConfig *cfg)
 		return NGTCP2_CC_ALGO_BBR2;
 #else
 		return NGTCP2_CC_ALGO_BBR;
+#endif
+
+#ifdef NGTCP2_CC_ALGO_CRUISE
+	case QBCL_CC_CRUISE:
+		return NGTCP2_CC_ALGO_CRUISE;
 #endif
 
 	default:

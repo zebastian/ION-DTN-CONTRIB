@@ -9,7 +9,7 @@ B<qbcla> B<-c> I<cert> B<-k> I<key> [B<-C> I<cafile>] [B<-R> I<crlfile>]
 [B<-B> B<require>|B<prefer>|B<none>] [B<-N> I<nodeid>] [B<-A> I<alpn>]
 [B<-M> I<mru>[:I<window>]] [B<-W> I<count>[:I<bytes>]] [B<-r> I<bytes>]
 [B<-w> I<bytes>] [B<-t> I<idlesec>] [B<-L> I<count>] [B<-I> I<seconds>]
-[B<-G> B<reno>|B<cubic>|B<bbr>] [B<-a> I<packets>[:I<ms>]]
+[B<-G> B<reno>|B<cubic>|B<bbr>|B<cruise>] [B<-a> I<packets>[:I<ms>]]
 I<host>[:I<port>]
 
 =head1 DESCRIPTION
@@ -231,7 +231,7 @@ address may be under way at once; a fifth is refused the same way.  A session
 this node dialled that ends before it has carried a bundle counts as a
 failed dial, so a busy peer is dialled again only after the backoff.
 
-=item B<-G> B<reno>|B<cubic>|B<bbr>
+=item B<-G> B<reno>|B<cubic>|B<bbr>|B<cruise>
 
 The congestion controller of every session, dialled or accepted: ngtcp2's
 CUBIC, the default, Reno, or BBR (v2; ngtcp2 before 1.0 calls it BBR2).
@@ -241,8 +241,16 @@ rather than congestion.  A link that fades, losing everything for a while at
 a time as rain or scintillation make it, is another matter: over
 F<misc/linkbench>'s links BBR kept less of a long link's rate than CUBIC did,
 24% against 46% at lunar distance, and more only of an optical downlink that
-fades for milliseconds at a time, 21% against 11%.  It governs what this node
-sends, so a link that needs it both ways needs it at both ends.  Packets are paced at the controller's rate
+fades for milliseconds at a time, 21% against 11%.  B<cruise> is for a link
+in space that one flow has to itself: Cruise reads loss as noise or a fade
+and paces at the highest rate the link has proven within several seconds,
+holding it through fades.  Over F<misc/linkbench>'s links, acknowledged
+every 8 packets or after 25 ms, it kept 85% of the rate on average, against
+68% for BBR and 60% for CUBIC.  On a shared path it takes whatever rate it
+can prove, so it suits only a dedicated link.  Stock ngtcp2 does not have
+it; qbcla takes it only when built against an ngtcp2 that does.  It governs
+what this node sends, so a link that needs it both ways needs it at both
+ends.  Packets are paced at the controller's rate
 whichever is chosen, once a first round trip has been measured, so that the
 handshake is not held back.  The start-up message names it.
 

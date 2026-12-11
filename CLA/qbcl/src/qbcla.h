@@ -95,11 +95,17 @@ extern "C" {
  * default, and Reno read every lost packet as congestion; BBR paces at
  * the bandwidth it measures, so it keeps far more of a link whose losses
  * are noise rather than congestion - but less of a long link that fades
- * (misc/linkbench).
+ * (misc/linkbench).  Cruise is made for a link in space that one flow
+ * has to itself: it ignores loss and paces at the highest rate the link
+ * has proven it carries, holding it through fades.  Stock ngtcp2 does not
+ * have it, so it is there only with an ngtcp2 that does
+ * (qbclCcAvailable).
  */
 #define QBCL_CC_CUBIC	      0
 #define QBCL_CC_RENO	      1
 #define QBCL_CC_BBR	      2
+#define QBCL_CC_CRUISE	      3
+#define QBCL_CC_LAST	      QBCL_CC_CRUISE
 
 /*
  * The policies -E and -B choose among.
@@ -202,6 +208,9 @@ static inline const char *qbclCcName(int ccAlgo)
 
 	case QBCL_CC_BBR:
 		return "bbr";
+
+	case QBCL_CC_CRUISE:
+		return "cruise";
 
 	default:
 		return "cubic";
