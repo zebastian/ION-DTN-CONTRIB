@@ -56,6 +56,42 @@ static void testNumbers(void)
 	CHECK(dmxParseIpnEid("ipn:1.2.3", &node, &svc) < 0, "eid 3 parts");
 	CHECK(dmxParseIpnEid("dtn://a/b", &node, &svc) < 0, "eid dtn");
 	CHECK(dmxParseIpnEid("ipn:.1", &node, &svc) < 0, "eid empty node");
+
+	/*
+	 * Only the ipn scheme: the rest of "dtn:1.1" would read as an
+	 * ipn EID.
+	 */
+
+	CHECK(dmxParseIpnEid("dtn:1.1", &node, &svc) < 0, "eid dtn 1.1");
+}
+
+/*
+ * dmxParseIpnEid copies the text after "ipn:" into a 48-byte buffer
+ * and must refuse longer text before the copy.  No text that long is
+ * a valid EID, so the result is -1 either way, and only ASan or
+ * fortify see a copy without the guard.  The longest valid EID, 19
+ * digits on each side of the dot, must still be read.
+ */
+
+static void testEidLength(void)
+{
+	char	 eid[4 + 100 + 1];
+	uint64_t node;
+	uint64_t svc;
+
+	CHECK(dmxParseIpnEid("ipn:9223372036854775807.9223372036854775807",
+			      &node, &svc) == 0 &&
+					node == 9223372036854775807ULL &&
+					svc == 9223372036854775807ULL,
+			"longest eid");
+
+	strcpy(eid, "ipn:");
+	memset(eid + 4, '1', 48);
+	eid[4 + 48] = '\0';
+	CHECK(dmxParseIpnEid(eid, &node, &svc) < 0, "eid of 48 digits");
+	memset(eid + 4, '1', 100);
+	eid[4 + 100] = '\0';
+	CHECK(dmxParseIpnEid(eid, &node, &svc) < 0, "eid of 100 digits");
 }
 
 static void testNames(void)
@@ -142,11 +178,57 @@ static void testRules(void)
 	CHECK(dmxResolve(rules, 0, 42, 0, &svc) == DmxToNowhere, "empty table");
 }
 
+/*
+ * An endpoint takes at most DMX_MAX_RULES rules: the daemons load no
+ * more than that, so a rule past the cap would be stored and then
+ * silently dropped.  A full table refuses a new rule but still lets
+ * its rules change.  The table is static: 1024 rules are too big for
+ * the stack of a test.
+ */
+
+static void testRuleLimit(void)
+{
+	static DmxRule rules[DMX_MAX_RULES];
+	DmxRule	       r;
+	const char    *why = NULL;
+	int	       i;
+
+	for (i = 0; i < DMX_MAX_RULES; i++)
+	{
+		memset(&rules[i], 0, sizeof rules[i]);
+		rules[i].label = (uint32_t) i + 1;
+		rules[i].svc = (uint64_t) i + 1000;
+	}
+
+	memset(&r, 0, sizeof r);
+	r.label = DMX_MAX_RULES + 1;
+	r.svc = 5000;
+	CHECK(dmxCheckRule(rules, DMX_MAX_RULES - 1, -1, &r, 1, &why) == 0,
+			"one short of full: new rule ok");
+	why = NULL;
+	CHECK(dmxCheckRule(rules, DMX_MAX_RULES, -1, &r, 1, &why) < 0 &&
+					why != NULL &&
+					strcmp(why, "too many rules") == 0,
+			"full: new rule refused");
+
+	r = rules[0];
+	r.svc = 5000;
+	CHECK(dmxCheckRule(rules, DMX_MAX_RULES, 0, &r, 1, &why) == 0,
+			"full: change of the first rule ok");
+	r = rules[DMX_MAX_RULES - 1];
+	r.svc = 5000;
+	CHECK(dmxCheckRule(rules, DMX_MAX_RULES, DMX_MAX_RULES - 1, &r, 1,
+			      &why) == 0,
+			"full: change of the last rule ok");
+}
+
 int main(void)
 {
 	testNumbers();
+	testEidLength();
 	testNames();
 	testRules();
+	testRuleLimit();
 	if (failures)
 	{
 		printf("%d failures\n", failures);
