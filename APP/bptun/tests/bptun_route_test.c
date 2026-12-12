@@ -56,6 +56,72 @@ static int streq(const char *a, const char *b)
 	return a != NULL && b != NULL && strcmp(a, b) == 0;
 }
 
+/*
+ * A route's EID is copied into eid[BPTUN_MAX_EID_LEN + 1]: the longest
+ * that fits is taken whole, and one character more is refused and
+ * adds no route.
+ */
+
+static void testEidLength(void)
+{
+	BptunRouteTable t;
+	const char     *err;
+	char		spec[16 + BPTUN_MAX_EID_LEN + 2];
+	const char     *addr = "10.0.0.1=";
+	size_t		addrLen = strlen(addr);
+
+	memset(&t, 0, sizeof t);
+	strcpy(spec, addr);
+	memset(spec + addrLen, 'x', BPTUN_MAX_EID_LEN);
+	spec[addrLen + BPTUN_MAX_EID_LEN] = '\0';
+	CHECK(bptunRouteAdd(&t, spec, &err) == 0 && t.count == 1);
+	CHECK(streq(lookup(&t, v4Packet, "10.0.0.1"), spec + addrLen));
+
+	spec[addrLen + BPTUN_MAX_EID_LEN] = 'x';
+	spec[addrLen + BPTUN_MAX_EID_LEN + 1] = '\0';
+	CHECK(bptunRouteAdd(&t, spec, &err) < 0 && t.count == 1);
+	bptunRouteTableFree(&t);
+}
+
+/*
+ * Only the word "default" makes a default route; any other address of
+ * seven characters is an ordinary host route.
+ */
+
+static void testSevenCharacterAddress(void)
+{
+	BptunRouteTable t;
+	const char     *err;
+
+	memset(&t, 0, sizeof t);
+	CHECK(bptunRouteAdd(&t, "1.2.3.4=ipn:1.1", &err) == 0 && t.count == 1);
+	CHECK(streq(lookup(&t, v4Packet, "1.2.3.4"), "ipn:1.1"));
+	CHECK(lookup(&t, v4Packet, "5.6.7.8") == NULL);
+	bptunRouteTableFree(&t);
+}
+
+/*
+ * Prefix lengths run from 0 to the width of the family's address, both
+ * ends included; the main test refuses /33 and /129.
+ */
+
+static void testPrefixLimits(void)
+{
+	BptunRouteTable t;
+	const char     *err;
+
+	memset(&t, 0, sizeof t);
+	CHECK(bptunRouteAdd(&t, "0.0.0.0/0=ipn:1.1", &err) == 0);
+	CHECK(bptunRouteAdd(&t, "10.0.0.1/32=ipn:2.1", &err) == 0);
+	CHECK(bptunRouteAdd(&t, "fd00::1/128=ipn:3.1", &err) == 0);
+	CHECK(t.count == 3);
+	CHECK(streq(lookup(&t, v4Packet, "10.0.0.1"), "ipn:2.1"));
+	CHECK(streq(lookup(&t, v4Packet, "10.0.0.2"), "ipn:1.1"));
+	CHECK(streq(lookup(&t, v6Packet, "fd00::1"), "ipn:3.1"));
+	CHECK(lookup(&t, v6Packet, "fd00::2") == NULL);
+	bptunRouteTableFree(&t);
+}
+
 int main(void)
 {
 	BptunRouteTable t;
@@ -158,6 +224,10 @@ int main(void)
 
 	bptunRouteTableFree(&t);
 	CHECK(t.routes == NULL && t.count == 0);
+
+	testEidLength();
+	testSevenCharacterAddress();
+	testPrefixLimits();
 
 	if (failures)
 	{
