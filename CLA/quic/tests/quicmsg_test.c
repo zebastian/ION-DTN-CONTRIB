@@ -77,6 +77,14 @@ static void test_xfer_segment(void)
 	 */
 	in.flags = QMSG_FLAG_END;
 	assert(quicMsgEncodeXferSegmentHdr(buf, sizeof(buf), &in) == n - 4);
+
+	/*
+	 * Every segment of a bundle after its first comes without START,
+	 * and the decoder must not look for that field in it either.
+	 */
+	assert(quicMsgDecodeXferSegmentHdr(buf, n - 4, &out) == n - 4);
+	assert(out.flags == QMSG_FLAG_END && out.xferExtLen == 0);
+	assert(out.segmentLength == 4096 && out.bundleLength == 4096);
 }
 
 static void test_xfer_ack(void)
@@ -155,6 +163,86 @@ static void test_wrong_type(void)
 	assert(quicMsgDecodeXferAck(buf, 1, &out) == -1);
 }
 
+/*
+ * buf filled with GUARD before an encode shows any octet the encoder
+ * writes past its cap.
+ */
+#define GUARD 0xa5
+
+/*
+ * Session extension items, which are opaque to the codec.  A SESS_TERM
+ * that carries them is its 7 fixed octets and these 4: 11 octets.
+ */
+static const uint8_t ext[4] = { 'a', 'b', 'c', 'd' };
+
+static void fillGuard(void)
+{
+	memset(buf, GUARD, sizeof(buf));
+}
+
+static void test_exact_room(void)
+{
+	QuicXferAck    ack = { QMSG_FLAG_END, 7, 1, 2 };
+	QuicXferRefuse ref = { QMSG_REFUSE_COMPLETED, 3 };
+	QuicSessTerm   term = { 0, QMSG_TERM_BUSY, ext, sizeof(ext) };
+
+	/*
+	 * quicsession.c gives an encoder exactly the room its message
+	 * needs: XFER_ACK and XFER_REFUSE their fixed sizes, KEEPALIVE one
+	 * octet.  A message that fits exactly is encoded whole, and so is
+	 * one whose extension ends exactly at the cap.
+	 */
+	fillGuard();
+	assert(quicMsgEncodeXferAck(buf, QMSG_XFER_ACK_MAX, &ack) ==
+			QMSG_XFER_ACK_MAX);
+	assert(buf[QMSG_XFER_ACK_MAX] == GUARD);
+	fillGuard();
+	assert(quicMsgEncodeXferRefuse(buf, QMSG_XFER_REFUSE_MAX, &ref) ==
+			QMSG_XFER_REFUSE_MAX);
+	assert(buf[QMSG_XFER_REFUSE_MAX] == GUARD);
+	fillGuard();
+	assert(quicMsgEncodeKeepalive(buf, 1) == 1);
+	assert(buf[1] == GUARD);
+	fillGuard();
+	assert(quicMsgEncodeSessTerm(buf, 11, &term) == 11);
+	assert(buf[11] == GUARD);
+
+	/*
+	 * One octet less is an error, not a shorter message, whether the
+	 * room runs out in a fixed field or in an extension, and nothing
+	 * is written past the cap.
+	 */
+	fillGuard();
+	assert(quicMsgEncodeXferAck(buf, QMSG_XFER_ACK_MAX - 1, &ack) == -1);
+	assert(buf[QMSG_XFER_ACK_MAX - 1] == GUARD);
+	fillGuard();
+	assert(quicMsgEncodeSessTerm(buf, 3, &term) == -1);
+	assert(buf[3] == GUARD);
+	fillGuard();
+	assert(quicMsgEncodeSessTerm(buf, 10, &term) == -1);
+	assert(buf[10] == GUARD);
+}
+
+static void test_extension_past_input(void)
+{
+	QuicSessTerm in = { 0, QMSG_TERM_BUSY, ext, sizeof(ext) };
+	QuicSessTerm out;
+	int	     n;
+
+	n = quicMsgEncodeSessTerm(buf, sizeof(buf), &in);
+	assert(n == 11);
+	assert(quicMsgDecodeSessTerm(buf, n, &out) == n);
+	assert(out.sessExtLen == sizeof(ext));
+	assert(memcmp(out.sessExt, ext, sizeof(ext)) == 0);
+
+	/*
+	 * Extension items that run past the input are not all there yet:
+	 * the decoder asks for more (0) rather than consume more octets
+	 * than it was given and point sessExt past them.
+	 */
+	assert(quicMsgDecodeSessTerm(buf, n - 1, &out) == 0);
+}
+
 int main(void)
 {
 	test_sess_init();
@@ -163,5 +251,7 @@ int main(void)
 	test_small_messages();
 	test_names();
 	test_wrong_type();
+	test_exact_room();
+	test_extension_past_input();
 	return 0;
 }
