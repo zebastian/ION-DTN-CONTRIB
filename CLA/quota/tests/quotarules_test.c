@@ -23,6 +23,21 @@ static int failures = 0;
 		}                                                             \
 	} while (0)
 
+/*
+ * Writes head, then width copies of fill, then tail into buf, for
+ * inputs whose length matters to the byte.
+ */
+static const char *padded(char *buf, const char *head, int fill, size_t width,
+		const char *tail)
+{
+	size_t len = strlen(head);
+
+	memcpy(buf, head, len);
+	memset(buf + len, fill, width);
+	strcpy(buf + len + width, tail);
+	return buf;
+}
+
 /* Numbers */
 
 static int countIs(const char *text, uint64_t want)
@@ -58,6 +73,7 @@ static void testNumbers(void)
 	uint64_t count;
 	uint32_t period;
 	char	 buf[32];
+	char	 rate[72];
 
 	CHECK(countIs("0", 0), "0");
 	CHECK(countIs("1500", 1500), "plain");
@@ -99,6 +115,18 @@ static void testNumbers(void)
 	CHECK(quotaParseRate("/1s", &count, &period) < 0, "no count");
 	CHECK(quotaParseRate("1M/", &count, &period) < 0, "empty timeframe");
 	CHECK(quotaParseRate("1M/1s/1s", &count, &period) < 0, "two slashes");
+
+	/*
+	 * The count is copied into a 64-byte buffer before it is parsed:
+	 * 63 characters still fit, 64 must be refused, not copied.
+	 */
+	CHECK(quotaParseRate(padded(rate, "", '0', 62, "1/1s"), &count,
+			      &period) == 0 &&
+					count == 1 && period == 1,
+			"longest rate count");
+	CHECK(quotaParseRate(padded(rate, "", '0', 63, "1/1s"), &count,
+			      &period) < 0,
+			"rate count too long");
 
 	quotaFormatCount(1000000, buf, sizeof buf);
 	CHECK(strcmp(buf, "1M") == 0, "format M");
@@ -185,26 +213,54 @@ static void testPatterns(void)
 	memset(longText, 'a', sizeof longText - 1);
 	longText[sizeof longText - 1] = '\0';
 	CHECK(patternBad(longText), "too long");
+
+	/*
+	 * Node and service numbers are copied into a 24-byte buffer: 23
+	 * digits (leading zeros allowed) still fit, 24 must be refused.
+	 */
+	CHECK(matches(padded(longText, "ipn:", '0', 22, "7.1"), "ipn:7.1") == 1,
+			"23-digit node");
+	CHECK(patternBad(padded(longText, "ipn:", '0', 23, "7.1")),
+			"24-digit node");
 }
 
 /* Rules */
 
-static int parse(const char *line, QuotaRule *rule, const char **why)
+/*
+ * Splits line into argv, with poison in argv[argc] rather than NULL.
+ * quotaadmin hands quotaParseRule a slice of its token array, so the
+ * slot after the last argument is stale or past the array; a NULL
+ * there would hide a parser that reads it.
+ */
+static int parsePoisoned(const char *line, const char *poison, QuotaRule *rule,
+		const char **why)
 {
 	char  buf[1024];
-	char *argv[32];
+	char  spare[64];
+	char *argv[33]; /* 32 arguments and the poison. */
 	char *save = NULL;
 	char *token;
 	int   argc = 0;
 
 	snprintf(buf, sizeof buf, "%s", line);
+	snprintf(spare, sizeof spare, "%s", poison);
 	for (token = strtok_r(buf, " ", &save); token && argc < 32;
 			token = strtok_r(NULL, " ", &save))
 	{
 		argv[argc++] = token;
 	}
 
+	argv[argc] = spare;
 	return quotaParseRule(argc, argv, rule, why);
+}
+
+/*
+ * "stall" is both a valid EID pattern and an action, so a read past
+ * the last argument changes the outcome of any rule.
+ */
+static int parse(const char *line, QuotaRule *rule, const char **why)
+{
+	return parsePoisoned(line, "stall", rule, why);
 }
 
 static void testRules(void)
@@ -277,6 +333,14 @@ hold 10M stall",
 	CHECK(parse("cam quota/1 hold 1M explode", &rule, &why) < 0,
 			"bad action");
 	CHECK(rule.name[0] == '\0', "failed parse leaves rule alone");
+
+	/* A value or an action must never come from past the last argument. */
+
+	CHECK(parsePoisoned("cam quota/1 src", "ipn:1.*", &rule, &why) < 0,
+			"src value past argc");
+	CHECK(parsePoisoned("cam quota/1 hold 1M", "stall", &rule, &why) == 0 &&
+					rule.action == QuotaDrop,
+			"hold action past argc");
 }
 
 /* Buckets */
@@ -453,6 +517,36 @@ static void testState(void)
 					out.type == QuotaLineOther,
 			"long unknown line");
 	CHECK(quotaFormatStateLine(&in, buf, 10) < 0, "buffer too small");
+
+	/*
+	 * A line is copied into a 1024-byte buffer: 1023 characters still
+	 * fit, 1024 must be refused, not copied.
+	 */
+	CHECK(quotaParseStateLine(padded(longLine, "", 'b', 1023, ""), &out) == 0 &&
+					out.type == QuotaLineOther,
+			"longest line");
+	CHECK(quotaParseStateLine(padded(longLine, "", 'b', 1024, ""), &out) < 0,
+			"line one too long");
+
+	/*
+	 * The name checks are the only length limit before a name is
+	 * copied into out.name, so a long or bad name must fail them.
+	 */
+	CHECK(quotaParseStateLine(padded(longLine, "quota-state 1 ", 'x',
+						  QUOTA_DUCT_LEN, " 1 1"),
+			      &out) == 0 &&
+					strlen(out.name) == QUOTA_DUCT_LEN,
+			"longest header duct");
+	CHECK(quotaParseStateLine(padded(longLine, "quota-state 1 ", 'x', 300,
+						  " 1 1"),
+			      &out) < 0,
+			"header duct too long");
+	CHECK(quotaParseStateLine("c c:m 1 2 3 4 5 6 7 8", &out) < 0,
+			"counters name");
+	CHECK(quotaParseStateLine(padded(longLine, "c ", 'x', 300,
+						  " 1 2 3 4 5 6 7 8"),
+			      &out) < 0,
+			"counters name too long");
 }
 
 int main(void)
