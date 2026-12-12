@@ -41,6 +41,8 @@ static void testArgs(void)
 	char *noValue[] = { "mqttcli", "-c", "broker:8883/node1" };
 	char *unknown[] = { "mqttcli", "-x", "broker:1883/node1" };
 	char *ductFirst[] = { "mqttcli", "broker:1883/node1", "-u", "user" };
+	char *caFileOnly[] = { "mqttcli", "-c", "ca.crt", "broker:8883/node1" };
+	char *caPathOnly[] = { "mqttcli", "-C", "certs", "broker:8883/node1" };
 
 	CHECK(parseMqttArgs(ARGC(ductOnly), ductOnly, &cfg) == 0,
 			"duct name alone");
@@ -59,6 +61,22 @@ static void testArgs(void)
 
 	CHECK(parseMqttArgs(ARGC(tlsOnly), tlsOnly, &cfg) == 0 && cfg.useTls == 1,
 			"-t");
+
+	/*
+	 * A CA file or directory alone must turn TLS on too: otherwise the
+	 * daemon would connect over tcp:// and send its credentials in
+	 * the clear.  "all" above cannot show this, since its -k turns TLS
+	 * on as well.
+	 */
+
+	CHECK(parseMqttArgs(ARGC(caFileOnly), caFileOnly, &cfg) == 0 &&
+					cfg.useTls == 1 &&
+					strcmp(cfg.caFile, "ca.crt") == 0,
+			"-c alone implies TLS");
+	CHECK(parseMqttArgs(ARGC(caPathOnly), caPathOnly, &cfg) == 0 &&
+					cfg.useTls == 1 &&
+					strcmp(cfg.caPath, "certs") == 0,
+			"-C alone implies TLS");
 
 	/* The duct name is never taken for an option's value. */
 
@@ -97,6 +115,45 @@ static void testDuctName(void)
 			"port above 65535");
 }
 
+/*
+ * The host and the topic suffix are copied into buffers of
+ * MQTT_MAX_HOST_LEN and MQTT_MAX_TOPIC_LEN bytes (mqttcli and mqttclo
+ * have hostName[MQTT_MAX_HOST_LEN]).  The longest of each that fits
+ * with its NUL is taken whole; one character more is refused rather
+ * than written past the host buffer or truncated into another topic.
+ */
+
+static void testDuctNameLimits(void)
+{
+	char	    host[MQTT_MAX_HOST_LEN];
+	char	    suffix[MQTT_MAX_TOPIC_LEN];
+	char	    duct[MQTT_MAX_TOPIC_LEN + 32];
+	const char *start = "broker:1883/";
+	size_t	    startLen = strlen(start);
+	int	    port = 0;
+
+	memset(duct, 'h', MQTT_MAX_HOST_LEN - 1);
+	strcpy(duct + MQTT_MAX_HOST_LEN - 1, ":1883/node1");
+	CHECK(parseMqttDuctName(duct, host, &port, suffix) == 0 &&
+					strlen(host) == MQTT_MAX_HOST_LEN - 1,
+			"255-character host");
+	memset(duct, 'h', MQTT_MAX_HOST_LEN);
+	strcpy(duct + MQTT_MAX_HOST_LEN, ":1883/node1");
+	CHECK(parseMqttDuctName(duct, host, &port, suffix) < 0,
+			"256-character host");
+
+	strcpy(duct, start);
+	memset(duct + startLen, 's', MQTT_MAX_TOPIC_LEN - 1);
+	duct[startLen + MQTT_MAX_TOPIC_LEN - 1] = '\0';
+	CHECK(parseMqttDuctName(duct, host, &port, suffix) == 0 &&
+					strcmp(suffix, duct + startLen) == 0,
+			"511-character suffix");
+	memset(duct + startLen, 's', MQTT_MAX_TOPIC_LEN);
+	duct[startLen + MQTT_MAX_TOPIC_LEN] = '\0';
+	CHECK(parseMqttDuctName(duct, host, &port, suffix) < 0,
+			"512-character suffix");
+}
+
 static void testConnection(void)
 {
 	char			  topic[24];
@@ -112,6 +169,18 @@ static void testConnection(void)
 			"topic");
 	CHECK(buildMqttTopic("a-suffix-too-long", topic, sizeof topic) < 0,
 			"topic longer than its buffer");
+
+	/*
+	 * "ion/bundles/" has 12 characters, so an 11-character suffix
+	 * and the NUL fill topic[24] exactly, and 12 do not fit.
+	 */
+
+	CHECK(buildMqttTopic("eleven-char", topic, sizeof topic) == 0,
+			"topic that fills its buffer");
+	CHECK(strcmp(topic, "ion/bundles/eleven-char") == 0,
+			"topic that fills its buffer: whole");
+	CHECK(buildMqttTopic("twelve-chars", topic, sizeof topic) < 0,
+			"topic one character too long");
 
 	buildMqttServerURI("broker", 1883, 0, uri, sizeof uri);
 	CHECK(strcmp(uri, "tcp://broker:1883") == 0, "plain URI");
@@ -135,6 +204,7 @@ int main(void)
 {
 	testArgs();
 	testDuctName();
+	testDuctNameLimits();
 	testConnection();
 	if (failures)
 	{
