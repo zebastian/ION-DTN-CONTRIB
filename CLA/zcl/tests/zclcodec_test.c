@@ -53,6 +53,7 @@ typedef struct
 	int seen[1000]; /* times bundle i arrived */
 	int order[1000];
 	int bad;
+	int failEvery;	/* refuse bundle i if i % failEvery == 0 */
 } Sink;
 
 static int sinkEmit(void *ctx, const unsigned char *bundle, size_t len)
@@ -85,6 +86,11 @@ static int sinkEmit(void *ctx, const unsigned char *bundle, size_t len)
 	{
 		sk->bad++;
 		return 0;
+	}
+
+	if (sk->failEvery > 0 && i % sk->failEvery == 0)
+	{
+		return -1;
 	}
 
 	sk->seen[i]++;
@@ -121,10 +127,11 @@ static void freeCarriers(Carriers *c)
 
 /*
  * Encodes bundles [0, count) cutting a carrier every 'perCarrier'
- * bundles and ending a chunk every 'perChunk' carriers.
+ * bundles and ending a chunk every 'perChunk' carriers, with a zstd
+ * window of 2^windowLog bytes (0: zstd's default).
  */
-static void encode(Carriers *c, int count, int perCarrier, int perChunk,
-		uint64_t streamId)
+static void encodeWindow(Carriers *c, int count, int perCarrier, int perChunk,
+		uint64_t streamId, int windowLog)
 {
 	ZclEnc	       enc;
 	unsigned char  b[2048];
@@ -137,7 +144,7 @@ static void encode(Carriers *c, int count, int perCarrier, int perChunk,
 	int	       first = 0;
 
 	memset(c, 0, sizeof(Carriers));
-	CHECK(zclEncInit(&enc, 3, 0, streamId) == 0, "encoder init");
+	CHECK(zclEncInit(&enc, 3, windowLog, streamId) == 0, "encoder init");
 	for (i = 0; i < count; i++)
 	{
 		blen = makeBundle(i, b, sizeof b);
@@ -165,6 +172,12 @@ static void encode(Carriers *c, int count, int perCarrier, int perChunk,
 	zclEncFree(&enc);
 }
 
+static void encode(Carriers *c, int count, int perCarrier, int perChunk,
+		uint64_t streamId)
+{
+	encodeWindow(c, count, perCarrier, perChunk, streamId, 0);
+}
+
 static ZclRx *newRx(Sink *sk, unsigned int reorderMs)
 {
 	ZclRxLimits lim;
@@ -173,6 +186,55 @@ static ZclRx *newRx(Sink *sk, unsigned int reorderMs)
 	zclRxDefaults(&lim);
 	lim.reorderMs = reorderMs;
 	return zclRxNew(&lim, sinkEmit, sk);
+}
+
+/* Feeds all of 'c', in order, to a new receiver with 'lim'. */
+static void feed(const Carriers *c, const ZclRxLimits *lim, Sink *sk,
+		ZclRxStats *st)
+{
+	ZclRx *rx;
+	int    i;
+
+	memset(sk, 0, sizeof(Sink));
+	memset(st, 0, sizeof(ZclRxStats));
+	rx = zclRxNew(lim, sinkEmit, sk);
+	CHECK(rx != NULL, "receiver");
+	if (rx == NULL)
+	{
+		return;
+	}
+
+	for (i = 0; i < c->n; i++)
+	{
+		zclRxCarrier(rx, c->data[i], c->len[i], 0);
+	}
+
+	zclRxGetStats(rx, st);
+	zclRxFree(rx);
+}
+
+/* Feeds carriers [from, to) of 'c' to 'rx'. */
+static void feedRange(ZclRx *rx, const Carriers *c, int from, int to)
+{
+	int i;
+
+	for (i = from; i < to; i++)
+	{
+		zclRxCarrier(rx, c->data[i], c->len[i], 0);
+	}
+}
+
+/* Puts a fresh CRC into a carrier that a test has changed. */
+static void reseal(unsigned char *carrier, size_t len)
+{
+	uint32_t crc;
+
+	crc = zclCrc32c(0, carrier, 32);
+	crc = zclCrc32c(crc, carrier + ZCL_HDR_LEN, len - ZCL_HDR_LEN);
+	carrier[32] = (unsigned char) (crc >> 24);
+	carrier[33] = (unsigned char) (crc >> 16);
+	carrier[34] = (unsigned char) (crc >> 8);
+	carrier[35] = (unsigned char) crc;
 }
 
 /* Tests */
@@ -193,12 +255,51 @@ static void testHeader(void)
 	buf[ZCL_HDR_LEN + 1] ^= 1;
 	CHECK(zclHeaderGet(buf, sizeof buf, &g) < 0, "payload CRC");
 	buf[ZCL_HDR_LEN + 1] ^= 1;
+
+	/*
+	 * The CRC covers the header as well, so each field below is
+	 * changed with the CRC put right after it: only the check of
+	 * that field can refuse the carrier.
+	 */
+
+	reseal(buf, sizeof buf);
+	CHECK(zclHeaderGet(buf, sizeof buf, &g) == 0, "resealed carrier");
 	buf[5] = 1;
+	reseal(buf, sizeof buf);
 	CHECK(zclHeaderGet(buf, sizeof buf, &g) < 0, "reserved bits");
+	buf[5] = 0;
+	buf[4] = 2;
+	reseal(buf, sizeof buf);
+	CHECK(zclHeaderGet(buf, sizeof buf, &g) < 0, "unknown flag");
+	buf[4] = ZCL_FLAG_END;
+	buf[0] ^= 1;
+	reseal(buf, sizeof buf);
+	CHECK(zclHeaderGet(buf, sizeof buf, &g) < 0, "magic");
 
 	/* CRC-32C check value. */
 	CHECK(zclCrc32c(0, (const unsigned char *) "123456789", 9) == 0xe3069283,
 			"crc32c check value");
+}
+
+static void testLargestCarrier(void)
+{
+	size_t	       len = ZCL_HDR_LEN + ZCL_MAX_CARRIER;
+	unsigned char *buf = calloc(1, len + 1);
+	ZclHeader      h = { 0, 1, 0, 0, ZCL_MAX_CARRIER };
+	ZclHeader      g;
+
+	CHECK(buf != NULL, "alloc");
+	if (buf == NULL)
+	{
+		return;
+	}
+
+	zclHeaderPut(buf, &h, buf + ZCL_HDR_LEN);
+	CHECK(zclHeaderGet(buf, len, &g) == 0, "largest carrier");
+	h.length++;
+	zclHeaderPut(buf, &h, buf + ZCL_HDR_LEN);
+	CHECK(zclHeaderGet(buf, len + 1, &g) < 0, "one byte too large");
+	free(buf);
 }
 
 static void testRoundTrip(void)
@@ -233,6 +334,17 @@ static void testRoundTrip(void)
 
 	zclRxGetStats(rx, &st);
 	CHECK(st.chunksDone == 8, "8 chunks completed");
+	CHECK(st.carriersIn == (uint64_t) c.n && st.carriersBad == 0 &&
+					st.carriersStale == 0 &&
+					st.carriersDropped == 0,
+			"every carrier taken");
+	CHECK(st.bytesIn == out - (size_t) c.n * ZCL_HDR_LEN,
+			"zstd bytes counted");
+	CHECK(st.bundlesOut == 300 && st.bytesOut == in && st.emitFailed == 0,
+			"bundles counted");
+	CHECK(st.chunksLost == 0 && st.chunksCorrupt == 0 &&
+					st.streamsEvicted == 0,
+			"nothing lost");
 	CHECK(out < in / 3, "compresses");
 	printf("round trip: %zu bytes of bundles in %zu bytes of carriers\n",
 			in, out);
@@ -242,11 +354,12 @@ static void testRoundTrip(void)
 
 static void testReorder(void)
 {
-	Carriers c;
-	Sink	 sk;
-	ZclRx	*rx = newRx(&sk, 1000);
-	int	 order[64];
-	int	 i;
+	Carriers   c;
+	Sink	   sk;
+	ZclRx	  *rx = newRx(&sk, 1000);
+	ZclRxStats st;
+	int	   order[64];
+	int	   i;
 
 	encode(&c, 200, 10, 5, 2); /* 20 carriers, 4 chunks */
 	for (i = 0; i < c.n; i++)
@@ -271,8 +384,14 @@ static void testReorder(void)
 		order[i + 10] = t;
 	}
 
+	/*
+	 * Each carrier comes twice.  The copy is stale whether the
+	 * original still waits in the buffer or is decoded already.
+	 */
+
 	for (i = 0; i < c.n; i++)
 	{
+		zclRxCarrier(rx, c.data[order[i]], c.len[order[i]], 10);
 		zclRxCarrier(rx, c.data[order[i]], c.len[order[i]], 10);
 	}
 
@@ -282,6 +401,8 @@ static void testReorder(void)
 		CHECK(sk.seen[i] == 1, "reordered: each once");
 	}
 
+	zclRxGetStats(rx, &st);
+	CHECK(st.carriersStale == (uint64_t) c.n, "reordered: each copy stale");
 	zclRxFree(rx);
 	freeCarriers(&c);
 }
@@ -323,6 +444,7 @@ static void testLoss(void)
 
 	zclRxGetStats(rx, &st);
 	CHECK(st.chunksLost == 1 && st.chunksDone == 3, "one chunk lost");
+	CHECK(st.carriersDropped == 2, "its last two carriers dropped undecoded");
 
 	/* The lost carrier turning up late changes nothing. */
 	zclRxCarrier(rx, c.data[lost], c.len[lost], 700);
@@ -418,11 +540,14 @@ static void testCorruptAndDup(void)
 
 static void testStreams(void)
 {
-	Carriers a;
-	Carriers b;
-	Sink	 sk;
-	ZclRx	*rx = newRx(&sk, 500);
-	int	 i;
+	Carriers    a;
+	Carriers    b;
+	Carriers    c;
+	Sink	    sk;
+	ZclRx	   *rx = newRx(&sk, 500);
+	ZclRxLimits lim;
+	ZclRxStats  st;
+	int	    i;
 
 	/* A restarted sender: same chunk numbers, new stream id. */
 
@@ -440,8 +565,59 @@ static void testStreams(void)
 
 	CHECK(sk.count == 100, "both streams delivered");
 	zclRxFree(rx);
+
+	/* Two senders at once, with room for just the two of them. */
+
+	memset(&sk, 0, sizeof sk);
+	zclRxDefaults(&lim);
+	lim.maxStreams = 2;
+	rx = zclRxNew(&lim, sinkEmit, &sk);
+	for (i = 0; i < a.n; i++)
+	{
+		zclRxCarrier(rx, a.data[i], a.len[i], 0);
+		zclRxCarrier(rx, b.data[i], b.len[i], 0);
+	}
+
+	zclRxGetStats(rx, &st);
+	CHECK(sk.count == 100 && st.streamsEvicted == 0, "interleaved streams");
+	zclRxFree(rx);
+
+	/*
+	 * A third sender takes the place of the one heard from least
+	 * recently, and what that one had buffered is dropped.  Here
+	 * both were heard from since they began, a before b.
+	 */
+
+	encode(&c, 50, 10, 5, 13);
+	memset(&sk, 0, sizeof sk);
+	rx = zclRxNew(&lim, sinkEmit, &sk);
+	feedRange(rx, &a, 0, 1);
+	feedRange(rx, &b, 0, 1);
+	feedRange(rx, &a, 2, 3); /* waits for a1 */
+	feedRange(rx, &b, 1, 2);
+	feedRange(rx, &c, 0, c.n);
+	feedRange(rx, &b, 2, b.n);
+	zclRxGetStats(rx, &st);
+	CHECK(sk.count == 10 + 50 + 50, "the head of a, b, c delivered");
+	CHECK(st.streamsEvicted == 1 && st.carriersDropped == 1, "a evicted");
+	zclRxFree(rx);
+
+	/* Here a was not heard from since it began. */
+
+	memset(&sk, 0, sizeof sk);
+	rx = zclRxNew(&lim, sinkEmit, &sk);
+	feedRange(rx, &a, 0, 1);
+	feedRange(rx, &b, 0, 2);
+	feedRange(rx, &c, 0, c.n);
+	feedRange(rx, &b, 2, b.n);
+	zclRxGetStats(rx, &st);
+	CHECK(sk.count == 10 + 50 + 50 && st.streamsEvicted == 1 &&
+					st.carriersDropped == 0,
+			"a evicted, not heard from since it began");
+	zclRxFree(rx);
 	freeCarriers(&a);
 	freeCarriers(&b);
+	freeCarriers(&c);
 }
 
 static void testLimits(void)
@@ -493,6 +669,200 @@ static void testLimits(void)
 	freeCarriers(&c);
 }
 
+static void testChunkOut(void)
+{
+	Carriers    c;
+	Sink	    sk;
+	ZclRxLimits lim;
+	ZclRxStats  st;
+	uint64_t    total = 0;
+	int	    i;
+
+	/*
+	 * maxChunkOut bounds what one chunk decompresses to.  A chunk
+	 * of exactly that size passes; with a byte less its second
+	 * carrier is refused, although each carrier alone would fit.
+	 */
+
+	encode(&c, 20, 10, 2, 11); /* 2 carriers, 1 chunk */
+	for (i = 0; i < 20; i++)
+	{
+		unsigned char b[2048];
+
+		total += ZCL_REC_HDR_LEN + makeBundle(i, b, sizeof b);
+	}
+
+	zclRxDefaults(&lim);
+	lim.maxChunkOut = total;
+	feed(&c, &lim, &sk, &st);
+	CHECK(sk.count == 20 && st.chunksDone == 1 && st.chunksCorrupt == 0,
+			"chunk at the limit");
+	lim.maxChunkOut = total - 1;
+	feed(&c, &lim, &sk, &st);
+	CHECK(sk.count == 10 && st.chunksDone == 0 && st.chunksCorrupt == 1,
+			"chunk over the limit");
+	freeCarriers(&c);
+}
+
+static void testWindow(void)
+{
+	Carriers    c;
+	Sink	    sk;
+	ZclRxLimits lim;
+	ZclRxStats  st;
+
+	/*
+	 * windowLogMax bounds the zstd window, and so the memory of
+	 * each stream; a sender's windowLog must fit within it.
+	 */
+
+	zclRxDefaults(&lim);
+	lim.windowLogMax = 10;
+	encodeWindow(&c, 20, 10, 2, 15, 10);
+	feed(&c, &lim, &sk, &st);
+	CHECK(sk.count == 20 && st.chunksCorrupt == 0, "window within the limit");
+	freeCarriers(&c);
+	encodeWindow(&c, 20, 10, 2, 16, 11);
+	feed(&c, &lim, &sk, &st);
+	CHECK(sk.count == 0 && st.chunksCorrupt == 1, "window over the limit");
+	freeCarriers(&c);
+}
+
+/*
+ * Big bundle k: pseudo-random, so it does not compress, and larger
+ * than zstd's 128 KiB buffers, so the encoder's output grows several
+ * times and the receiver takes each record in pieces.
+ */
+
+#define BIG_CAP 310000
+
+static size_t makeBig(int k, unsigned char *buf)
+{
+	uint32_t x = 0x9e3779b9u + (uint32_t) k;
+	size_t	 len = 300000 + 1000 * (size_t) k;
+	size_t	 i;
+
+	for (i = 0; i < len; i++)
+	{
+		x ^= x << 13;
+		x ^= x >> 17;
+		x ^= x << 5;
+		buf[i] = (unsigned char) x;
+	}
+
+	return len;
+}
+
+typedef struct
+{
+	unsigned char *want;
+	int	       count;
+	int	       bad;
+} BigSink;
+
+static int bigEmit(void *ctx, const unsigned char *bundle, size_t len)
+{
+	BigSink *sk = (BigSink *) ctx;
+
+	if (len != makeBig(sk->count, sk->want) ||
+			memcmp(sk->want, bundle, len) != 0)
+	{
+		sk->bad++;
+	}
+
+	sk->count++;
+	return 0;
+}
+
+static void testBigBundles(void)
+{
+	ZclEnc	       enc;
+	ZclRxLimits    lim;
+	ZclRx	      *rx;
+	ZclRxStats     st;
+	BigSink	       sk = { NULL, 0, 0 };
+	unsigned char *b = malloc(BIG_CAP);
+	unsigned char *carrier;
+	size_t	       len;
+	uint64_t       total = 0;
+	int	       k;
+
+	sk.want = malloc(BIG_CAP);
+	zclRxDefaults(&lim);
+	rx = zclRxNew(&lim, bigEmit, &sk);
+	CHECK(b != NULL && sk.want != NULL && rx != NULL, "alloc");
+	if (b == NULL || sk.want == NULL || rx == NULL)
+	{
+		zclRxFree(rx);
+		free(sk.want);
+		free(b);
+		return;
+	}
+
+	/* Bundle 0 in one carrier, 1 and 2 in one that ends the chunk. */
+
+	CHECK(zclEncInit(&enc, 3, 0, 12) == 0, "init");
+	for (k = 0; k < 3; k++)
+	{
+		len = makeBig(k, b);
+		total += len;
+		CHECK(zclEncAdd(&enc, b, len) == 0, "add big bundle");
+		if (k != 1)
+		{
+			CHECK(zclEncCut(&enc, k == 2, &carrier, &len) == 1,
+					"cut");
+			CHECK(len > 300000, "random data does not compress");
+			CHECK(zclRxCarrier(rx, carrier, len, 0) == 0, "accept");
+			free(carrier);
+		}
+	}
+
+	zclEncFree(&enc);
+	zclRxGetStats(rx, &st);
+	CHECK(sk.count == 3 && sk.bad == 0, "big bundles delivered");
+	CHECK(st.bundlesOut == 3 && st.bytesOut == total && st.chunksDone == 1,
+			"big bundles counted");
+	zclRxFree(rx);
+	free(sk.want);
+	free(b);
+}
+
+static void testEmitFailed(void)
+{
+	Carriers   c;
+	Sink	   sk;
+	ZclRx	  *rx = newRx(&sk, 500);
+	ZclRxStats st;
+	uint64_t   bytes = 0;
+	int	   i;
+
+	/* A bundle the emit function refuses is lost alone. */
+
+	sk.failEvery = 3;
+	encode(&c, 30, 10, 3, 14);
+	for (i = 0; i < c.n; i++)
+	{
+		zclRxCarrier(rx, c.data[i], c.len[i], 0);
+	}
+
+	for (i = 0; i < 30; i++)
+	{
+		unsigned char b[2048];
+
+		if (i % 3 != 0)
+		{
+			bytes += makeBundle(i, b, sizeof b);
+		}
+	}
+
+	zclRxGetStats(rx, &st);
+	CHECK(sk.count == 20 && st.emitFailed == 10, "refused bundles counted");
+	CHECK(st.bundlesOut == 20 && st.bytesOut == bytes && st.chunksDone == 1,
+			"the others delivered");
+	zclRxFree(rx);
+	freeCarriers(&c);
+}
+
 static void testAbort(void)
 {
 	ZclEnc	       enc;
@@ -500,6 +870,8 @@ static void testAbort(void)
 	unsigned char *carrier;
 	size_t	       len;
 	ZclHeader      h;
+	Sink	       sk;
+	ZclRx	      *rx;
 
 	CHECK(zclEncInit(&enc, 1, 0, 9) == 0, "init");
 	CHECK(zclEncAdd(&enc, b, makeBundle(0, b, sizeof b)) == 0, "add");
@@ -527,6 +899,59 @@ static void testAbort(void)
 					h.flags == ZCL_FLAG_END,
 			"END carrier");
 	free(carrier);
+	zclEncFree(&enc);
+
+	/* What is sent after an abort decodes without the aborted bundle. */
+
+	CHECK(zclEncInit(&enc, 1, 0, 9) == 0, "init");
+	CHECK(zclEncAdd(&enc, b, makeBundle(0, b, sizeof b)) == 0, "add");
+	zclEncAbort(&enc);
+	CHECK(zclEncAdd(&enc, b, makeBundle(1, b, sizeof b)) == 0, "add");
+	CHECK(zclEncCut(&enc, 1, &carrier, &len) == 1, "cut");
+	rx = newRx(&sk, 500);
+	zclRxCarrier(rx, carrier, len, 0);
+	CHECK(sk.count == 1 && sk.seen[1] == 1 && sk.bad == 0,
+			"only the bundle after the abort");
+	zclRxFree(rx);
+	free(carrier);
+	zclEncFree(&enc);
+}
+
+static void testEncCounters(void)
+{
+	ZclEnc	       enc;
+	unsigned char  b[2048];
+	unsigned char *carrier;
+	size_t	       len;
+	size_t	       l0;
+	size_t	       l1;
+	size_t	       l2;
+
+	/*
+	 * zclo cuts a carrier by pendingIn and ends a chunk by
+	 * chunkIn, so both must count what was added.
+	 */
+
+	CHECK(zclEncInit(&enc, 1, 0, 9) == 0, "init");
+	l0 = makeBundle(0, b, sizeof b);
+	CHECK(zclEncAdd(&enc, b, l0) == 0, "add");
+	l1 = makeBundle(1, b, sizeof b);
+	CHECK(zclEncAdd(&enc, b, l1) == 0, "add");
+	CHECK(enc.pendingIn == l0 + l1 && enc.chunkIn == l0 + l1, "two added");
+	CHECK(zclEncCut(&enc, 0, &carrier, &len) == 1, "cut");
+	free(carrier);
+	CHECK(enc.pendingIn == 0 && enc.chunkIn == l0 + l1, "after a cut");
+	l2 = makeBundle(2, b, sizeof b);
+	CHECK(zclEncAdd(&enc, b, l2) == 0, "add");
+	CHECK(enc.pendingIn == l2 && enc.chunkIn == l0 + l1 + l2, "one more");
+	CHECK(zclEncCut(&enc, 1, &carrier, &len) == 1, "cut");
+	free(carrier);
+	CHECK(enc.pendingIn == 0 && enc.chunkIn == 0 && !enc.inChunk,
+			"after the end of the chunk");
+	CHECK(zclEncAdd(&enc, b, l2) == 0, "add");
+	zclEncAbort(&enc);
+	CHECK(enc.pendingIn == 0 && enc.chunkIn == 0 && !enc.inChunk,
+			"after an abort");
 	zclEncFree(&enc);
 }
 
@@ -730,6 +1155,7 @@ static void testBundleInfo(void)
 int main(void)
 {
 	testHeader();
+	testLargestCarrier();
 	testBundleInfo();
 	testRoundTrip();
 	testReorder();
@@ -739,7 +1165,12 @@ int main(void)
 	testCorruptAndDup();
 	testStreams();
 	testLimits();
+	testChunkOut();
+	testWindow();
+	testBigBundles();
+	testEmitFailed();
 	testAbort();
+	testEncCounters();
 	if (failures)
 	{
 		printf("%d failure(s)\n", failures);
