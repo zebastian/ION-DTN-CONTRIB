@@ -303,14 +303,80 @@ static void test_xfer_length_ext(void)
 	assert(tcpv4MsgEncodeXferLengthExt(ext, 4, 1) == -1);
 }
 
+/*
+ * The session code encodes each message into a buffer of just its
+ * size - a KEEPALIVE into one octet, an XFER_ACK into eighteen - so a
+ * message that exactly fills its buffer must be encoded, and one that
+ * is an octet too long for it must not.
+ */
+
+static void test_encode_exact_fit(void)
+{
+	const char   *nodeId = "ipn:1.0";
+	Tcpv4Contact  contact;
+	Tcpv4XferAck  ack;
+	Tcpv4SessInit init;
+	uint8_t	      keepalive[1];
+	uint8_t	      header[TMSG_CONTACT_LEN];
+	uint8_t	      ackBuf[18];
+	int	      n;
+
+	assert(tcpv4MsgEncodeKeepalive(keepalive, sizeof(keepalive)) == 1);
+
+	memset(&contact, 0, sizeof(contact));
+	contact.version = TMSG_VERSION;
+	assert(tcpv4MsgEncodeContact(header, sizeof(header), &contact) ==
+			TMSG_CONTACT_LEN);
+
+	memset(&ack, 0, sizeof(ack));
+	assert(tcpv4MsgEncodeXferAck(ackBuf, sizeof(ackBuf), &ack) == 18);
+	assert(tcpv4MsgEncodeXferAck(ackBuf, sizeof(ackBuf) - 1, &ack) == -1);
+
+	/*
+	 * A SESS_INIT ends in its extension list, here empty, which is
+	 * written when the buffer is already full: writing nothing into
+	 * a full buffer still fits.
+	 */
+
+	memset(&init, 0, sizeof(init));
+	init.nodeId = (const uint8_t *) nodeId;
+	init.nodeIdLen = (uint16_t) strlen(nodeId);
+	n = tcpv4MsgEncodeSessInit(buf, sizeof(buf), &init);
+	assert(n == 21 + (int) strlen(nodeId) + 4);
+	assert(tcpv4MsgEncodeSessInit(buf, (size_t) n, &init) == n);
+}
+
 static void test_encode_overflow(void)
 {
-	Tcpv4XferAck ack;
-	uint8_t	     tiny[4];
+	Tcpv4XferAck  ack;
+	Tcpv4SessInit init;
+	Tcpv4Contact  contact;
+	uint8_t	      tiny[4];
 
 	memset(&ack, 0, sizeof(ack));
 	assert(tcpv4MsgEncodeXferAck(tiny, sizeof(tiny), &ack) == -1);
 	assert(tcpv4MsgEncodeKeepalive(tiny, 0) == -1);
+
+	/*
+	 * A node ID that does not fit fails the whole message rather
+	 * than being left out of it.  The fixed part of this SESS_INIT
+	 * takes 21 of the 25 octets, which leaves room for the 4-octet
+	 * extension list length but not for the 7-octet node ID before
+	 * it.  Without the node ID the message would still be 25 octets
+	 * long, and its node ID length would count octets that are not
+	 * there.
+	 */
+
+	memset(&init, 0, sizeof(init));
+	init.nodeId = (const uint8_t *) "ipn:1.0";
+	init.nodeIdLen = 7;
+	assert(tcpv4MsgEncodeSessInit(buf, 25, &init) == -1);
+
+	/* Likewise a contact header whose magic string does not fit. */
+
+	memset(&contact, 0, sizeof(contact));
+	contact.version = TMSG_VERSION;
+	assert(tcpv4MsgEncodeContact(tiny, 3, &contact) == -1);
 }
 
 int main(void)
@@ -325,6 +391,7 @@ int main(void)
 	test_sess_term();
 	test_msg_reject();
 	test_xfer_length_ext();
+	test_encode_exact_fit();
 	test_encode_overflow();
 	return 0;
 }

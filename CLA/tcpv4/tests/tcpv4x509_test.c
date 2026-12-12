@@ -86,6 +86,90 @@ static void test_bundle_eid_malformed(void)
 	assert(tcpv4X509BundleEid(NULL, 0, uri, sizeof uri) < 0);
 }
 
+/*
+ * Write a dtn node ID of exactly len octets, dtn://aa...a/, at p, so
+ * that a string can be made as long as a test needs.
+ */
+
+static void fillNodeId(unsigned char *p, size_t len)
+{
+	memcpy(p, "dtn://", 6);
+	memset(p + 6, 'a', len - 7);
+	p[len - 1] = '/';
+}
+
+/*
+ * DER writes a length of 128 or more in its long form: 0x81 and one
+ * length octet, or 0x82 and two, high octet first.  A node ID can be
+ * that long, and a certificate's extension list usually is, so the
+ * long form is ordinary input rather than an edge case.
+ */
+
+static void test_bundle_eid_long_form(void)
+{
+	unsigned char der[4 + 256];
+	char	      uri[256 + 1];
+
+	/* 128 octets, the shortest string that needs the long form. */
+
+	der[0] = 0x16;
+	der[1] = 0x81;
+	der[2] = 0x80;
+	fillNodeId(der + 3, 128);
+	assert(tcpv4X509BundleEid(der, 3 + 128, uri, sizeof uri) == 0);
+	assert(strlen(uri) == 128 && memcmp(uri, der + 3, 128) == 0);
+
+	/*
+	 * 256 octets take two length octets, 0x01 0x00, which make 256
+	 * only when the first is read as the high one.
+	 */
+
+	der[1] = 0x82;
+	der[2] = 0x01;
+	der[3] = 0x00;
+	fillNodeId(der + 4, 256);
+	assert(tcpv4X509BundleEid(der, sizeof der, uri, sizeof uri) == 0);
+	assert(strlen(uri) == 256 && memcmp(uri, der + 4, 256) == 0);
+
+	/*
+	 * 0x80 on its own is BER's indefinite length, which DER does
+	 * not allow; it is not a short length of 128.
+	 */
+
+	der[1] = 0x80;
+	fillNodeId(der + 2, 128);
+	assert(tcpv4X509BundleEid(der, 2 + 128, uri, sizeof uri) < 0);
+}
+
+/*
+ * A string ends within what holds it: within the value handed over,
+ * and within the [0] wrapper around it when there is one.
+ */
+
+static void test_bundle_eid_bounds(void)
+{
+	static const unsigned char cut[] = { 0x16, 0x08, 'i', 'p', 'n', ':',
+		'1', '.', '0', 'X' };
+	static const unsigned char outgrown[] = { 0xA0, 0x05, 0x16, 0x07, 'i',
+		'p', 'n', ':', '1', '.', '0' };
+	char			   uri[64];
+
+	/*
+	 * Eight octets claimed and seven handed over.  The 'X' lies just
+	 * past the value, where a decoder that misjudged the end would
+	 * read it as the node ID's eighth character.
+	 */
+
+	assert(tcpv4X509BundleEid(cut, sizeof cut - 1, uri, sizeof uri) < 0);
+
+	/*
+	 * A string of seven octets in a wrapper of five ends past the
+	 * wrapper, though not past the buffer.
+	 */
+
+	assert(tcpv4X509BundleEid(outgrown, sizeof outgrown, uri, sizeof uri) < 0);
+}
+
 static void test_is_node_id(void)
 {
 	/*
@@ -103,6 +187,11 @@ static void test_is_node_id(void)
 	assert(tcpv4X509IsNodeId("dtn://node/"));
 	assert(tcpv4X509IsNodeId("dtn:none"));
 	assert(!tcpv4X509IsNodeId("dtn://node/service"));
+
+	/* With no node in it, the shortest form of each names nothing. */
+
+	assert(!tcpv4X509IsNodeId("ipn:.0"));
+	assert(!tcpv4X509IsNodeId("dtn://"));
 
 	/*
 	 * A scheme this code has no rule for is left in play, so
@@ -211,11 +300,62 @@ static void test_has_extension(void)
 	assert(!tcpv4X509HasExtension(extensions, sizeof extensions, keyUsage, 2));
 }
 
+/*
+ * A certificate's extension list usually runs to a few hundred octets,
+ * so the Extensions SEQUENCE around it has a long-form length, and so
+ * may an entry: a subjectAltName grows with the node IDs it names.  A
+ * long form read wrongly would make the list look unwalkable and
+ * keyUsage absent, and an absent keyUsage restricts nothing (RFC 5280
+ * 4.2.1.3), so a key barred from signing would pass.
+ */
+
+static void test_has_extension_long_form(void)
+{
+	static const unsigned char keyUsage[] = { 0x55, 0x1D, 0x0F };
+	static const unsigned char ext[] = { 0x30, 0x81, 0x9B, /* Extensions. */
+		0x30, 0x81, 0x88,	      /* Extension SEQUENCE. */
+		0x06, 0x03, 0x55, 0x1D, 0x11, /* subjectAltName. */
+		0x04, 0x81, 0x80 };	      /* Its value, 128 octets. */
+	unsigned char		   der[sizeof ext + 128 + sizeof oneExtension];
+
+	memcpy(der, ext, sizeof ext);
+	memset(der + sizeof ext, 0, 128); /* Never read: only OIDs are. */
+	memcpy(der + sizeof ext + 128, oneExtension, sizeof oneExtension);
+
+	/*
+	 * keyUsage comes last, so it is found only by stepping over the
+	 * long entry in front of it.
+	 */
+
+	assert(tcpv4X509HasExtension(der, sizeof der, keyUsage, sizeof keyUsage));
+}
+
+/*
+ * The walk stays within the list it is given.  This list holds an
+ * entry for OID 1.2 and ends in the tag of a second entry, with no
+ * room left for its length.  The octets after that tag, which would
+ * make the second entry keyUsage, lie past the list.
+ */
+
+static void test_has_extension_bounds(void)
+{
+	static const unsigned char keyUsage[] = { 0x55, 0x1D, 0x0F };
+	static const unsigned char der[] = { 0x30, 0x03, 0x06, 0x01, 0x2A,
+		0x30, /* The list's last octet. */
+		0x05, 0x06, 0x03, 0x55, 0x1D, 0x0F }; /* Past its end. */
+
+	assert(!tcpv4X509HasExtension(der, 6, keyUsage, sizeof keyUsage));
+}
+
 int main(void)
 {
 	test_bundle_eid();
 	test_bundle_eid_malformed();
+	test_bundle_eid_long_form();
+	test_bundle_eid_bounds();
 	test_is_node_id();
 	test_has_extension();
+	test_has_extension_long_form();
+	test_has_extension_bounds();
 	return 0;
 }
