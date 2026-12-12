@@ -41,6 +41,13 @@ static void test_duct_name(void)
 			0);
 	assert(qbclParseDuctName(NULL, host, sizeof(host), &port) < 0);
 
+	/*
+	 * Its NUL has to fit too: a host as long as the buffer would have
+	 * it written one octet past the end.
+	 */
+	assert(qbclParseDuctName("1234567890123456", host, sizeof(host), &port) <
+			0);
+
 	/* An IPv6 address in brackets, with a port or without. */
 	port = 4570;
 	assert(qbclParseDuctName("[::1]:4680", host, sizeof(host), &port) == 0);
