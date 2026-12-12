@@ -41,6 +41,12 @@ tests/loopback-mail/    loopback send/receive via a bundled mock server (.option
 
 ## Encoding notes
 
+`attach` mode takes a bundle only from a MIME part whose own header block
+declares `Content-Transfer-Encoding: base64` (name and value in any letter
+case), as `mailclo` writes on every bundle part. Any other part, such as a
+text body or a footer that a mail client or server adds, is skipped and does
+not count as a bundle.
+
 `raw` body mode places unencoded bundle bytes into the message body, delimited
 by the separator line when more than one bundle is present. This is the most
 compact option but is only safe on 8-bit-clean paths, and (as with any

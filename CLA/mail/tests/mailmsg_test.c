@@ -77,6 +77,139 @@ static void roundTrip(const char *label, int encoding, const MailBundle *in,
 	free(msg);
 }
 
+/* The output capacity counts the terminating NUL. */
+static void testB64EncodeCapacity(void)
+{
+	static const unsigned char raw[] = { 0x01, 0x02, 0x03 };
+	char			   fit[5];
+	char			   oneShort[4];
+
+	CHECK(mailB64EncodedLen(sizeof(raw)) == sizeof(fit), "b64 enc len");
+	CHECK(mailB64Encode(raw, sizeof(raw), fit, sizeof(fit)) == 0 &&
+					strcmp(fit, "AQID") == 0,
+			"b64 enc exact fit");
+	CHECK(mailB64Encode(raw, sizeof(raw), oneShort, sizeof(oneShort)) == -1,
+			"b64 enc one short");
+}
+
+/* Decoding fails rather than write past the output's capacity. */
+static void testB64DecodeCapacity(void)
+{
+	unsigned char fit[3];
+	unsigned char oneShort[2];
+	size_t	      len = 0;
+
+	CHECK(mailB64Decode("AQID", 4, fit, sizeof(fit), &len) == 0 &&
+					len == 3 && fit[0] == 1 &&
+					fit[1] == 2 && fit[2] == 3,
+			"b64 dec exact fit");
+	CHECK(mailB64Decode("AQID", 4, oneShort, sizeof(oneShort), &len) == -1,
+			"b64 dec one short");
+}
+
+/* Parses a message written out in full, in the attach encoding. */
+static int parseAttached(const char *msg, Collector *c)
+{
+	memset(c, 0, sizeof(*c));
+	return mailParseMessage(msg, strlen(msg), MAIL_ENC_ATTACH, collect, c);
+}
+
+#define MULTIPART_HEAD "Content-Type: multipart/mixed; boundary=\"B\"\r\n\r\n"
+
+/*
+ * A text part is not a bundle, even though the lenient decoder would
+ * turn "Hello world" into seven bytes.
+ */
+static void testAttachSkipsTextPart(void)
+{
+	static const char msg[] = MULTIPART_HEAD
+			"--B\r\n"
+			"Content-Type: text/plain\r\n\r\n"
+			"Hello world\r\n"
+			"--B\r\n"
+			"Content-Transfer-Encoding: base64\r\n\r\n"
+			"AQID\r\n"
+			"--B--\r\n";
+	Collector c;
+
+	CHECK(parseAttached(msg, &c) == 1, "attach text part count");
+	CHECK(c.count == 1 && c.len[0] == 3 && c.blob[0][0] == 1 &&
+					c.blob[0][2] == 3,
+			"attach text part skipped");
+}
+
+/*
+ * RFC 2045 header names and the encoding are case-insensitive, and the
+ * header need not be the part's last.
+ */
+static void testAttachHeaderCase(void)
+{
+	static const char msg[] = MULTIPART_HEAD
+			"--B\r\n"
+			"content-transfer-encoding: BASE64\r\n"
+			"Content-Disposition: attachment\r\n\r\n"
+			"AQID\r\n"
+			"--B\r\n"
+			"CONTENT-TRANSFER-ENCODING \t:\tBase64 \t\r\n\r\n"
+			"BAUG\r\n"
+			"--B--\r\n";
+	Collector c;
+
+	CHECK(parseAttached(msg, &c) == 2, "attach header case count");
+	CHECK(c.count == 2 && c.len[0] == 3 && c.blob[0][0] == 1 &&
+					c.len[1] == 3 && c.blob[1][0] == 4,
+			"attach header case");
+}
+
+/*
+ * Only the part's own header block counts: a body that looks like
+ * base64 is not enough, nor is a header of a similar name, nor the
+ * header of the part after it.
+ */
+static void testAttachHeaderNotBody(void)
+{
+	static const char msg[] = MULTIPART_HEAD
+			"--B\r\n"
+			"Content-Type: application/octet-stream\r\n"
+			"X-Content-Transfer-Encode: base64\r\n\r\n"
+			"AQID\r\n"
+			"--B\r\n"
+			"Content-Transfer-Encoding: base64\r\n\r\n"
+			"BAUG\r\n"
+			"--B--\r\n";
+	Collector c;
+
+	CHECK(parseAttached(msg, &c) == 1, "attach no header count");
+	CHECK(c.count == 1 && c.len[0] == 3 && c.blob[0][0] == 4,
+			"attach no header skipped");
+}
+
+/*
+ * A part in another transfer encoding is skipped, and so is an empty
+ * base64 part, without failing the message.
+ */
+static void testAttachOtherEncoding(void)
+{
+	static const char msg[] = MULTIPART_HEAD
+			"--B\r\n"
+			"Content-Transfer-Encoding: binary\r\n\r\n"
+			"AQID\r\n"
+			"--B\r\n"
+			"Content-Transfer-Encoding: 7bit\r\n\r\n"
+			"AQID\r\n"
+			"--B\r\n"
+			"Content-Transfer-Encoding: base64\r\n\r\n"
+			"--B\r\n"
+			"Content-Transfer-Encoding: base64\r\n\r\n"
+			"BAUG\r\n"
+			"--B--\r\n";
+	Collector c;
+
+	CHECK(parseAttached(msg, &c) == 1, "attach other encoding count");
+	CHECK(c.count == 1 && c.len[0] == 3 && c.blob[0][0] == 4,
+			"attach other encoding skipped");
+}
+
 int main(void)
 {
 	static const unsigned char b0[] = { 0x9f, 0x00, 0x0d, 0x0a, 0xff, 0x2d,
@@ -125,6 +258,13 @@ int main(void)
 		roundTrip("digest", e, two, 2);
 		roundTrip("large", e, bigb, 1);
 	}
+
+	testB64EncodeCapacity();
+	testB64DecodeCapacity();
+	testAttachSkipsTextPart();
+	testAttachHeaderCase();
+	testAttachHeaderNotBody();
+	testAttachOtherEncoding();
 
 	if (failures == 0)
 	{

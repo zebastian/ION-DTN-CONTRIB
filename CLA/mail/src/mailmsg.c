@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 #define MAIL_BOUNDARY	"ION-BUNDLE-MAIL-SEPARATOR"
 #define CRLF		"\r\n"
@@ -453,6 +454,64 @@ static int deliverB64(const char *chunk, size_t len, MailBundleCb cb, void *ctx)
 	return rc < 0 ? -1 : 1;
 }
 
+static const char *skipBlanks(const char *p, const char *end)
+{
+	while (p < end && (*p == ' ' || *p == '\t'))
+	{
+		p++;
+	}
+
+	return p;
+}
+
+/*
+ * Whether a part's header block declares a base64 body.  The header
+ * name and its value are case-insensitive (RFC 2045).  The block
+ * starts with the rest of the delimiter line, so only what follows a
+ * line break can be a header.
+ */
+static int partIsBase64(const char *hdr, size_t hdrLen)
+{
+	static const char name[] = "Content-Transfer-Encoding";
+	const size_t	  nameLen = sizeof(name) - 1;
+	const char	 *end = hdr + hdrLen;
+	const char	 *eol = memchr(hdr, '\n', hdrLen);
+
+	while (eol != NULL)
+	{
+		const char *p = eol + 1;
+		const char *lineEnd;
+
+		eol = memchr(p, '\n', end - p);
+		lineEnd = eol ? eol : end;
+		if (lineEnd > p && lineEnd[-1] == '\r')
+		{
+			lineEnd--;
+		}
+
+		if ((size_t) (lineEnd - p) < nameLen ||
+				strncasecmp(p, name, nameLen) != 0)
+		{
+			continue;
+		}
+
+		p = skipBlanks(p + nameLen, lineEnd);
+		if (p == lineEnd || *p != ':')
+		{
+			continue;
+		}
+
+		p = skipBlanks(p + 1, lineEnd);
+		if (lineEnd - p >= 6 && strncasecmp(p, "base64", 6) == 0 &&
+				skipBlanks(p + 6, lineEnd) == lineEnd)
+		{
+			return 1;
+		}
+	}
+
+	return 0;
+}
+
 static int parseAttach(const char *msg, size_t msgLen, MailBundleCb cb, void *ctx)
 {
 	char	    boundary[128];
@@ -502,6 +561,17 @@ static int parseAttach(const char *msg, size_t msgLen, MailBundleCb cb, void *ct
 		if (next == NULL)
 		{
 			break;
+		}
+
+		/*
+		 * Only a part marked base64 can carry a bundle.  Any other,
+		 * such as a text part or a footer that a mail client or
+		 * server adds, is skipped and not counted.
+		 */
+		if (!partIsBase64(partHdr, hsep - partHdr))
+		{
+			p = next;
+			continue;
 		}
 
 		/* Trim the CRLF that precedes the next delimiter. */

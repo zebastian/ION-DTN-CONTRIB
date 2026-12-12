@@ -24,7 +24,11 @@ login credentials (B<-u>, B<-p>).
 The B<-e> option selects how message payloads are decoded and matches
 the encoding used by the sending B<mailclo> (C<attach>, C<b64>, or
 C<raw>; default C<attach>).  The advisory C<X-ION-Bundle-Encoding>
-header set by B<mailclo> is not required for reception.
+header set by B<mailclo> is not required for reception.  With
+C<attach>, a bundle is taken only from a MIME part whose own headers
+declare C<Content-Transfer-Encoding: base64> (in any letter case), as
+B<mailclo> writes on every bundle part; any other part, such as a text
+body or a footer added by a mail client or server, is skipped.
 
 B<mailcli> is spawned automatically by B<bpadmin> in response to the 's'
 (START) command; the command text is provided when the "mail"
