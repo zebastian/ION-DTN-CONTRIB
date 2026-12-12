@@ -369,27 +369,57 @@ static const char *memfind(const char *hay, size_t haylen, const char *ndl,
 	return NULL;
 }
 
+/*
+ * Find the blank line that ends the header block at p: the first line
+ * break followed by an empty line.  A line may end in CRLF or, where a
+ * local delivery agent or an mbox converted the message, in a bare LF.
+ * Returns where the header block ends, before the line break of its
+ * last line, and sets *body to the octet after the blank line; NULL
+ * if there is no blank line.
+ */
+static const char *headerEnd(const char *p, size_t len, const char **body)
+{
+	const char *end = p + len;
+	const char *eol = memchr(p, '\n', len);
+
+	while (eol != NULL)
+	{
+		const char *next = eol + 1;
+		size_t	    blank = 0;
+
+		if (next < end && next[0] == '\n')
+		{
+			blank = 1;
+		}
+		else if (end - next >= 2 && next[0] == '\r' && next[1] == '\n')
+		{
+			blank = 2;
+		}
+
+		if (blank > 0)
+		{
+			*body = next + blank;
+			return eol > p && eol[-1] == '\r' ? eol - 1 : eol;
+		}
+
+		eol = memchr(next, '\n', end - next);
+	}
+
+	return NULL;
+}
+
 /* Locate the start of the body (past the header/body blank line). */
 static const char *bodyStart(const char *msg, size_t msgLen, size_t *bodyLen)
 {
-	const char *sep = memfind(msg, msgLen, CRLF CRLF, 4);
-	size_t	    off;
+	const char *body;
 
-	if (sep != NULL)
+	if (headerEnd(msg, msgLen, &body) == NULL)
 	{
-		off = (sep - msg) + 4;
-	}
-	else if ((sep = memfind(msg, msgLen, "\n\n", 2)) != NULL)
-	{
-		off = (sep - msg) + 2;
-	}
-	else
-	{
-		off = 0;
+		body = msg; /* No blank line: all of it is body. */
 	}
 
-	*bodyLen = msgLen - off;
-	return msg + off;
+	*bodyLen = msgLen - (body - msg);
+	return body;
 }
 
 /* Read the multipart boundary declared in the top headers. */
@@ -519,7 +549,7 @@ static int parseAttach(const char *msg, size_t msgLen, MailBundleCb cb, void *ct
 	const char *body;
 	size_t	    bodyLen;
 	size_t	    hdrLen;
-	const char *sep = memfind(msg, msgLen, CRLF CRLF, 4);
+	const char *sep = headerEnd(msg, msgLen, &body);
 	const char *p;
 	const char *end;
 	size_t	    dlen;
@@ -550,13 +580,12 @@ static int parseAttach(const char *msg, size_t msgLen, MailBundleCb cb, void *ct
 			break; /* closing delimiter */
 		}
 
-		hsep = memfind(partHdr, end - partHdr, CRLF CRLF, 4);
+		hsep = headerEnd(partHdr, end - partHdr, &partBody);
 		if (hsep == NULL)
 		{
 			break;
 		}
 
-		partBody = hsep + 4;
 		next = memfind(partBody, end - partBody, delim, dlen);
 		if (next == NULL)
 		{
@@ -574,14 +603,17 @@ static int parseAttach(const char *msg, size_t msgLen, MailBundleCb cb, void *ct
 			continue;
 		}
 
-		/* Trim the CRLF that precedes the next delimiter. */
+		/* Trim the line break that precedes the next delimiter. */
 		{
 			const char *bend = next;
 
-			if (bend - partBody >= 2 && bend[-2] == '\r' &&
-					bend[-1] == '\n')
+			if (bend > partBody && bend[-1] == '\n')
 			{
-				bend -= 2;
+				bend--;
+				if (bend > partBody && bend[-1] == '\r')
+				{
+					bend--;
+				}
 			}
 
 			rc = deliverB64(partBody, bend - partBody, cb, ctx);

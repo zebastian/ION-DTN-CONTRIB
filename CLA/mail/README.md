@@ -46,6 +46,8 @@ declares `Content-Transfer-Encoding: base64` (name and value in any letter
 case), as `mailclo` writes on every bundle part. Any other part, such as a
 text body or a footer that a mail client or server adds, is skipped and does
 not count as a bundle.
+Lines may end in CRLF or, where a local delivery agent or an mbox has
+converted the message, in a bare LF.
 
 `raw` body mode places unencoded bundle bytes into the message body, delimited
 by the separator line when more than one bundle is present. This is the most

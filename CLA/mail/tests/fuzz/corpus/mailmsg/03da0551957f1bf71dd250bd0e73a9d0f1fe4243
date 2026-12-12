@@ -1,0 +1,11 @@
+Content-Type: multipart/mixed; boundary="B"
+
+--B
+Content-Type: text/plain
+
+Hello world
+--B
+Content-Transfer-Encoding: base64
+
+AQID
+--B--

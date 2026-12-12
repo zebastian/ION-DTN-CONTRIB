@@ -210,6 +210,105 @@ static void testAttachOtherEncoding(void)
 			"attach other encoding skipped");
 }
 
+/*
+ * A message that passed through a local delivery agent or an mbox may
+ * end its lines in a bare LF.  Its parts are found and judged as in
+ * CRLF mail, a part without headers included, and so are those of a
+ * message that mixes the two line endings.
+ */
+static void testAttachBareLf(void)
+{
+	static const char lf[] =
+			"Content-Type: multipart/mixed; boundary=\"B\"\n\n"
+			"--B\n"
+			"Content-Type: text/plain\n\n"
+			"Hello world\n"
+			"--B\n\n"
+			"AQID\n"
+			"--B\n"
+			"Content-Transfer-Encoding: base64\n\n"
+			"AQID\n"
+			"--B\n"
+			"Content-Transfer-Encoding: base64\n\n"
+			"BAUG\n"
+			"--B--\n";
+	static const char mixed[] = MULTIPART_HEAD
+			"--B\n"
+			"Content-Transfer-Encoding: base64\n\n"
+			"AQID\n"
+			"--B\r\n"
+			"Content-Transfer-Encoding: base64\r\n\r\n"
+			"BAUG\r\n"
+			"--B--\r\n";
+	Collector c;
+
+	CHECK(parseAttached(lf, &c) == 2, "attach bare LF count");
+	CHECK(c.count == 2 && c.len[0] == 3 && c.blob[0][0] == 1 &&
+					c.len[1] == 3 && c.blob[1][0] == 4,
+			"attach bare LF");
+	CHECK(parseAttached(mixed, &c) == 2, "attach mixed line ends count");
+	CHECK(c.count == 2 && c.len[0] == 3 && c.blob[0][0] == 1 &&
+					c.len[1] == 3 && c.blob[1][0] == 4,
+			"attach mixed line ends");
+}
+
+/*
+ * The body starts after the first blank line, whichever line ending
+ * the headers use, and not after a CRLF pair further on.
+ */
+static void testBodyAfterFirstBlankLine(void)
+{
+	static const char msg[] = "Subject: x\n\nAQID\r\n\r\nBAUG";
+	Collector	  c;
+
+	memset(&c, 0, sizeof(c));
+	CHECK(mailParseMessage(msg, strlen(msg), MAIL_ENC_B64, collect, &c) == 1 &&
+					c.count == 1 && c.len[0] == 6 &&
+					c.blob[0][0] == 1 && c.blob[0][5] == 6,
+			"body after the first blank line");
+}
+
+/*
+ * A blank line at either end of the message.  One that ends it leaves
+ * an empty body: the headers are not a bundle, whichever line ending
+ * they use.  One that starts it leaves no headers, and finding it must
+ * not read before the message, which is on the heap for ASan to see.
+ */
+static void testBlankLineEdges(void)
+{
+	static const char *headersOnly[] = { "Subject: x\r\n\r\n",
+		"Subject: x\n\n" };
+	static const char  noHeaders[] = "\n\nAQID";
+	char		  *msg;
+	Collector	   c;
+	size_t		   i;
+
+	for (i = 0; i < 2; i++)
+	{
+		memset(&c, 0, sizeof(c));
+		CHECK(mailParseMessage(headersOnly[i], strlen(headersOnly[i]),
+				      MAIL_ENC_RAW, collect, &c) == 0 &&
+						c.count == 0,
+				"headers only");
+	}
+
+	msg = malloc(sizeof(noHeaders) - 1);
+	if (msg == NULL)
+	{
+		CHECK(0, "no headers: malloc");
+		return;
+	}
+
+	memcpy(msg, noHeaders, sizeof(noHeaders) - 1);
+	memset(&c, 0, sizeof(c));
+	CHECK(mailParseMessage(msg, sizeof(noHeaders) - 1, MAIL_ENC_B64,
+			      collect, &c) == 1 &&
+					c.count == 1 && c.len[0] == 3 &&
+					c.blob[0][0] == 1,
+			"no headers");
+	free(msg);
+}
+
 int main(void)
 {
 	static const unsigned char b0[] = { 0x9f, 0x00, 0x0d, 0x0a, 0xff, 0x2d,
@@ -265,6 +364,9 @@ int main(void)
 	testAttachHeaderCase();
 	testAttachHeaderNotBody();
 	testAttachOtherEncoding();
+	testAttachBareLf();
+	testBodyAfterFirstBlankLine();
+	testBlankLineEdges();
 
 	if (failures == 0)
 	{
