@@ -27,6 +27,9 @@ extern "C" {
 #define BPSH_VERSION	     1
 #define BPSH_DEFAULT_SERVICE 22
 
+/* Lifetime of every bundle sent, in seconds. */
+#define BPSH_LIFETIME	     86400
+
 /* Max bundle source EID length bpsh_recv_frame will copy out. */
 #define BPSH_MAX_EID	     256
 
@@ -141,18 +144,19 @@ extern int bpsh_send_error(BpSAP sap, char *destEid, uvast sessionId, uvast seq,
 
 /* Return codes for bpsh_recv_frame. */
 #define BPSH_RECV_OK	1    /* frame decoded; *rawBytes owns the bytes */
-#define BPSH_RECV_NONE	0    /* no bundle (poll empty / interrupted) */
+#define BPSH_RECV_NONE	0    /* no bundle (empty / timeout / interrupted) */
 #define BPSH_RECV_SKIP	2    /* a bundle arrived but was unusable; retry */
 #define BPSH_RECV_FATAL (-1) /* bp_receive error / endpoint stopped */
 
 /*
- * bpsh_recv_frame: receive one bundle from sap (BP_BLOCKING or
- * BP_POLL) and decode it.  On BPSH_RECV_OK, *rawBytes is set to an
- * MTAKE'd buffer that owns the bundle bytes (frame->payload aliases
- * into it) -- the caller must MRELEASE it once done with frame;
- * *rawLen receives its length, and srcEid (if non-NULL) receives the
- * bundle source EID.  maxLen rejects oversized bundles (0 = no cap).
- * Returns one of the BPSH_RECV_* codes above.
+ * bpsh_recv_frame: receive one bundle from sap (BP_BLOCKING,
+ * BP_POLL or a timeout in seconds) and decode it.  On BPSH_RECV_OK,
+ * *rawBytes is set to an MTAKE'd buffer that owns the bundle bytes
+ * (frame->payload aliases into it) -- the caller must MRELEASE it
+ * once done with frame; *rawLen receives its length, and srcEid (if
+ * non-NULL) receives the bundle source EID.  maxLen rejects
+ * oversized bundles (0 = no cap).  Returns one of the BPSH_RECV_*
+ * codes above.
  */
 extern int bpsh_recv_frame(BpSAP sap, int blocking, size_t maxLen,
 		BpshFrame *frame, unsigned char **rawBytes, size_t *rawLen,

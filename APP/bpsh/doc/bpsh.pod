@@ -29,6 +29,30 @@ in-line editing (left/right/home/end/delete), command history on the up and
 down arrow keys, and a B<history> builtin.  Typing B<exit> closes the session
 and leaves the REPL.
 
+While the REPL waits for the reply to a command, it shows on the terminal
+when the reply can be back at the earliest, and counts down to it:
+
+ reply expected 14:32:10, in 4m05s (next contact opens 14:32:00) [==>        ]
+
+The time, local to the terminal, is predicted from the contact plan of the
+local ION node: the earliest arrival of the command at I<remoteEID>'s node and
+then of a small reply back, with the contacts on the way that have yet to open,
+their data rates and the one-way light times.  It does not include the time
+that the command itself runs, nor any queueing on the way, so a reply may well
+be shown as "overdue" without anything being wrong.  The next contact on the
+route that has yet to open, if any, is named.  On a narrower terminal the note
+goes first, then the progress bar.
+
+Where there is no prediction, the line shows how long B<bpsh> has been waiting
+instead, and if the contact plan has no route there or back within the 24 hours
+that a bundle lives, it says so.  A prediction needs an B<ipn>-scheme
+I<remoteEID>, and contacts and ranges for both directions in a contact plan of
+no more than 1024 of each that are not yet over.
+
+The line is written to standard error, and only if that and standard input are
+a terminal; it is erased before the output is shown.  Until then what is typed
+is not echoed, but it is kept for the next prompt.
+
 With B<-c>, B<bpsh> runs a single I<command> in one-shot mode and exits with
 the remote command's exit code.  If standard input is not a terminal it is
 forwarded to the remote command as bundles, allowing input to be piped to the
@@ -96,7 +120,12 @@ No configuration files are needed.
 =item NO_COLOR, TERM
 
 If NO_COLOR is set, or TERM indicates a non-capable terminal, B<bpsh>
-suppresses colored output.
+suppresses colored output.  If TERM is unset or "dumb", it does not show the
+wait for a reply either.
+
+=item TZ
+
+The time zone of the times shown while waiting for a reply.
 
 =item BPSH_SECRET
 

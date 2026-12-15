@@ -1,21 +1,36 @@
 # bpsh / bpshd — SSH-like remote shell over Bundle Protocol, for ION-DTN.
 #
 # Builds the bpsh (client) / bpshd (daemon) pair against an installed ION-DTN.
-# Only ION's public headers (bp.h, cbor.h) are used, so no private ION header
-# needs to be vendored; the top-level include/ supplies the CBOR signed-integer
-# calls that ION before 4.1.4 lacks (see include/README).
+# Only ION's public headers are used, so no private ION header needs to be
+# vendored; the top-level include/ supplies the CBOR signed-integer calls and
+# getOwnFqnn(), which ION before 4.1.4 lacks (see include/README).
 
 AM_CPPFLAGS = -I$(top_srcdir)/include $(ION_CFLAGS)
 
 bin_PROGRAMS = bpsh bpshd
 
-noinst_HEADERS = src/bpsh_proto.h src/bpshd_session.h
+noinst_HEADERS = src/bpsh_proto.h src/bpshd_session.h src/bpsh_eta.h \
+	src/bpsh_route.h src/bpsh_wait.h
 
-bpsh_SOURCES = src/bpsh.c src/bpsh_proto.c
+bpsh_SOURCES = src/bpsh.c src/bpsh_proto.c src/bpsh_wait.c src/bpsh_eta.c \
+	src/bpsh_route.c
 bpsh_LDADD = $(ION_LIBS) -lpthread
 
 bpshd_SOURCES = src/bpshd.c src/bpshd_session.c src/bpsh_proto.c
 bpshd_LDADD = $(ION_LIBS) -lpthread
+
+# --- unit tests (make check) --- #
+# The route predictor and the estimate need no ION, so their tests build
+# with the source dir alone.
+
+check_PROGRAMS = bpsh_route_test bpsh_eta_test
+TESTS = bpsh_route_test bpsh_eta_test
+bpsh_route_test_SOURCES = tests/bpsh_route_test.c src/bpsh_route.c
+bpsh_route_test_CPPFLAGS = -I$(srcdir)/src
+bpsh_route_test_LDADD = -lm
+bpsh_eta_test_SOURCES = tests/bpsh_eta_test.c src/bpsh_eta.c \
+	src/bpsh_route.c
+bpsh_eta_test_CPPFLAGS = -I$(srcdir)/src
 
 # --- fuzzing --- #
 # tests/fuzz/fuzz_proto.c is a libFuzzer entry point over src/bpsh_proto.c.
@@ -26,8 +41,8 @@ bpshd_LDADD = $(ION_LIBS) -lpthread
 # that corpus; anything it finds is left in fuzz-artifacts/.
 
 FUZZ_DIR = $(srcdir)/tests/fuzz
-check_PROGRAMS = fuzz_proto_replay
-TESTS = fuzz_proto_replay
+check_PROGRAMS += fuzz_proto_replay
+TESTS += fuzz_proto_replay
 fuzz_proto_replay_SOURCES = tests/fuzz/fuzz_replay.c \
 	tests/fuzz/fuzz_proto.c src/bpsh_proto.c
 fuzz_proto_replay_CPPFLAGS = $(AM_CPPFLAGS) -I$(srcdir)/src \
@@ -76,6 +91,7 @@ endif
 
 EXTRA_DIST = \
 	README.md \
+	doc/bpsh-2s-owlt.gif \
 	$(POD1) \
 	examples/dirsync.sh \
 	tests

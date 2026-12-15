@@ -399,7 +399,7 @@ int bpsh_send_frame(BpSAP sap, char *destEid, const BpshFrame *frame)
 		return -1;
 	}
 
-	if (bp_send(sap, destEid, NULL, 86400, BP_STD_PRIORITY,
+	if (bp_send(sap, destEid, NULL, BPSH_LIFETIME, BP_STD_PRIORITY,
 			    NoCustodyRequested, 0, 0, NULL, zco, &newBundle) <= 0)
 	{
 		putErrmsg("bpsh: bp_send failed.", destEid);

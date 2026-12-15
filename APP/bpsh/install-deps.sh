@@ -3,7 +3,8 @@
 # SPDX-FileCopyrightText: 2026 Sebastian Jennen
 # install-deps.sh — prerequisites for bpsh / bpshd.
 #   (default)  build deps: none beyond the general toolchain.
-#   test       test deps:  rsync, exercised by the loopback test's sync case.
+#   test       test deps:  rsync and python3, which the loopback test's
+#              sync and terminal cases use.
 
 set -eu
 
@@ -23,7 +24,7 @@ if ! command -v "$APT_GET" >/dev/null 2>&1; then
 fi
 
 case "${1:-build}" in
-test) PKGS="rsync" ;;
+test) PKGS="rsync python3" ;;
 build) PKGS="" ;;
 *)
     echo "usage: $0 [test]" >&2

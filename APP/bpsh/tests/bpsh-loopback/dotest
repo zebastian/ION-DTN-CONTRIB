@@ -531,6 +531,64 @@ else
 fi
 
 # ----------------------------------------------------------------------
+# Case 9: the line the REPL shows on a terminal while it waits for a
+# reply.  The contact plan has 1 s of light time each way, so the reply
+# to every command is expected 2 s after it is sent; "sleep 4" then makes
+# it late.  Asserts:
+#   (a) on a wide terminal: when the reply is expected, a progress bar,
+#       and that it is overdue; the line is erased before the output,
+#   (b) on a narrow one: the same without the bar,
+#   (c) a command typed ahead meanwhile isn't echoed into the line, but
+#       runs next.
+# ----------------------------------------------------------------------
+echo
+echo "Case 9: the wait for a reply, shown on a terminal"
+CASE9_FAIL=0
+if ! command -v python3 >/dev/null 2>&1; then
+    echo "  python3 not installed -- skipping Case 9"
+else
+    python3 ./ptyrepl.py 100 "sleep 4; echo late" "echo typed-ahead" \
+        bpsh ipn:1.530 ipn:1.22 > out.case9a ||
+        { echo "  (a) the session failed"; CASE9_FAIL=1; }
+    python3 ./ptyrepl.py 40 "sleep 4; echo late" "echo typed-ahead" \
+        bpsh ipn:1.531 ipn:1.22 > out.case9b ||
+        { echo "  (b) the session failed"; CASE9_FAIL=1; }
+
+    # One update of the line per line, and the escape sequences readable.
+    for f in out.case9a out.case9b; do
+        tr '\r' '\n' < "$f" | sed "s/$(printf '\033')/<ESC>/g" > "$f.txt"
+    done
+
+    EXPECTED="^reply expected [0-9:]{8}, in [12]s"
+    OVERDUE="^reply expected [0-9:]{8}, [0-9]+s overdue"
+    grep -Eq "$EXPECTED \[=*> *\]<ESC>\[K$" out.case9a.txt ||
+        { echo "  (a) no expected time with a bar"; CASE9_FAIL=1; }
+    grep -Eq "$OVERDUE \[=+\]<ESC>\[K$" out.case9a.txt ||
+        { echo "  (a) not shown as overdue"; CASE9_FAIL=1; }
+    grep -Eq "$EXPECTED<ESC>\[K$" out.case9b.txt ||
+        { echo "  (b) no expected time without a bar"; CASE9_FAIL=1; }
+    grep -Eq "\[=*>? *\]" out.case9b.txt &&
+        { echo "  (b) a bar on a narrow terminal"; CASE9_FAIL=1; }
+    for f in out.case9a.txt out.case9b.txt; do
+        grep -qx "<ESC>\[Klate" "$f" ||
+            { echo "  $f: line not erased before output"; CASE9_FAIL=1; }
+        grep -qx "typed-ahead\|<ESC>\[Ktyped-ahead" "$f" ||
+            { echo "  $f: typed-ahead command lost"; CASE9_FAIL=1; }
+        grep -qx "echo typed-ahead" "$f" &&
+            { echo "  $f: typed-ahead command echoed"; CASE9_FAIL=1; }
+    done
+
+    if [ $CASE9_FAIL -eq 0 ]; then
+        echo "  Case 9 PASS"
+    else
+        echo "  Case 9 FAIL"
+        echo "  --- out.case9a ---"; cat out.case9a.txt
+        echo "  --- out.case9b ---"; cat out.case9b.txt
+        FAIL=1
+    fi
+fi
+
+# ----------------------------------------------------------------------
 # Teardown
 # ----------------------------------------------------------------------
 echo

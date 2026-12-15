@@ -13,4 +13,5 @@ rm -f ion.log bpshd.log bpshd.pid \
     out.case5 err.case5 \
     out.case8a err.case8a \
     out.case8b err.case8b \
-    out.case8c err.case8c
+    out.case8c err.case8c \
+    out.case9a out.case9a.txt out.case9b out.case9b.txt

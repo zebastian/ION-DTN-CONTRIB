@@ -63,7 +63,7 @@ releases before 4.1.4 do not have, supplied as static inline functions
 for those releases:
 
   getOwnFqnn(), putFqn()       node numbers before the IPN naming
-                               transition (mysql, quic, tcpv4)
+                               transition (bpsh, mysql, quic, tcpv4)
   cbor_encode_signed_int(),    CBOR major type 1 (bpsh)
   cbor_decode_signed_int()
   ion_network.h                parseNetworkEndpoint() and friends and

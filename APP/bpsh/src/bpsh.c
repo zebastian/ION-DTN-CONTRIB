@@ -12,8 +12,9 @@
  * out-of-band control.
  *
  * The REPL offers raw-mode line editing (cursor movement, command
- * history on the arrow keys and a "history" builtin) and shows the
- * remote shell's working directory in the prompt.
+ * history on the arrow keys and a "history" builtin), shows the
+ * remote shell's working directory in the prompt and, while a command
+ * is out, when the contact plan has its reply back.
  */
 
 // clang-format off
@@ -34,6 +35,7 @@
 #include <time.h>
 #include <unistd.h>
 #include "bpsh_proto.h"
+#include "bpsh_wait.h"
 #include "ion.h"
 #include "platform_sm.h"
 
@@ -107,6 +109,7 @@ static void handleFault(int signum)
 		/* Nothing useful to do if even this fails. */
 	}
 
+	bpshWaitRestoreEcho();
 	_exit(1);
 }
 
@@ -224,7 +227,9 @@ static void freePending(PendingFrame *p)
 /*
  * Receive one bundle (blocking), decode it, and return a heap
  * PendingFrame whose .bytes buffer owns the raw bundle bytes.
- * Returns NULL on interrupt or fatal error.
+ * Returns NULL on interrupt or fatal error.  While the wait for a
+ * reply is shown on the terminal, it is brought up to date every
+ * second.
  */
 static PendingFrame *recvOnePending(void)
 {
@@ -236,8 +241,9 @@ static PendingFrame *recvOnePending(void)
 		PendingFrame  *p;
 		int	       rc;
 
-		rc = bpsh_recv_frame(sap, BP_BLOCKING, BPSH_MAX_BUNDLE, &frame,
-				&bytes, &bytesLen, NULL, 0);
+		rc = bpsh_recv_frame(sap, bpshWaiting() ? 1 : BP_BLOCKING,
+				BPSH_MAX_BUNDLE, &frame, &bytes, &bytesLen,
+				NULL, 0);
 		if (rc == BPSH_RECV_FATAL)
 		{
 			return NULL;
@@ -248,6 +254,11 @@ static PendingFrame *recvOnePending(void)
 			if (!BPSH_RUNNING())
 			{
 				return NULL;
+			}
+
+			if (bpshWaiting())
+			{
+				bpshWaitTick();
 			}
 
 			continue;
@@ -412,6 +423,7 @@ static int awaitCommandResult(int *exitCode, BpshExitCause *cause)
 	{
 		PendingFrame *p = recvOrderedFrame();
 
+		bpshWaitEnd(); /* The first reply is here. */
 		if (p == NULL)
 		{
 			return -1;
@@ -458,6 +470,14 @@ static int awaitCommandResult(int *exitCode, BpshExitCause *cause)
 	return -1;
 }
 
+/* Whether the terminal takes escape sequences: not if TERM is unset / "dumb". */
+static int termIsCapable(void)
+{
+	const char *term = getenv("TERM");
+
+	return term != NULL && *term != '\0' && strcmp(term, "dumb") != 0;
+}
+
 /*
  * Decide whether to colour the prompt.  Honours NO_COLOR
  * (https://no-color.org/) and skips when TERM is unset / "dumb".
@@ -465,8 +485,6 @@ static int awaitCommandResult(int *exitCode, BpshExitCause *cause)
  */
 static int wantColorPrompt(void)
 {
-	const char *term;
-
 	if (!isatty(fileno(stdout)))
 	{
 		return 0;
@@ -477,13 +495,7 @@ static int wantColorPrompt(void)
 		return 0;
 	}
 
-	term = getenv("TERM");
-	if (term == NULL || *term == '\0' || strcmp(term, "dumb") == 0)
-	{
-		return 0;
-	}
-
-	return 1;
+	return termIsCapable();
 }
 
 /*
@@ -895,8 +907,10 @@ static int repl(void)
 	size_t	      len;
 	int	      exitCode;
 	BpshExitCause cause;
+	int	      result;
 	int	      isTty = isatty(fileno(stdin));
 	int	      color = isTty && wantColorPrompt();
+	int showWait = isTty && isatty(STDERR_FILENO) && termIsCapable();
 
 	while (BPSH_RUNNING())
 	{
@@ -948,7 +962,14 @@ static int repl(void)
 			return -1;
 		}
 
-		if (awaitCommandResult(&exitCode, &cause) < 0)
+		if (showWait)
+		{
+			bpshWaitBegin(remoteEid, len);
+		}
+
+		result = awaitCommandResult(&exitCode, &cause);
+		bpshWaitEnd(); /* If interrupted before any reply. */
+		if (result < 0)
 		{
 			return -1;
 		}

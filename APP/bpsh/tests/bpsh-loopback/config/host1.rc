@@ -40,6 +40,8 @@ a endpoint ipn:1.515 q
 a endpoint ipn:1.520 q
 a endpoint ipn:1.521 q
 a endpoint ipn:1.522 q
+a endpoint ipn:1.530 q
+a endpoint ipn:1.531 q
 
 a protocol udp 1400 100
 a induct   udp 127.0.0.1:4556 udpcli

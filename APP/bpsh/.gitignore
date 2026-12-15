@@ -12,6 +12,13 @@ doc/*.1
 # Built daemons
 bpsh
 bpshd
+
+# Unit tests (make check)
+bpsh_route_test
+bpsh_eta_test
+*.log
+*.trs
+
 # fuzzing: make check replay and make fuzz artifacts
 fuzz_proto_replay
 fuzz_proto_replay.log
